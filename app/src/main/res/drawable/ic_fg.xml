@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+  <!-- nozzle -->
+  <path android:fillColor="#E6E9EB" android:pathData="M40,30h28v12h-28z"/>
+  <path android:fillColor="#E6E9EB" android:pathData="M44,42h20l-6,12h-8z"/>
+  <!-- extruded layers -->
+  <path android:fillColor="#00A6A0" android:pathData="M30,62h48v6h-48z"/>
+  <path android:fillColor="#00C2B8" android:pathData="M34,70h40v6h-40z"/>
+  <path android:fillColor="#00DCCF" android:pathData="M38,78h32v6h-32z"/>
+  <path android:fillColor="#00DCCF" android:pathData="M52,54h4v8h-4z"/>
+</vector>
