@@ -51,6 +51,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, modif
         update = { v ->
             if (renderer.bedW != bed.w || renderer.bedD != bed.d) { renderer.bedW = bed.w; renderer.bedD = bed.d; renderer.fitBed() }
             renderer.darkTheme = dark
+            renderer.originX = bed.originX; renderer.originY = bed.originY
             renderer.showToolpaths = preview
             renderer.toolpaths = tp
             renderer.maxLayer = maxLayer

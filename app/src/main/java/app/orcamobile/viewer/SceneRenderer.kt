@@ -36,6 +36,10 @@ class SceneRenderer : GLSurfaceView.Renderer {
     @Volatile var minLayer = 0
     @Volatile var showToolpaths = false
     @Volatile var darkTheme = true
+    /** Bed origin in G-code coordinates; toolpaths are shifted by it so the bed corner sits at 0,0. */
+    @Volatile var originX = 0f
+    @Volatile var originY = 0f
+    private var aspect = 0.6f
 
     // camera
     @Volatile var azimuth = -50f
@@ -92,11 +96,15 @@ class SceneRenderer : GLSurfaceView.Renderer {
     override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
         width = max(1, w); height = max(1, h)
         glViewport(0, 0, width, height)
+        val first = aspect == 0.6f
+        aspect = width.toFloat() / height
+        if (first) fitBed()
     }
 
     fun fitBed() {
         targetX = bedW / 2; targetY = bedD / 2; targetZ = 0f
-        distance = max(bedW, bedD) * 1.9f
+        // portrait phones need to back off so the whole plate fits horizontally
+        distance = max(bedW, bedD) * (if (aspect < 1f) 1.35f / aspect.coerceAtLeast(0.4f) else 1.7f)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -205,7 +213,9 @@ class SceneRenderer : GLSurfaceView.Renderer {
         val start = if (lo == 0) 0 else tp.layerEnds[lo - 1]
         val end = tp.layerEnds[hi]
         glUseProgram(lineProg)
-        glUniformMatrix4fv(glGetUniformLocation(lineProg, "uMvp"), 1, false, vp, 0)
+        val m = FloatArray(16); Matrix.setIdentityM(m, 0); Matrix.translateM(m, 0, -originX, -originY, 0f)
+        val mvp = FloatArray(16); Matrix.multiplyMM(mvp, 0, vp, 0, m, 0)
+        glUniformMatrix4fv(glGetUniformLocation(lineProg, "uMvp"), 1, false, mvp, 0)
         glUniform1f(glGetUniformLocation(lineProg, "uAlpha"), 1f)
         glLineWidth(2f)
         glBindBuffer(GL_ARRAY_BUFFER, pathVbo)
