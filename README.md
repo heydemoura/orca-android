@@ -165,8 +165,10 @@ Copy `dist/<abi>/liborcacore.so` to `app/src/main/jniLibs/<abi>/` and run `./gra
 
 ## Memory
 
-Slicing is the one thing here that a phone may not have room for. Measured on the test VM (x86_64, 4 GB): the
-app at rest holds about 250 MB of native memory, most of it the profiles of the chosen brand and Orca's
+Slicing works on a real phone: a Samsung Galaxy Z Fold 6 (12 GB of memory) has sliced one job after another
+without trouble. What a phone can still run short of is room for a very large job, and the figures here say
+how much that takes. They were measured on the test VM (x86_64, 4 GB), which has far less memory than such a
+phone: the app at rest holds about 250 MB of native memory, most of it the profiles of the chosen brand and Orca's
 filament library, each preset a full set of options as on the desktop. A slice adds the print itself and, while
 the G-code is written, about 100 bytes for every move in it: the engine keeps a record per move for the
 desktop's preview. Two 125 mm vases at 0.12 mm layers with fuzzy skin (2.2 million moves, 51 MB of G-code,
@@ -218,8 +220,10 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 ## Checked on
 
-An x86_64 Android 13 VM (native build), with simulated print hosts and the real Moonraker server software, in
-light and dark and at 411 dp and 360 dp wide. Painting was checked there against the G-code it gives: painted
+A real phone, a Samsung Galaxy Z Fold 6: its owner has sliced there several times in a row, and it works. The
+feature-by-feature checks that follow were made on an x86_64 Android 13 VM (native build), with simulated print
+hosts and the real Moonraker server software, in light and dark and at 411 dp and 360 dp wide. Painting was
+checked there against the G-code it gives: painted
 colours as tool changes, supports only under a painted overhang (and none under a blocked one), wall loops
 starting on a painted seam, fuzzy walls on the painted face alone. Presets were checked with files laid out as
 the desktop writes them (`mkpresets.py` in the test kit: a single preset, printer bundles of two brands and one
@@ -274,8 +278,9 @@ gives (a block, a tile, a height, a number) was compared with the G-code at that
 next slice of the plate. A pattern too wide for the plate and a tower too tall were refused, the first leaving
 the earlier result in place, and a test's G-code was sent to the simulator. None of the tests has been
 printed: what to look for on each is taken from the desktop's guides.
-The arm64 release APK was run on the same VM
-through its ARM translation; the first version (0.1.0) also ran on a real phone. A real Klipper printer (Creality K1 Max, Moonraker) was found,
-identified and asked for its state, read-only: no file has been sent to a real printer from the test setup.
+The arm64 release APK was run on the same VM through its ARM translation before it went out. On the phone
+named at the top of this section, what has been reported is slicing; the first version (0.1.0) was tried on a
+real phone as well. A real Klipper printer (Creality K1 Max, Moonraker) was found, identified and asked for its
+state, read-only: no file has been sent to a real printer from the test setup.
 
 License: AGPL-3.0, same as OrcaSlicer.
