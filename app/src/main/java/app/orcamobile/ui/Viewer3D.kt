@@ -6,70 +6,362 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import app.orcamobile.AppState
+import app.orcamobile.Bed
+import app.orcamobile.PaintKind
+import app.orcamobile.PaintTool
 import app.orcamobile.Sheet
+import app.orcamobile.Tower
+import app.orcamobile.model.Mat3
+import app.orcamobile.model.MadeShape
 import app.orcamobile.model.Mesh
+import app.orcamobile.model.PlacedObject
+import app.orcamobile.viewer.SceneGhost
 import app.orcamobile.viewer.SceneObject
 import app.orcamobile.viewer.SceneRenderer
+import app.orcamobile.viewer.SceneTower
 import app.orcamobile.viewer.SceneView
 import java.util.WeakHashMap
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.ceil
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sqrt
 
 private val vertexCache = WeakHashMap<Mesh, FloatArray>()
 
 private fun vertexData(m: Mesh): FloatArray = synchronized(vertexCache) { vertexCache.getOrPut(m) { m.toVertexData() } }
 
+/** The volumes of a model that aren't printed, each as the vertices the renderer draws it from; kept while the model has them. */
+private val ghostCache = WeakHashMap<FloatArray, List<FloatArray>>()
+
+private fun ghostData(o: PlacedObject): List<FloatArray> = synchronized(ghostCache) {
+    ghostCache.getOrPut(o.extraMesh) {
+        var at = 0
+        o.extras.map { e ->
+            val end = (at + e.triangles * 9).coerceAtMost(o.extraMesh.size)
+            Mesh(o.extraMesh.copyOfRange(at.coerceAtMost(end), end)).toVertexData().also { at = end }
+        }
+    }
+}
+
+/** What the see-through shapes of a model are drawn in (ARGB), by what they are to it. */
+private fun ghostColor(kind: String, dark: Boolean): Int = when (kind) {
+    "modifier" -> 0xFFF2C94C.toInt()
+    "blocker" -> PaintColors.OFF
+    "enforcer" -> PaintColors.ON
+    "seam" -> PaintColors.FUZZY
+    else -> if (dark) 0xFFB8C0C8.toInt() else 0xFF4A5058.toInt()   // cut out of the model
+}
+
 @Composable
-fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, modifier: Modifier = Modifier) {
+fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrubbing: Boolean = false, modifier: Modifier = Modifier) {
     val dark = isSystemInDarkTheme()
-    val renderer = remember { SceneRenderer().also { it.bedW = s.bed.w; it.bedD = s.bed.d; it.fitBed() } }
+    val renderer = remember { SceneRenderer(s.camera).also { it.bedW = s.bed.w; it.bedD = s.bed.d } }
     val bed = s.bed
     val objs = s.objects.toList()
     val sel = s.selectedId
     val tp = s.toolpaths
+    val colors = s.slots.map { it.color }
+    val tower = s.tower
+    val towerSelected = s.towerSelected && sel == null
+    val cut = s.cutPlan
+    val focusPart = s.focusPart
+    val focusPaint = s.focusPaint
+    val byFilament = s.colorByFilament
+    val multiUse = s.usage.count { it.used } > 1
+    // the model being painted: read here so that every new picture of it, and every change of kind, redraws the view
+    val paint = s.paint.takeIf { !preview }
+    val paintMesh = paint?.mesh
+    val paintKind = paint?.kind
+    val paintFrame = paint?.frame
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             SceneView(ctx, renderer).apply {
+                // what the finger is moving since the last long-press: the prime tower, or the selected model
+                var draggingTower = false
+                fun choose(hit: Hit?) {
+                    s.selectedId = (hit as? Hit.Model)?.id
+                    s.towerSelected = hit == Hit.Tower
+                }
+                // painting: a stroke goes to the engine as the rays under the finger, with points added in between
+                // so that a quick swipe is still one unbroken line
+                var strokeX = 0f; var strokeY = 0f
+                val strokeStep = 5f * resources.displayMetrics.density
+                onPaintStart = { x, y ->
+                    val p = s.paint; val o = paintObject(s)
+                    if (p == null || o == null || p.moveView || renderer.showToolpaths) false
+                    else localRay(s, renderer, o, x, y)?.let { r -> o.mesh.raycast(r[0], r[1], r[2], r[3], r[4], r[5]) != null } ?: false
+                }
+                onPaintPoint = { x, y, first ->
+                    val p = s.paint; val o = paintObject(s)
+                    if (p != null && o != null && p.tool == PaintTool.Brush) {
+                        val rays = ArrayList<Float>()
+                        val n = if (first) 1 else ceil(hypot(x - strokeX, y - strokeY) / strokeStep).toInt().coerceIn(1, 400)
+                        for (i in 1..n) {
+                            val t = i / n.toFloat()
+                            val px = if (first) x else strokeX + (x - strokeX) * t; val py = if (first) y else strokeY + (y - strokeY) * t
+                            localRay(s, renderer, o, px, py)?.let { r -> for (f in r) rays.add(f) }
+                        }
+                        if (rays.isNotEmpty()) s.paintStroke(rays.toFloatArray(), false)
+                    }
+                    strokeX = x; strokeY = y
+                }
+                onPaintEnd = { tap ->
+                    val p = s.paint; val o = paintObject(s)
+                    if (p != null && o != null) {
+                        if (p.tool == PaintTool.Brush) s.paintStroke(FloatArray(0), true)
+                        // a fill is a tap on the area; a finger that slid away meant something else
+                        else if (tap) localRay(s, renderer, o, strokeX, strokeY)?.let { s.paintFill(it) }
+                    }
+                }
+                onResetView = {
+                    val o = paintObject(s)
+                    renderer.azimuth = SceneRenderer.DEFAULT_AZIMUTH; renderer.elevation = SceneRenderer.DEFAULT_ELEVATION
+                    if (o != null) s.camera.frame(worldBox(o, s.bed)) else renderer.fitBed()
+                }
                 onTap = { x, y ->
-                    if (!renderer.showToolpaths) {
-                        val hit = renderer.pick(x, y, worldBoxes(s))
-                        s.selectedId = hit
-                        if (hit == null) s.sheet = Sheet.None
+                    if (!renderer.showToolpaths && s.paint == null) {
+                        if (s.layFlatMode) layFlat(s, renderer, x, y)
+                        else {
+                            val hit = pickScene(s, renderer, x, y)
+                            choose(hit)
+                            if (hit == null) s.sheet = Sheet.None
+                        }
                     }
                 }
                 onLongPress = { x, y ->
-                    if (renderer.showToolpaths) false else {
-                        val hit = renderer.pick(x, y, worldBoxes(s))
-                        if (hit != null) s.selectedId = hit
+                    if (renderer.showToolpaths || s.layFlatMode || s.paint != null) false else {
+                        val hit = pickScene(s, renderer, x, y)
+                        if (hit != null) choose(hit)
+                        draggingTower = hit == Hit.Tower
                         hit != null
                     }
                 }
-                onDragObject = { dx, dy -> s.selectedId?.let { id -> s.update(id) { it.copy(x = it.x + dx, y = it.y + dy) } } }
+                onDragObject = { dx, dy ->
+                    if (draggingTower) s.moveTower(dx, dy)
+                    else s.selectedId?.let { id -> s.update(id) { it.copy(x = it.x + dx, y = it.y + dy) } }
+                }
+                onDragEnd = { s.commitPlate() }
             }
         },
         update = { v ->
             if (renderer.bedW != bed.w || renderer.bedD != bed.d) { renderer.bedW = bed.w; renderer.bedD = bed.d; renderer.fitBed() }
+            renderer.bedH = bed.h
             renderer.darkTheme = dark
             renderer.originX = bed.originX; renderer.originY = bed.originY
             renderer.showToolpaths = preview
+            // what covers the bottom of the view: the tool sheet on the plate, the result panel in the preview
+            renderer.centerShift = if (preview) (if (multiUse) 0.26f else 0.14f) else if (paint != null) 0.28f else if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) 0.41f else 0f
+            v.screenPan = paint != null
+            // while a shape of the selected model is sized and placed the camera closes in on the model, and steps back after
+            s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { s.sheet == Sheet.Shape && !preview }?.let { worldBox(it, bed) })
             renderer.toolpaths = tp
+            renderer.colorByTool = byFilament
             renderer.maxLayer = maxLayer
-            renderer.objects = objs.map { SceneObject(it.id, vertexData(it.mesh), it.x - bed.originX, it.y - bed.originY, it.rotZ, it.scale, it.id == sel) }
+            renderer.scrubbing = scrubbing
+            // while a model is painted it is alone on the plate, in the colours of what is being painted
+            val painted = if (paint != null) objs.firstOrNull { it.id == paint.objectId } else null
+            if (paint != null) {
+                renderer.objects = listOfNotNull(painted?.let { o ->
+                    val inv = Mat3.inverse(o.xf)
+                    val normal = inv?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY
+                    // until the engine has drawn it, the model as the plate has it
+                    if (paintMesh == null || paintKind == null) SceneObject(o.id, vertexData(o.mesh), modelMatrix(o, bed.originX, bed.originY), false,
+                        palette = palette(o, colors, dark, null, null), stride = o.mesh.stride, normal = normal, mirrored = o.mirrored)
+                    else SceneObject(o.id, NO_VERTICES, modelMatrix(o, bed.originX, bed.originY), false,
+                        palette = paintPalette(paintKind, colors, dark), stride = 7, normal = normal, mirrored = o.mirrored, live = paintMesh)
+                })
+                renderer.tower = null; renderer.cutPlane = null; renderer.ghosts = emptyList()
+                v.requestRender()
+                return@AndroidView
+            }
+            renderer.objects = objs.map { o ->
+                val inv = Mat3.inverse(o.xf)
+                SceneObject(
+                    o.id, vertexData(o.mesh), modelMatrix(o, bed.originX, bed.originY), o.id == sel, s.isOutside(o),
+                    palette = palette(o, colors, dark, focusPart.takeIf { o.id == sel }, focusPaint.takeIf { o.id == sel }),
+                    stride = o.mesh.stride,
+                    normal = inv?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY,
+                    mirrored = o.mirrored,
+                    box = worldBox(o, bed),
+                )
+            }
+            // the selected model shows what it has besides its printed parts: modifiers, cut-outs, support shapes
+            // the shape that is being sized and placed stands out from the others, and shows even while it is switched off
+            val edited = if (s.sheet == Sheet.Shape) s.shapeIndex else -1
+            renderer.ghosts = objs.firstOrNull { it.id == sel && (edited >= 0 || it.extras.any { e -> e.on }) }?.let { o ->
+                val data = ghostData(o)
+                val model = modelMatrix(o, bed.originX, bed.originY)
+                val normal = Mat3.inverse(o.xf)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY
+                o.extras.mapIndexedNotNull { k, e ->
+                    if (!e.on && k != edited) return@mapIndexedNotNull null
+                    val id = -(o.id * 4096 + k) - 1
+                    val color = SceneRenderer.displayColor(ghostColor(e.kind, dark), dark)
+                    val alpha = if (edited < 0) 0.36f else if (k == edited) 0.55f else 0.16f
+                    val shape = e.shape
+                    if (shape != null) {
+                        // one unit of its form, brought into the model's frame and from there onto the plate
+                        val w = Mat3.mulRaw(o.xf, shape.m)
+                        val p = shape.place(o.xf)
+                        SceneGhost(id, MadeShape.vertexData(shape.form), floatArrayOf(
+                            w[0], w[3], w[6], 0f, w[1], w[4], w[7], 0f, w[2], w[5], w[8], 0f,
+                            o.x - bed.originX + p[0], o.y - bed.originY + p[1], o.lift + p[2], 1f,
+                        ), Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, Mat3.det(w) < 0f, color, alpha)
+                    } else {
+                        val vertices = data.getOrNull(k)?.takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
+                        SceneGhost(id, vertices, model, normal, o.mirrored, color, alpha)
+                    }
+                }
+            } ?: emptyList()
+            renderer.tower = tower?.let { SceneTower(towerBox(it, bed, objs), it.brim, towerSelected) }
+            val cutObject = if (cut != null) objs.firstOrNull { it.id == sel } else null
+            renderer.cutPlane = if (cut != null && cutObject != null) cutQuad(worldBox(cutObject, bed), cut.axis, cut.pos) else null
             v.requestRender()
         }
     )
 }
 
-/** Axis-aligned world bounds per object (rotation-aware on XY), in renderer coords. */
-private fun worldBoxes(s: AppState): List<Pair<Long, FloatArray>> = s.objects.map { o ->
-    val b = o.mesh.bounds()
-    val r = Math.toRadians(o.rotZ.toDouble()); val c = cos(r).toFloat(); val sn = sin(r).toFloat()
-    var x0 = Float.MAX_VALUE; var y0 = Float.MAX_VALUE; var x1 = -Float.MAX_VALUE; var y1 = -Float.MAX_VALUE
-    for (px in floatArrayOf(b[0], b[3])) for (py in floatArrayOf(b[1], b[4])) {
-        val wx = (px * c - py * sn) * o.scale; val wy = (px * sn + py * c) * o.scale
-        x0 = minOf(x0, wx); x1 = maxOf(x1, wx); y0 = minOf(y0, wy); y1 = maxOf(y1, wy)
+private val NO_VERTICES = FloatArray(0)
+
+/** The model the paint screen is open on, if any. */
+private fun paintObject(s: AppState): PlacedObject? = s.paint?.let { p -> s.objects.firstOrNull { it.id == p.objectId } }
+
+/** Colours of the marks that aren't filaments (ARGB): put it here, keep it away, fuzzy skin. */
+object PaintColors {
+    const val ON = 0xFF3D84F5.toInt()
+    const val OFF = 0xFFE5484D.toInt()
+    const val FUZZY = 0xFFA06CE0.toInt()
+}
+
+/**
+ * The colours of a model while it is painted, by the colour number the engine gives every triangle. Colours: number
+ * k is filament slot k. The other kinds: 0 is the bare model, in a grey that lets the marks stand out, then "here"
+ * and "not here".
+ */
+private fun paintPalette(kind: PaintKind, colors: List<Int>, dark: Boolean): FloatArray {
+    if (kind == PaintKind.Colour) {
+        val out = FloatArray(33 * 3)
+        for (i in 0..32) SceneRenderer.displayColor(colors.getOrElse(i - 1) { colors.first() }, dark).copyInto(out, i * 3)
+        return out
     }
-    val ox = o.x - s.bed.originX; val oy = o.y - s.bed.originY
-    o.id to floatArrayOf(ox + x0, oy + y0, 0f, ox + x1, oy + y1, b[5] * o.scale)
+    val bare = if (dark) floatArrayOf(0.55f, 0.57f, 0.60f) else floatArrayOf(0.76f, 0.78f, 0.80f)
+    val on = SceneRenderer.displayColor(if (kind == PaintKind.Fuzzy) PaintColors.FUZZY else PaintColors.ON, dark)
+    return bare + on + SceneRenderer.displayColor(PaintColors.OFF, dark)
+}
+
+/** The ray under a screen point in the coordinates of an object's mesh: origin, then direction; null if it can't be had. */
+private fun localRay(s: AppState, renderer: SceneRenderer, o: PlacedObject, sx: Float, sy: Float): FloatArray? {
+    val (near, far) = renderer.ray(sx, sy) ?: return null
+    val inv = Mat3.inverse(o.xf) ?: return null
+    val a = toLocal(o, s.bed, inv, near); val b = toLocal(o, s.bed, inv, far)
+    return floatArrayOf(a[0], a[1], a[2], b[0] - a[0], b[1] - a[1], b[2] - a[2])
+}
+
+/**
+ * The colour of every group of an object's mesh: the filament that part, or that painted colour, prints with.
+ * What the filament tool is pointing at ([part], or the painted colour [paint]) is washed with the accent, so it
+ * can be told from the rest of the model; its filament colour is in the tool's own row meanwhile.
+ */
+private fun palette(o: PlacedObject, colors: List<Int>, dark: Boolean, part: Int?, paint: Int?): FloatArray {
+    val groups = o.mesh.groups
+    val out = FloatArray(groups.size * 3)
+    val accent = SceneRenderer.accentColor(dark)
+    for ((i, g) in groups.withIndex()) {
+        val c = SceneRenderer.displayColor(colors.getOrElse(o.slotOf(g[0], g[1])) { colors.first() }, dark)
+        val lit = if (paint != null) g[1] == paint else part != null && g[0] == part
+        if (lit) for (k in 0..2) c[k] = c[k] * 0.25f + accent[k] * 0.75f
+        c.copyInto(out, i * 3)
+    }
+    return out
+}
+
+/** Column-major 4×4: translate(x, y, lift) · xf, in renderer coordinates (bed corner at 0,0). */
+private fun modelMatrix(o: PlacedObject, ox: Float, oy: Float): FloatArray {
+    val m = o.xf
+    return floatArrayOf(
+        m[0], m[3], m[6], 0f,
+        m[1], m[4], m[7], 0f,
+        m[2], m[5], m[8], 0f,
+        o.x - ox, o.y - oy, o.lift, 1f,
+    )
+}
+
+/** Axis-aligned bounds of an object in renderer coordinates: minx, miny, minz, maxx, maxy, maxz. */
+private fun worldBox(o: PlacedObject, bed: Bed): FloatArray {
+    val f = o.footprint()
+    return floatArrayOf(f[0] - bed.originX, f[1] - bed.originY, 0f, f[2] - bed.originX, f[3] - bed.originY, o.size()[2])
+}
+
+/**
+ * The block drawn for the prime tower. It grows with the print, so it is as tall as the tallest model; Orca's own
+ * figure is used when it has one.
+ */
+private fun towerBox(t: Tower, bed: Bed, objs: List<PlacedObject>): FloatArray {
+    val h = if (t.h > 0.5f) t.h else max(objs.maxOfOrNull { it.size()[2] } ?: 0f, 5f)
+    return floatArrayOf(t.x - bed.originX, t.y - bed.originY, 0f, t.x + t.w - bed.originX, t.y + t.d - bed.originY, h)
+}
+
+/** The corners of the cut plane across an object's box, a little wider than the object so it shows all round. */
+private fun cutQuad(b: FloatArray, axis: Int, pos: Float): FloatArray {
+    val m = max(3f, 0.08f * max(b[3] - b[0], max(b[4] - b[1], b[5] - b[2])))
+    val c = b[axis] + pos
+    val x0 = b[0] - m; val x1 = b[3] + m; val y0 = b[1] - m; val y1 = b[4] + m; val z0 = 0f; val z1 = b[5] + m
+    return when (axis) {
+        0 -> floatArrayOf(c, y0, z0, c, y1, z0, c, y1, z1, c, y0, z1)
+        1 -> floatArrayOf(x0, c, z0, x1, c, z0, x1, c, z1, x0, c, z1)
+        else -> floatArrayOf(x0, y0, c, x1, y0, c, x1, y1, c, x0, y1, c)
+    }
+}
+
+private sealed interface Hit {
+    data class Model(val id: Long) : Hit
+    data object Tower : Hit
+}
+
+/** A point on the plate (renderer coordinates) in the coordinates of an object's mesh, or null if its transform can't be undone. */
+private fun toLocal(o: PlacedObject, bed: Bed, inv: FloatArray, p: FloatArray) =
+    Mat3.apply(inv, p[0] - (o.x - bed.originX), p[1] - (o.y - bed.originY), p[2] - o.lift)
+
+/**
+ * What is under a screen point: the model whose surface the ray reaches first, or the prime tower if that comes
+ * before it. Boxes alone get it wrong on a busy plate, where a tall part's box covers the small part beside it. A
+ * tap that misses every surface still selects by box, so thin and tiny parts stay easy to hit.
+ */
+private fun pickScene(s: AppState, renderer: SceneRenderer, sx: Float, sy: Float): Hit? {
+    val (near, far) = renderer.ray(sx, sy) ?: return null
+    var best: Hit? = null; var bestT = Float.MAX_VALUE
+    var boxed: Long? = null; var boxT = Float.MAX_VALUE
+    for (o in s.objects) {
+        val tb = renderer.rayBox(near, far, worldBox(o, s.bed)) ?: continue
+        if (tb < boxT) { boxT = tb; boxed = o.id }
+        // t stays the fraction of the way from near to far under the transform, so it compares across objects
+        val inv = Mat3.inverse(o.xf) ?: continue
+        val a = toLocal(o, s.bed, inv, near); val b = toLocal(o, s.bed, inv, far)
+        val hit = o.mesh.raycast(a[0], a[1], a[2], b[0] - a[0], b[1] - a[1], b[2] - a[2]) ?: continue
+        if (hit[0] < bestT) { bestT = hit[0]; best = Hit.Model(o.id) }
+    }
+    s.tower?.let { t ->
+        val tt = renderer.rayBox(near, far, towerBox(t, s.bed, s.objects))
+        if (tt != null && tt < bestT) { bestT = tt; best = Hit.Tower }
+    }
+    return best ?: boxed?.let { Hit.Model(it) }
+}
+
+/** "Lay flat": turn the selected object so the tapped face points straight down onto the bed. */
+private fun layFlat(s: AppState, renderer: SceneRenderer, sx: Float, sy: Float) {
+    val o = s.objects.firstOrNull { it.id == s.selectedId } ?: run { s.layFlatMode = false; return }
+    val (near, far) = renderer.ray(sx, sy) ?: return
+    val inv = Mat3.inverse(o.xf) ?: run { s.layFlatMode = false; return }
+    val a = toLocal(o, s.bed, inv, near); val b = toLocal(o, s.bed, inv, far)
+    val hit = o.mesh.raycast(a[0], a[1], a[2], b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    if (hit == null) { s.toast = "Tap a face of the selected model"; return }
+    // The face normal on the plate: normals go through the inverse transpose, which keeps them square to a face
+    // that was stretched. Then towards the camera, whichever way the mesh happens to be wound.
+    var n = Mat3.applyT(inv, hit[1], hit[2], hit[3])
+    val vx = far[0] - near[0]; val vy = far[1] - near[1]; val vz = far[2] - near[2]
+    if (n[0] * vx + n[1] * vy + n[2] * vz > 0f) n = floatArrayOf(-n[0], -n[1], -n[2])
+    val l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+    if (l < 1e-9f) return
+    s.transformSelected(Mat3.fromTo(n[0] / l, n[1] / l, n[2] / l, 0f, 0f, -1f))
+    s.layFlatMode = false
 }

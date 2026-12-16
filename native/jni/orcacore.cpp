@@ -3,14 +3,26 @@
 
 #include <jni.h>
 #include <android/log.h>
+#include <malloc.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <map>
 #include <set>
+#include <sstream>
 #include <string>
 
+#include <boost/algorithm/string/case_conv.hpp>
+#include <boost/algorithm/string/predicate.hpp>
+#include <boost/algorithm/string/trim.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/log/core.hpp>
 #include <boost/log/expressions.hpp>
@@ -18,6 +30,7 @@
 #include <nlohmann/json.hpp>
 
 #include "libslic3r/libslic3r.h"
+#include "libslic3r/AppConfig.hpp"
 #include "libslic3r/libslic3r_version.h"
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Model.hpp"
@@ -26,11 +39,39 @@
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/GCode/GCodeProcessor.hpp"
+#include "libslic3r/GCode/ThumbnailData.hpp"
 #include "libslic3r/BoundingBox.hpp"
+#include "libslic3r/Geometry.hpp"
+#include "libslic3r/Orient.hpp"
+#include "libslic3r/FlushVolCalc.hpp"
+#include "libslic3r/Slicing.hpp"
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/TriangleMeshSlicer.hpp"
+#include "libslic3r/GCode/WipeTowerEstimate.hpp"
+#include "libslic3r/miniz_extension.hpp"
+#include "libslic3r/AABBTreeIndirect.hpp"
+#include "libslic3r/TriangleSelector.hpp"
+#include "libslic3r/Flow.hpp"
+#include "libslic3r/calib.hpp"
 
 using json = nlohmann::json;
 using namespace Slic3r;
 namespace fs = boost::filesystem;
+
+// libslic3r's flush-volume calculator calls this, but OrcaSlicer defines it in its desktop GUI
+// (slic3r/Utils/ColorSpaceConvert.cpp), which isn't part of this build. Same code as there.
+void RGB2HSV(float r, float g, float b, float* h, float* s, float* v)
+{
+    float Cmax = std::max(std::max(r, g), b);
+    float Cmin = std::min(std::min(r, g), b);
+    float delta = Cmax - Cmin;
+    if (std::abs(delta) < 0.001) *h = 0.f;
+    else if (Cmax == r) *h = 60.f * fmod((g - b) / delta, 6.f);
+    else if (Cmax == g) *h = 60.f * ((b - r) / delta + 2);
+    else *h = 60.f * ((r - g) / delta + 4);
+    *s = std::abs(Cmax) < 0.001 ? 0.f : delta / Cmax;
+    *v = Cmax;
+}
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "OrcaCore", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "OrcaCore", __VA_ARGS__)
@@ -41,6 +82,10 @@ JavaVM*                       g_vm = nullptr;
 std::mutex                    g_mutex;   // serialises bundle access + slicing
 std::unique_ptr<PresetBundle> g_bundle;
 std::string                   g_vendor;  // vendor currently loaded into g_bundle
+// A brand that is only being looked at in the printer picker. It is loaded beside the one in use,
+// never in its place: everything else here works with g_bundle and must find the chosen printer in it.
+std::unique_ptr<PresetBundle> g_browse;
+std::string                   g_browse_vendor;
 fs::path                      g_profiles;
 std::atomic<Print*>           g_print{nullptr};
 
@@ -73,10 +118,15 @@ const char* type_name(ConfigOptionType t)
     }
 }
 
-// Load the Orca filament library plus one vendor. Caches (.opc) are written next to the JSON.
-void ensure_vendor(const std::string& vendor)
+void drop_browse()
 {
-    if (g_bundle && g_vendor == vendor) return;
+    g_browse.reset();
+    g_browse_vendor.clear();
+}
+
+// Load the Orca filament library plus one vendor. Caches (.opc) are written next to the JSON.
+std::unique_ptr<PresetBundle> load_vendor(const std::string& vendor)
+{
     auto b = std::make_unique<PresetBundle>();
     b->set_generate_vendor_caches(true);
     std::vector<PresetBundle::VendorSource> vs{{PresetBundle::ORCA_FILAMENT_LIBRARY, g_profiles}};
@@ -84,9 +134,39 @@ void ensure_vendor(const std::string& vendor)
     std::vector<std::string> failed;
     auto res = b->load_vendors(vs, ForwardCompatibilitySubstitutionRule::EnableSilent, true, nullptr, &failed);
     if (!failed.empty()) throw Slic3r::RuntimeError("Couldn't load profiles for " + vendor + ": " + res.second);
-    b->update_system_maps();
+    // What the user saved or imported (see "the user's own presets" below). Those built on a preset
+    // of another vendor stay on disk and come in when that vendor is the one loaded.
+    try {
+        b->load_user_presets(DEFAULT_USER_FOLDER_NAME, ForwardCompatibilitySubstitutionRule::EnableSilent);
+    } catch (const std::exception& e) {
+        LOGE("user presets: %s", e.what());
+    }
+    return b;
+}
+
+// Makes `vendor` the brand in use. One that was just looked at in the picker is taken over as it
+// is; otherwise what the picker holds is let go first, so that no more than two are ever loaded.
+void ensure_vendor(const std::string& vendor)
+{
+    if (g_bundle && g_vendor == vendor) return;
+    std::unique_ptr<PresetBundle> b;
+    if (g_browse && g_browse_vendor == vendor) b = std::move(g_browse);
+    drop_browse();
+    if (!b) b = load_vendor(vendor);
     g_bundle = std::move(b);
     g_vendor = vendor;
+}
+
+// The presets of a brand for the printer picker to list, without touching the brand in use.
+PresetBundle& browse_vendor(const std::string& vendor)
+{
+    if (g_bundle && g_vendor == vendor) return *g_bundle;
+    if (!g_browse || g_browse_vendor != vendor) {
+        drop_browse();
+        g_browse = load_vendor(vendor);
+        g_browse_vendor = vendor;
+    }
+    return *g_browse;
 }
 
 std::string printer_model_of(const Preset& p)
@@ -96,6 +176,32 @@ std::string printer_model_of(const Preset& p)
 }
 
 bool listable(const Preset& p) { return p.is_system && p.is_visible && !p.is_default; }
+
+// Saved or imported by the user, as opposed to shipped with Orca.
+bool is_own(const Preset& p) { return !p.is_system && !p.is_default && !p.is_project_embedded; }
+
+// select_preset_by_name() settles for the first preset of the list when it doesn't know the name.
+// Nothing here may quietly work with another preset than the one asked for.
+bool select_exact(PresetCollection& c, const std::string& name)
+{
+    const Preset* p = c.find_preset(name, false, true);
+    if (!p || !p->is_visible) return false;
+    const std::string found = p->name;   // a preset Orca renamed is found under its new name
+    c.select_preset_by_name(found, true);
+    return c.get_selected_preset().name == found;
+}
+
+// The presets of a collection that suit the selected printer: the user's own first, then Orca's.
+json compatible_names(const PresetCollection& c, json& own)
+{
+    json names = json::array();
+    own = json::array();
+    for (const Preset& p : c)
+        if (is_own(p) && p.is_visible && p.is_compatible) { names.push_back(p.name); own.push_back(p.name); }
+    for (const Preset& p : c)
+        if (listable(p) && p.is_compatible) names.push_back(p.name);
+    return names;
+}
 
 json bed_of(const DynamicPrintConfig& cfg)
 {
@@ -136,6 +242,1675 @@ struct JniProgress {
     }
 };
 
+// Apply one user edit. Per-extruder / per-variant vector options keep their length: a single value is
+// written to every slot (the phone UI edits "the" value, Orca stores one per nozzle variant).
+void apply_override(DynamicPrintConfig& cfg, const std::string& key, const std::string& value)
+{
+    try {
+        const ConfigOptionDef* def = print_config_def.get(key);
+        if (!def) return;
+        ConfigOption* opt = cfg.option(key, true);
+        const bool fill = opt->is_vector() && def->type != coPoints && def->type != coStrings
+                          && value.find(',') == std::string::npos;
+        if (fill) {
+            auto* vec = static_cast<ConfigOptionVectorBase*>(opt);
+            std::unique_ptr<ConfigOption> tmp(def->create_empty_option());
+            if (!tmp->deserialize(value, false)) throw Slic3r::RuntimeError("bad value");
+            auto* tv = static_cast<ConfigOptionVectorBase*>(tmp.get());
+            if (tv->size() == 0) return;
+            if (vec->size() == 0) vec->resize(1, tmp.get());
+            for (size_t i = 0; i < vec->size(); ++i) vec->set_at(tmp.get(), i, 0);
+        } else {
+            ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::Disable);
+            cfg.set_deserialize(key, value, ctx);
+        }
+    } catch (const std::exception& e) {
+        LOGE("override %s=%s: %s", key.c_str(), value.c_str(), e.what());
+    }
+}
+
+// One edit of filament slot `idx` on the assembled config, where every filament option holds one
+// value per slot. Options the engine keeps as a single value follow the first slot, like on desktop.
+void apply_override_at(DynamicPrintConfig& cfg, const std::string& key, const std::string& value, const std::vector<size_t>& cols, size_t count)
+{
+    if (cols.empty()) return;
+    try {
+        const ConfigOptionDef* def = print_config_def.get(key);
+        if (!def) return;
+        ConfigOption* opt = cfg.option(key, true);
+        if (!opt->is_vector()) {
+            if (cols.front() == 0) apply_override(cfg, key, value);
+            return;
+        }
+        auto* vec = static_cast<ConfigOptionVectorBase*>(opt);
+        std::unique_ptr<ConfigOption> tmp(def->create_empty_option());
+        if (!tmp->deserialize(value, false)) throw Slic3r::RuntimeError("bad value");
+        if (static_cast<ConfigOptionVectorBase*>(tmp.get())->size() == 0) return;
+        const size_t need = std::max(count, *std::max_element(cols.begin(), cols.end()) + 1);
+        if (vec->size() < need) vec->resize(need, vec->size() == 0 ? tmp.get() : nullptr);
+        for (size_t c : cols) vec->set_at(tmp.get(), c, 0);
+    } catch (const std::exception& e) {
+        LOGE("override[%zu] %s=%s: %s", cols.front(), key.c_str(), value.c_str(), e.what());
+    }
+}
+
+// Where filament `idx` keeps its value of `key` in the config Print::apply() takes. Options that
+// differ per extruder variant hold one value per (filament, variant) there, and filament_self_index
+// names the filament of each; every other filament option has one value per filament.
+std::vector<size_t> slot_columns(const DynamicPrintConfig& cfg, const std::string& key, size_t idx)
+{
+    if (!filament_options_with_variant.count(key)) return {idx};
+    std::vector<size_t> cols;
+    if (auto* self = cfg.option<ConfigOptionInts>("filament_self_index"))
+        for (size_t c = 0; c < self->values.size(); ++c)
+            if (self->values[c] == int(idx) + 1) cols.push_back(c);
+    if (cols.empty()) cols.push_back(idx);
+    return cols;
+}
+
+bool is_bbl(const DynamicPrintConfig& cfg)
+{
+    auto* o = cfg.option<ConfigOptionString>("printer_model");
+    return o && o->value.compare(0, 9, "Bambu Lab") == 0;
+}
+
+struct Rgba { unsigned char r = 255, g = 255, b = 255, a = 255; };
+
+Rgba parse_colour(const std::string& s)
+{
+    Rgba c;
+    if (s.size() >= 7 && s[0] == '#') {
+        try {
+            auto hex = [&](size_t i) { return (unsigned char)std::stoul(s.substr(i, 2), nullptr, 16); };
+            c.r = hex(1); c.g = hex(3); c.b = hex(5);
+            if (s.size() >= 9) c.a = hex(7);
+        } catch (const std::exception&) {}
+    }
+    return c;
+}
+
+// The least each filament has to push through a nozzle, as the desktop flushing dialog works it out
+// (Plater.cpp, get_min_flush_volumes).
+std::vector<int> min_flush_volumes(const DynamicPrintConfig& cfg, size_t nozzle, size_t count)
+{
+    int nozzle_volume = 0;
+    if (const ConfigOption* o = cfg.option("nozzle_volume")) {
+        if (auto* v = dynamic_cast<const ConfigOptionFloatsNullable*>(o); v && !v->values.empty()) nozzle_volume = (int)v->get_at(nozzle);
+        else if (auto* w = dynamic_cast<const ConfigOptionFloats*>(o); w && !w->values.empty()) nozzle_volume = (int)w->get_at(nozzle);
+    }
+    int level = 0;
+    if (auto* o = cfg.option<ConfigOptionInt>("enable_long_retraction_when_cut")) level = o->value;
+    bool machine_on = false;
+    if (auto* o = cfg.option<ConfigOptionBools>("long_retractions_when_cut"); o && nozzle < o->values.size()) machine_on = o->values[nozzle] == 1;
+    std::vector<double> fil_dist, machine_dist;
+    std::vector<unsigned char> fil_on;
+    if (auto* o = cfg.option<ConfigOptionFloats>("filament_retraction_distances_when_cut")) fil_dist = o->values;
+    if (auto* o = cfg.option<ConfigOptionFloats>("retraction_distances_when_cut")) machine_dist = o->values;
+    if (auto* o = cfg.option<ConfigOptionBools>("filament_long_retractions_when_cut")) fil_on = o->values;
+    fil_dist.resize(count, fil_dist.empty() ? 18.0 : fil_dist.front());
+    fil_on.resize(count, fil_on.empty() ? 0 : fil_on.front());
+    const double machine = nozzle < machine_dist.size() ? machine_dist[nozzle] : 18.0;
+    std::vector<int> out;
+    for (size_t i = 0; i < count; ++i) {
+        int retract = level && machine_on ? (int)machine : 0;
+        if (fil_on[i] == 0) retract = 0;
+        else if (fil_on[i] == 1 && level == LongRectrationLevel::EnableFilament)
+            retract = std::isnan(fil_dist[i]) ? (int)machine : (int)fil_dist[i];
+        out.push_back(nozzle_volume - int(PI * 1.75 * 1.75 / 4 * retract));
+    }
+    return out;
+}
+
+// Purge volumes for every filament pair, from the colours: the desktop "Auto-calc" of the flushing dialog.
+// Layout: one count x count block per nozzle, row = filament leaving, column = filament arriving.
+std::vector<double> auto_flush_matrix(const DynamicPrintConfig& cfg, const std::vector<std::string>& colours, int nozzles)
+{
+    const size_t n = colours.size();
+    std::vector<double> m(n * n * nozzles, 0.);
+    std::vector<unsigned char> support;
+    if (auto* o = cfg.option<ConfigOptionBools>("filament_is_support")) support = o->values;
+    support.resize(n, 0);
+    std::vector<Rgba> rgba;
+    for (const std::string& c : colours) rgba.push_back(parse_colour(c));
+    for (int e = 0; e < nozzles; ++e) {
+        int dataset = 0;
+        if (auto* o = cfg.option<ConfigOptionIntsNullable>("nozzle_flush_dataset"); o && !o->values.empty()) dataset = o->get_at(e);
+        const std::vector<int> mins = min_flush_volumes(cfg, e, n);
+        for (size_t from = 0; from < n; ++from)
+            for (size_t to = 0; to < n; ++to) {
+                if (from == to) continue;
+                int v;
+                if (support[to]) v = g_flush_volume_to_support;
+                else {
+                    FlushVolCalculator calc(mins[from], g_max_flush_volume, dataset);
+                    v = calc.calc_flush_vol(rgba[from].a, rgba[from].r, rgba[from].g, rgba[from].b, rgba[to].a, rgba[to].r, rgba[to].g, rgba[to].b);
+                    if (support[from]) v = std::max(v, g_min_flush_volume_from_support);
+                }
+                m[e * n * n + from * n + to] = v;
+            }
+    }
+    return m;
+}
+
+struct Setup {
+    // One value per filament: what the estimates, the model helpers and the app's own questions read.
+    DynamicPrintConfig  config;
+    // The same settings the way the desktop hands them to Print::apply(): one value per filament
+    // *variant*, with filament_self_index telling which filament each belongs to. The G-code
+    // generator finds a filament's own values through that index, so slicing must use this one.
+    DynamicPrintConfig  for_print;
+    size_t              filaments = 1;
+    int                 nozzles   = 1;
+    std::vector<double> auto_flush;   // filaments x filaments, what Orca works out before the user's own volumes
+};
+
+// Printer + process + filament slots + the user's edits, resolved the way the desktop does before it slices.
+// Request: {printer, process, filaments:[{preset, color, overrides:{}}], overrides:{printer,print,project},
+//           flushEdits?:[[from, to, mm3]…], tower?:{x,y}}
+Setup build_config(const json& req)
+{
+    if (!g_bundle) throw Slic3r::RuntimeError("Pick a printer first");
+    const std::string printer = req.at("printer"), process = req.at("process");
+    std::vector<std::string> names, colours;
+    std::vector<json> slot_edits;
+    if (req.contains("filaments"))
+        for (auto& f : req["filaments"]) {
+            names.push_back(f.at("preset").get<std::string>());
+            colours.push_back(f.value("color", std::string("#F2F2F2")));
+            slot_edits.push_back(f.contains("overrides") ? f["overrides"] : json::object());
+        }
+    if (names.empty()) throw Slic3r::RuntimeError("Pick a filament first");
+    const size_t n = names.size();
+
+    if (!select_exact(g_bundle->printers, printer)) throw Slic3r::RuntimeError("The printer preset \"" + printer + "\" is gone. Choose the printer again.");
+    g_bundle->update_compatible(PresetSelectCompatibleType::Never);
+    if (!select_exact(g_bundle->prints, process)) throw Slic3r::RuntimeError("The process preset \"" + process + "\" is gone. Choose another under Process.");
+    for (std::string& name : names) {
+        const Preset* p = g_bundle->filaments.find_preset(name, false, true);
+        if (!p) throw Slic3r::RuntimeError("The filament preset \"" + name + "\" is gone. Choose another under Filament.");
+        name = p->name;
+    }
+    if (!select_exact(g_bundle->filaments, names.front())) throw Slic3r::RuntimeError("The filament preset \"" + names.front() + "\" is gone. Choose another under Filament.");
+    g_bundle->filament_presets = names;
+
+    // select_preset_by_name(force) reset the edited presets; put the user's edits on top so
+    // full_config() resolves them exactly like desktop edits.
+    auto apply_ovr = [&](DynamicPrintConfig& cfg, const char* key) {
+        if (!req.contains("overrides") || !req["overrides"].contains(key)) return;
+        for (auto& [k, v] : req["overrides"][key].items()) apply_override(cfg, k, v.get<std::string>());
+    };
+    apply_ovr(g_bundle->printers.get_edited_preset().config, "printer");
+    apply_ovr(g_bundle->prints.get_edited_preset().config, "print");
+    // A single filament is the edited preset, as on desktop. With several, two slots may share one
+    // preset and still differ, so their edits go on the assembled config below.
+    if (n == 1)
+        for (auto& [k, v] : slot_edits[0].items()) apply_override(g_bundle->filaments.get_edited_preset().config, k, v.get<std::string>());
+
+    const int nozzles = std::max(1, g_bundle->get_printer_extruder_count());
+    DynamicPrintConfig& pc = g_bundle->project_config;
+    pc.apply_only(FullPrintConfig::defaults(), pc.keys());   // nothing left over from the previous request
+    pc.option<ConfigOptionEnum<BedType>>("curr_bed_type", true)->value = g_bundle->printers.get_edited_preset().get_default_bed_type(g_bundle.get());
+    pc.option<ConfigOptionStrings>("filament_colour", true)->values = colours;
+    pc.option<ConfigOptionStrings>("filament_multi_colour", true)->values = colours;
+    pc.option<ConfigOptionStrings>("filament_colour_type", true)->values.assign(n, "1");
+    {
+        // Filament i sits on tool i of a tool changer and on the only nozzle everywhere else; the
+        // engine regroups them itself where a printer allows it.
+        std::vector<int>& map = pc.option<ConfigOptionInts>("filament_map", true)->values;
+        map.assign(n, 1);
+        for (size_t i = 0; i < n && int(i) < nozzles; ++i) map[i] = int(i) + 1;
+    }
+    pc.option<ConfigOptionInts>("filament_nozzle_map", true)->values.assign(n, 0);
+    pc.option<ConfigOptionInts>("filament_volume_map", true)->values.assign(n, (int)nvtStandard);
+    pc.option<ConfigOptionFloats>("flush_multiplier", true)->values.assign(nozzles, 1.);
+    pc.option<ConfigOptionFloats>("flush_volumes_vector", true)->values.assign(2 * n, 140.);
+    pc.option<ConfigOptionFloats>("flush_volumes_matrix", true)->values.assign(n * n * nozzles, 0.);
+    apply_ovr(pc, "project");
+
+    Setup s;
+    s.filaments = n;
+    s.nozzles   = nozzles;
+    s.config    = g_bundle->full_config();
+    s.for_print = g_bundle->full_config(false);
+    DynamicPrintConfig& config = s.config;
+    if (n > 1)
+        for (size_t i = 0; i < n; ++i)
+            for (auto& [k, v] : slot_edits[i].items()) {
+                apply_override_at(config, k, v.get<std::string>(), {i}, n);
+                apply_override_at(s.for_print, k, v.get<std::string>(), slot_columns(s.for_print, k, i), n);
+            }
+    for (DynamicPrintConfig* c : {&s.config, &s.for_print})
+        if (auto* nv = c->option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true); nv->values.empty())
+            nv->values.resize(nozzles, nvtStandard);
+
+    std::vector<double> flush = auto_flush_matrix(config, colours, nozzles);
+    s.auto_flush.assign(flush.begin(), flush.begin() + n * n);
+    // Volumes the user typed over the automatic ones, as on the desktop flushing dialog.
+    if (req.contains("flushEdits") && req["flushEdits"].is_array())
+        for (auto& e : req["flushEdits"]) {
+            if (!e.is_array() || e.size() != 3) continue;
+            const int from = e[0].get<int>(), to = e[1].get<int>();
+            if (from < 0 || to < 0 || from >= (int)n || to >= (int)n || from == to) continue;
+            for (int x = 0; x < nozzles; ++x) flush[x * n * n + from * n + to] = std::max(0., e[2].get<double>());
+        }
+    for (DynamicPrintConfig* c : {&s.config, &s.for_print}) {
+        c->option<ConfigOptionFloats>("flush_volumes_matrix", true)->values = flush;
+        if (req.contains("tower") && req["tower"].is_object()) {
+            c->option<ConfigOptionFloats>("wipe_tower_x", true)->values = {req["tower"].value("x", 0.)};
+            c->option<ConfigOptionFloats>("wipe_tower_y", true)->values = {req["tower"].value("y", 0.)};
+        }
+    }
+    return s;
+}
+
+Matrix3d read_xf(const json& o)
+{
+    Matrix3d m = Matrix3d::Identity();
+    if (o.contains("xf") && o["xf"].size() == 9)
+        for (int i = 0; i < 9; ++i) m(i / 3, i % 3) = o["xf"][i].get<double>();
+    return m;
+}
+
+// The files of one plate object: "paths" when it is made of several (files that share one frame of
+// reference, kept where they are as the parts of one model), else "path".
+std::vector<std::string> sources_of(const json& o)
+{
+    std::vector<std::string> v;
+    if (o.contains("paths") && o["paths"].is_array())
+        for (auto& p : o["paths"]) v.push_back(p.get<std::string>());
+    if (v.empty()) v.push_back(o.at("path").get<std::string>());
+    return v;
+}
+
+std::vector<std::string> split_lines(const std::string& s)
+{
+    std::vector<std::string> v;
+    size_t from = 0;
+    while (from <= s.size()) {
+        size_t to = s.find('\n', from);
+        if (to == std::string::npos) to = s.size();
+        if (to > from) v.push_back(s.substr(from, to - from));
+        from = to + 1;
+    }
+    return v;
+}
+
+// Files already read during one request: a plate often holds several objects out of one file.
+using FileCache = std::map<std::string, std::unique_ptr<Model>>;
+
+const Model& read_file(const std::string& path, FileCache& cache)
+{
+    auto it = cache.find(path);
+    if (it == cache.end())
+        // LoadModel is what makes the 3MF readers import geometry.
+        it = cache.emplace(path, std::unique_ptr<Model>(new Model(Model::read_from_file(
+                 path, nullptr, nullptr, LoadStrategy::LoadModel | LoadStrategy::AddDefaultInstances)))).first;
+    return *it->second;
+}
+
+// ---------------------------------------------------------------- what is painted on a model
+// Orca stores four kinds of painting on the triangles of a part; the app numbers them like this.
+enum PaintKind { pkColour = 0, pkSupport = 1, pkSeam = 2, pkFuzzy = 3, pkCount = 4 };
+const char PAINT_LETTERS[pkCount] = {'c', 's', 'm', 'f'};
+
+FacetsAnnotation& annotation(ModelVolume& v, int kind)
+{
+    switch (kind) {
+    case pkSupport: return v.supported_facets;
+    case pkSeam:    return v.seam_facets;
+    case pkFuzzy:   return v.fuzzy_skin_facets;
+    default:        return v.mmu_segmentation_facets;
+    }
+}
+const FacetsAnnotation& annotation(const ModelVolume& v, int kind) { return annotation(const_cast<ModelVolume&>(v), kind); }
+
+// What was painted in the app lives in a file of its own beside the files the shape comes from, so
+// those stay as the user gave them. It is one of the object's files, told apart by its name.
+bool is_paint_file(const std::string& path) { return boost::algorithm::iends_with(path, ".orcapaint"); }
+
+std::vector<std::string> model_files(const std::vector<std::string>& paths)
+{
+    std::vector<std::string> v;
+    for (const std::string& p : paths) if (!is_paint_file(p)) v.push_back(p);
+    return v;
+}
+
+// The paint file: a line "orcapaint 1", then for every printable part "part <index> <triangles>"
+// followed by one line per painted triangle, "<kind letter> <triangle> <code>", the code being the
+// text Orca itself writes into a 3MF for that triangle (how it is split, and the state of each piece).
+bool write_paint(const ModelObject& mo, const std::string& path)
+{
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << "orcapaint 1\n";
+    int index = 0;
+    for (const ModelVolume* v : mo.volumes) {
+        if (!v->is_model_part()) continue;
+        out << "part " << index++ << ' ' << v->mesh().its.indices.size() << '\n';
+        for (int kind = 0; kind < pkCount; ++kind) {
+            const FacetsAnnotation& a = annotation(*v, kind);
+            for (const auto& entry : a.get_data().triangles_to_split) {
+                const std::string code = a.get_triangle_as_string(entry.triangle_idx);
+                if (!code.empty()) out << PAINT_LETTERS[kind] << ' ' << entry.triangle_idx << ' ' << code << '\n';
+            }
+        }
+    }
+    out.flush();
+    return bool(out);
+}
+
+// Puts the paint of a paint file on the model. A part the file lists gets exactly what the file
+// says, in place of anything its own file painted on it; a part whose triangle count no longer
+// matches (the shape under the paint changed) is left alone, as is one the file doesn't list.
+void read_paint(ModelObject& mo, const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::string line;
+    if (!in || !std::getline(in, line) || line.compare(0, 11, "orcapaint 1") != 0) {
+        LOGE("paint file %s: not readable", path.c_str());
+        return;
+    }
+    std::vector<ModelVolume*> parts;
+    for (ModelVolume* v : mo.volumes) if (v->is_model_part()) parts.push_back(v);
+    ModelVolume* v = nullptr;
+    long count = 0, last[pkCount] = {};
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.size() < 5) continue;
+        if (line.compare(0, 5, "part ") == 0) {
+            int index = -1; long triangles = -1;
+            v = nullptr;
+            if (sscanf(line.c_str() + 5, "%d %ld", &index, &triangles) == 2 && index >= 0 && index < (int)parts.size()
+                && (long)parts[index]->mesh().its.indices.size() == triangles) {
+                v = parts[index];
+                count = triangles;
+                for (int kind = 0; kind < pkCount; ++kind) {
+                    annotation(*v, kind).set_data(TriangleSelector::TriangleSplittingData());
+                    last[kind] = -1;
+                }
+            } else
+                LOGE("paint file %s: part %d doesn't match the model any more", path.c_str(), index);
+            continue;
+        }
+        if (!v || line[1] != ' ') continue;
+        int kind = -1;
+        for (int k = 0; k < pkCount; ++k) if (line[0] == PAINT_LETTERS[k]) kind = k;
+        if (kind < 0) continue;
+        char* end = nullptr;
+        const long triangle = strtol(line.c_str() + 2, &end, 10);
+        // the engine takes the triangles of a part in rising order, and trusts the code to be hexadecimal
+        if (end == line.c_str() + 2 || *end != ' ' || triangle <= last[kind] || triangle >= count) continue;
+        const std::string code(end + 1);
+        if (code.empty() || code.find_first_not_of("0123456789ABCDEF") != std::string::npos) continue;
+        annotation(*v, kind).set_triangle_from_string((int)triangle, code);
+        last[kind] = triangle;
+    }
+    for (ModelVolume* part : parts)
+        for (int kind = 0; kind < pkCount; ++kind) annotation(*part, kind).shrink_to_fit();
+}
+
+// What a file says about an object besides its shape.
+struct FileFacts {
+    int   filament = 0;             // the filament number the file gives the object, 0 = none
+    Vec3d origin = Vec3d::Zero();   // where its centre sits in the file's own coordinates
+};
+
+// ---------------------------------------------------------------- settings of a model's own
+// What a single model, one of its parts, a modifier or a height range can be given of its own. The
+// desktop's rule (SettingsFactory::get_options): everything a region is printed with for all four,
+// what an object is printed with as well for the model, and the layer height for a height range.
+// The filament of a model and of its parts is not among them: the app has those itself (`filament`,
+// `parts`). A modifier's is, as "extruder": it is one of the things a modifier changes.
+enum SettingScope { ssModel, ssPart, ssModifier, ssRange };
+
+const std::set<std::string>& static_keys(bool of_object)
+{
+    static const std::set<std::string> region = [] { const t_config_option_keys k = PrintRegionConfig().keys(); return std::set<std::string>(k.begin(), k.end()); }();
+    static const std::set<std::string> object = [] { const t_config_option_keys k = PrintObjectConfig().keys(); return std::set<std::string>(k.begin(), k.end()); }();
+    return of_object ? object : region;
+}
+
+bool scope_takes(SettingScope scope, const std::string& key)
+{
+    if (key == "extruder") return scope == ssModifier;
+    // which nozzle variant each value of the process belongs to: bookkeeping, not a setting
+    if (key == "print_extruder_id" || key == "print_extruder_variant") return false;
+    if (static_keys(false).count(key)) return true;
+    if (scope == ssRange) return key == "layer_height";
+    return scope == ssModel && static_keys(true).count(key);
+}
+
+// The settings in `config` that `scope` takes, as {key: value the way Orca writes it}.
+json own_settings(const ModelConfig& config, SettingScope scope)
+{
+    json j = json::object();
+    for (const std::string& key : config.keys())
+        if (scope_takes(scope, key)) j[key] = config.opt_serialize(key);
+    return j;
+}
+
+// Puts {key: value} on a model, a part, a modifier or a height range. What the scope doesn't take,
+// what Orca doesn't know and values it can't read are left out. A modifier's filament is a slot
+// number (from 1), kept within the `filaments` there are.
+void set_own_settings(ModelConfig& config, const json& values, SettingScope scope, size_t filaments)
+{
+    if (!values.is_object()) return;
+    for (auto& [key, value] : values.items()) {
+        if (!value.is_string() || !scope_takes(scope, key)) continue;
+        const std::string text = value.get<std::string>();
+        if (key == "extruder") {
+            const int slot = atoi(text.c_str());
+            if (slot >= 1) config.set_key_value(key, new ConfigOptionInt(std::min(slot, (int)filaments)));
+            continue;
+        }
+        if (!print_config_def.get(key)) continue;
+        try {
+            ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::Disable);
+            config.set_deserialize(key, text, ctx);
+        } catch (const std::exception& e) {
+            LOGE("own setting %s: %s", key.c_str(), e.what());
+        }
+    }
+}
+
+// The settings of `from` that `scope` takes, onto `to`; what `to` already has stays.
+void keep_own_settings(ModelConfig& to, const ModelConfig& from, SettingScope scope)
+{
+    for (const std::string& key : from.keys())
+        if (scope_takes(scope, key) && !to.has(key))
+            if (const ConfigOption* opt = from.option(key)) to.set_key_value(key, opt->clone());
+}
+
+// Which of a model's volumes that aren't printable parts come along, by their number in the order
+// of the files (see merge_objects). `kept` comes back with the numbers of those that did, in the
+// order they have in the model.
+struct ExtraChoice {
+    std::function<bool(size_t, const ModelVolume&)> take;   // none: all of them
+    std::vector<size_t> kept;
+};
+
+// What a volume that isn't a printable part is to its model, in the app's words.
+const char* extra_kind(const ModelVolume& v)
+{
+    if (v.is_modifier())         return "modifier";
+    if (v.is_negative_volume())  return "negative";
+    if (v.is_support_blocker())  return "blocker";
+    if (v.is_support_enforcer()) return "enforcer";
+    return "seam";   // one of the shapes that say where the seam goes
+}
+
+// One ModelObject in `model` from objects read from files, centred on the origin. Every volume of
+// every source object becomes a volume of it, placed as the file places it, so a model saved in
+// several parts (or as several files drawn to fit together) keeps its parts: each can print with
+// its own filament. Kept from the files: the shapes, their names, the filament number of each part
+// and what was painted on them (colours, supports, seams, fuzzy skin); the volumes that aren't
+// printed themselves (modifiers, negative parts, support blockers and enforcers, seam shapes), in
+// the order of the files; and the settings the model, its parts, its modifiers and its height
+// ranges have of their own. That is what the file says: what is sliced is what the request says
+// (see add_plate_object), which starts out as this (see describe_object).
+ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& sources, const std::string& fallback_name, FileFacts* facts = nullptr,
+                           ExtraChoice* extras = nullptr)
+{
+    ModelObject* mo = model.add_object();
+    bool printable = false;
+    size_t extra = 0;
+    for (const ModelObject* src : sources) {
+        if (mo->name.empty()) mo->name = src->name;
+        int object_filament = 0;
+        if (const ConfigOption* e = src->config.option("extruder")) object_filament = e->getInt();
+        if (facts && facts->filament == 0) facts->filament = object_filament;
+        // several objects made one: a setting two of them have is the first one's, as when the desktop merges objects
+        keep_own_settings(mo->config, src->config, ssModel);
+        if (mo->layer_config_ranges.empty())
+            for (const auto& [range, config] : src->layer_config_ranges)
+                if (range.second > range.first) keep_own_settings(mo->layer_config_ranges[range], config, ssRange);
+        const Transform3d it = src->instances.empty() ? Transform3d::Identity() : src->instances.front()->get_matrix();
+        for (const ModelVolume* v : src->volumes) {
+            if (v->mesh().its.indices.empty()) continue;
+            if (!v->is_model_part()) {
+                const size_t number = extra++;
+                if (extras) {
+                    if (extras->take && !extras->take(number, *v)) continue;
+                    extras->kept.push_back(number);
+                }
+            }
+            const Transform3d t = it * v->get_matrix();
+            const bool mirrored = t.linear().determinant() < 0;
+            TriangleMesh m = v->mesh();
+            m.transform(t, mirrored);
+            ModelVolume* nv = mo->add_volume(std::move(m), v->type());
+            nv->name = !v->name.empty() ? v->name : !src->name.empty() ? src->name : fallback_name;
+            if (v->is_modifier()) {
+                keep_own_settings(nv->config, v->config, ssModifier);
+                continue;
+            }
+            if (!v->is_model_part()) continue;
+            printable = true;
+            keep_own_settings(nv->config, v->config, ssPart);
+            int filament = object_filament;
+            if (const ConfigOption* e = v->config.option("extruder")) if (e->getInt() > 0) filament = e->getInt();
+            if (filament > 0) nv->config.set_key_value("extruder", new ConfigOptionInt(filament));
+            // Painting is stored per triangle, in the order of the triangles; a mirrored placement
+            // re-winds them, which the stored painting doesn't follow.
+            if (!mirrored) {
+                nv->mmu_segmentation_facets.assign(v->mmu_segmentation_facets);
+                nv->supported_facets.assign(v->supported_facets);
+                nv->seam_facets.assign(v->seam_facets);
+                nv->fuzzy_skin_facets.assign(v->fuzzy_skin_facets);
+            }
+        }
+    }
+    if (!printable) {
+        model.delete_object(mo);
+        throw Slic3r::RuntimeError("Nothing printable in " + fallback_name);
+    }
+    if (mo->name.empty()) mo->name = fallback_name;
+    mo->add_instance();
+    if (facts) facts->origin = mo->raw_mesh_bounding_box().center();
+    mo->center_around_origin(false);
+    return mo;
+}
+
+// A plate object from its files (STL, 3MF, OBJ, AMF…: whatever libslic3r reads). `pick` < 0 takes
+// everything in them as one model; `pick` = k takes only the k-th object of the first file, for a
+// file that holds several models. Files after the first are parts added to the model: always whole.
+// A paint file among them (see write_paint) is what was painted on the model in the app.
+ModelObject* load_merged(Model& model, const std::vector<std::string>& files, int pick, FileCache& cache, FileFacts* facts = nullptr,
+                         ExtraChoice* extras = nullptr)
+{
+    const std::vector<std::string> paths = model_files(files);
+    std::vector<const ModelObject*> sources;
+    for (size_t f = 0; f < paths.size(); ++f) {
+        int index = 0;
+        for (const ModelObject* src : read_file(paths[f], cache).objects)
+            if (f > 0 || pick < 0 || index++ == pick) sources.push_back(src);
+    }
+    if (sources.empty()) throw Slic3r::RuntimeError("No objects in " + (paths.empty() ? std::string("the file") : paths.front()));
+    ModelObject* mo = merge_objects(model, sources, fs::path(paths.front()).stem().string(), facts, extras);
+    for (const std::string& file : files)
+        if (is_paint_file(file)) read_paint(*mo, file);
+    return mo;
+}
+
+// The filament colours a 3MF project was saved with ("#RRGGBB" or "#RRGGBBAA"), in filament order;
+// empty for anything else. They tell which colour each painted area and each part was meant to have.
+std::vector<std::string> file_colours(const std::string& path)
+{
+    std::vector<std::string> colours;
+    if (!boost::algorithm::iends_with(path, ".3mf")) return colours;
+    mz_zip_archive zip;
+    mz_zip_zero_struct(&zip);
+    if (!open_zip_reader(&zip, path)) return colours;
+    const int idx = mz_zip_reader_locate_file(&zip, "Metadata/project_settings.config", nullptr, 0);
+    mz_zip_archive_file_stat st;
+    if (idx >= 0 && mz_zip_reader_file_stat(&zip, idx, &st) && st.m_uncomp_size > 0 && st.m_uncomp_size < (16u << 20)) {
+        std::string text((size_t)st.m_uncomp_size, '\0');
+        if (mz_zip_reader_extract_to_mem(&zip, idx, text.data(), text.size(), 0)) {
+            const json j = json::parse(text, nullptr, false);
+            if (j.is_object() && j.contains("filament_colour") && j["filament_colour"].is_array())
+                for (auto& c : j["filament_colour"])
+                    if (c.is_string()) colours.push_back(c.get<std::string>());
+        }
+    }
+    close_zip_reader(&zip);
+    return colours;
+}
+
+// A shape made in the app, as one more volume of `mo` that isn't printed itself:
+// {kind, form, m[9], at[3], use, name?, config?:{}}. `form` is a "box", a "cylinder" standing on its
+// own Z or a "sphere", one unit across and centred on its middle; `m` (row-major 3×3) takes that
+// into the frame of the model's mesh (the one merge_objects leaves the model in) and `at` is where
+// its middle goes there. So it turns and resizes with the model, like a volume of the model's file.
+// `kind` says what it is to the model in the words of extra_kind: a "modifier" (with `config`, its
+// settings), a "negative" part, a support "blocker" or "enforcer".
+void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
+{
+    if (!sh.is_object() || !sh.value("use", true)) return;
+    if (!sh.contains("m") || !sh["m"].is_array() || sh["m"].size() != 9 || !sh.contains("at") || !sh["at"].is_array() || sh["at"].size() != 3) return;
+    Transform3d t = Transform3d::Identity();
+    for (int i = 0; i < 9; ++i) {
+        if (!sh["m"][i].is_number()) return;
+        t.linear()(i / 3, i % 3) = sh["m"][i].get<double>();
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!sh["at"][i].is_number()) return;
+        t.translation()(i) = sh["at"][i].get<double>();
+    }
+    // a shape squeezed flat has no inside: nothing it could change
+    const double det = t.linear().determinant();
+    if (!t.matrix().allFinite() || !(std::abs(det) > 1e-9)) return;
+    const std::string form = sh.value("form", std::string("box")), kind = sh.value("kind", std::string("modifier"));
+    TriangleMesh mesh;
+    if (form == "cylinder")    { mesh = make_cylinder(0.5, 1., 2. * PI / 120.); mesh.translate(0.f, 0.f, -0.5f); }
+    else if (form == "sphere")   mesh = make_sphere(0.5, 2. * PI / 72.);
+    else                       { mesh = make_cube(1., 1., 1.); mesh.translate(-0.5f, -0.5f, -0.5f); }
+    mesh.transform(t, det < 0.);
+    const ModelVolumeType type = kind == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : kind == "blocker" ? ModelVolumeType::SUPPORT_BLOCKER
+                               : kind == "enforcer" ? ModelVolumeType::SUPPORT_ENFORCER : ModelVolumeType::PARAMETER_MODIFIER;
+    ModelVolume* v = mo.add_volume(std::move(mesh), type);
+    v->name = sh.value("name", std::string());
+    if (v->is_modifier() && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
+}
+
+// One plate object from its request entry:
+// {path | paths[], object?, name, x, y, xf[9], filament, parts?:[slot…], paint?:[slot…],
+//  config?:{}, partConfig?:[{}…], extras?:[{use, config?:{}}…], shapes?:[{…}…], ranges?:[{from, to, config?:{}}…]}.
+// `object` picks one model out of a file that holds several (see load_merged).
+// The instance is translate(x, y) · xf, then dropped onto the bed: the same transform the viewer shows.
+// `filament` is the slot of the model (1-based); `parts` gives its printable parts their own, in file
+// order (0 = the model's); `paint[k-1]` is the slot for what the file painted with its filament k
+// (0 = not painted: those areas print like the rest of their part). Without `paint`, painting is dropped.
+// What the model has of its own is what the request says, whatever its files say: `config` are the
+// settings of the model, `partConfig` those of its printable parts in file order; `extras` says of
+// each of its other volumes (modifiers, negative parts, support blockers and enforcers, seam shapes,
+// in file order) whether it is used and, for a modifier, gives its settings; `ranges` are its height
+// ranges, in mm up from the plate, with theirs. A request without `extras` takes those volumes along
+// except the modifiers: what plates saved before the app knew of them got. `shapes` are the ones made
+// in the app (see add_made_shape); they come after the files'. `layer_height` is what a height range
+// that doesn't say prints with.
+ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, FileCache& cache, double layer_height = 0.2)
+{
+    const json none = json::array();
+    auto list = [&](const char* key) -> const json& { return o.contains(key) && o[key].is_array() ? o[key] : none; };
+    const bool chosen = o.contains("extras") && o["extras"].is_array();
+    const json& extras = list("extras");
+    ExtraChoice choice;
+    choice.take = [&](size_t k, const ModelVolume& v) {
+        if (!chosen || k >= extras.size() || !extras[k].is_object()) return !v.is_modifier();
+        return extras[k].value("use", false);
+    };
+    ModelObject* mo = load_merged(model, sources_of(o), o.value("object", -1), cache, nullptr, &choice);
+    if (o.contains("name")) mo->name = o["name"].get<std::string>();
+    Transform3d t = Transform3d::Identity();
+    t.linear() = read_xf(o);
+    t.translation() = Vec3d(o.value("x", 0.0), o.value("y", 0.0), 0.0);
+    mo->instances.front()->set_transformation(Geometry::Transformation(t));
+    mo->ensure_on_bed();
+
+    const int n = (int)filaments;
+    const json& parts = list("parts");
+    const json& paint = list("paint");
+    const json& part_config = list("partConfig");
+    EnforcerBlockerStateMap states;
+    bool any_paint = false;
+    for (size_t k = 0; k < states.size(); ++k) {
+        const int slot = k >= 1 && k <= paint.size() ? paint[k - 1].get<int>() : 0;
+        states[k] = slot >= 1 && slot <= n && slot <= (int)EnforcerBlockerType::ExtruderMax ? EnforcerBlockerType(slot) : EnforcerBlockerType::NONE;
+        any_paint |= states[k] != EnforcerBlockerType::NONE;
+    }
+    size_t part = 0, extra = 0;
+    for (ModelVolume* v : mo->volumes) {
+        // what the file put there is in the filament numbers and the settings of the project it was saved from
+        v->config.reset();
+        if (!v->is_model_part()) {
+            const size_t k = extra < choice.kept.size() ? choice.kept[extra] : extras.size();
+            ++extra;
+            if (v->is_modifier() && k < extras.size() && extras[k].contains("config")) set_own_settings(v->config, extras[k]["config"], ssModifier, filaments);
+            continue;
+        }
+        const int slot = part < parts.size() ? parts[part].get<int>() : 0;
+        if (part < part_config.size()) set_own_settings(v->config, part_config[part], ssPart, filaments);
+        ++part;
+        if (slot >= 1) v->config.set_key_value("extruder", new ConfigOptionInt(std::min(slot, n)));
+        if (v->mmu_segmentation_facets.empty()) continue;
+        const std::vector<bool>& used = v->mmu_segmentation_facets.get_data().used_states;
+        bool keeps = false, changes = false;
+        for (size_t k = 1; k < used.size() && k < states.size(); ++k)
+            if (used[k]) {
+                keeps   |= states[k] != EnforcerBlockerType::NONE;
+                changes |= states[k] != EnforcerBlockerType(k);
+            }
+        if (!any_paint || !keeps) v->mmu_segmentation_facets.reset();
+        else if (changes) v->mmu_segmentation_facets.remap_states(*v, states);
+    }
+    // The model stands on the bed by now: a shape that reaches below it, or beside it, moves nothing.
+    for (const json& sh : list("shapes")) add_made_shape(*mo, sh, filaments);
+    const int slot = std::clamp(o.value("filament", 1), 1, n);
+    mo->config.reset();
+    if (o.contains("config")) set_own_settings(mo->config, o["config"], ssModel, filaments);
+    mo->config.set_key_value("extruder", new ConfigOptionInt(slot));
+
+    // Height ranges. Orca reads the layer height of every range without looking whether it has one.
+    mo->layer_config_ranges.clear();
+    if (const ConfigOption* own = mo->config.option("layer_height")) layer_height = own->getFloat();
+    for (const json& r : list("ranges")) {
+        if (!r.is_object()) continue;
+        const double from = std::max(0., r.value("from", 0.)), to = r.value("to", 0.);
+        if (!(to > from + EPSILON)) continue;
+        ModelConfig& config = mo->layer_config_ranges[{from, to}];
+        if (r.contains("config")) set_own_settings(config, r["config"], ssRange, filaments);
+        const ConfigOption* h = config.option("layer_height");
+        if (!h || !(h->getFloat() > 0.)) config.set_key_value("layer_height", new ConfigOptionFloat(layer_height));
+    }
+    return mo;
+}
+
+// Variable layer height from the recipe {quality 0..1, smooth, radius, keepMin}: the desktop's
+// "Adaptive" and "Smooth" buttons, in that order.
+std::vector<double> variable_profile(const DynamicPrintConfig& config, const ModelObject& mo, const Vec3d& shrink, const json& spec,
+                                     SlicingParameters* params_out = nullptr)
+{
+    SlicingParameters sp = PrintObject::slicing_parameters(config, mo, 0.f, shrink);
+    if (params_out) *params_out = sp;
+    const float quality = std::clamp(spec.value("quality", 0.5f), 0.f, 1.f);
+    std::vector<double> profile = layer_height_profile_adaptive(sp, mo, quality);
+    if (spec.value("smooth", true)) {
+        const unsigned radius = (unsigned)std::clamp(spec.value("radius", 5), 1, 10);
+        profile = smooth_height_profile(profile, sp, HeightProfileSmoothingParams(radius, spec.value("keepMin", false)));
+    }
+    return profile;
+}
+
+// ---------------------------------------------------------------- painting on a model
+// Orca's own painting engine (TriangleSelector), driven by a finger instead of a mouse. One model is
+// painted at a time; it stays loaded between calls, with the paint of the kind being worked on
+// unpacked into a selector per part.
+
+class PaintSelector : public TriangleSelector {
+public:
+    explicit PaintSelector(const TriangleMesh& mesh) : TriangleSelector(mesh) {}
+
+    // How many triangles the part is drawn with right now: painting splits them along the brush.
+    size_t leaves() const
+    {
+        size_t n = 0;
+        for (const Triangle& tr : m_triangles) if (tr.valid() && !tr.is_split()) ++n;
+        return n;
+    }
+
+    // Those triangles as the viewer draws them: three corners of position, normal and colour number
+    // (7 floats each). The colour number is the paint state; where nothing is painted it is `base`.
+    float* write(float* out, const Transform3f& place, int base) const
+    {
+        for (const Triangle& tr : m_triangles) {
+            if (!tr.valid() || tr.is_split()) continue;
+            const Vec3f a = place * m_vertices[tr.verts_idxs[0]].v, b = place * m_vertices[tr.verts_idxs[1]].v, c = place * m_vertices[tr.verts_idxs[2]].v;
+            Vec3f n = (b - a).cross(c - a);
+            const float l = n.norm();
+            if (l > 0.f) n /= l;
+            const int state = int(tr.get_state());
+            const float colour = float(state == 0 ? base : state);
+            for (const Vec3f* at : {&a, &b, &c}) {
+                *out++ = at->x(); *out++ = at->y(); *out++ = at->z();
+                *out++ = n.x();   *out++ = n.y();   *out++ = n.z();
+                *out++ = colour;
+            }
+        }
+        return out;
+    }
+
+    // select_patch() cuts triangles along the edge of the brush until their sides are shorter than a
+    // limit, which the desktop sets to 0.05 mm whenever the brush changes size. A phone draws and
+    // slices the result too, and a finger is nowhere near that exact, so the limit here is coarser.
+    // Telling the selector it has already seen this brush size keeps it from going back to its own.
+    void brush_detail(float radius_sqr)
+    {
+        m_old_cursor_radius_sqr = radius_sqr;
+        set_edge_limit(std::clamp(std::sqrt(radius_sqr) / 8.f, 0.1f, 0.25f));
+    }
+};
+
+// The brush radius the way a cursor keeps it (TriangleSelector::Cursor's constructor).
+float cursor_radius_sqr(const Transform3d& trafo, float radius_world)
+{
+    const Vec3d sf = Geometry::Transformation(trafo).get_scaling_factor();
+    if (is_approx(sf(0), sf(1)) && is_approx(sf(1), sf(2))) return float(Slic3r::sqr(radius_world / sf(0)));
+    return Slic3r::sqr(radius_world);
+}
+
+struct PaintPart {
+    ModelVolume*                   volume = nullptr;
+    Transform3d                    to_part = Transform3d::Identity();   // the model's frame -> the part's own
+    Transform3f                    place = Transform3f::Identity();     // and back, for drawing
+    Transform3d                    trafo = Transform3d::Identity();     // the part on the plate: what the brush size is measured in
+    Transform3d                    turn = Transform3d::Identity();      // the same without the move
+    AABBTreeIndirect::Tree3f       tree;
+    std::unique_ptr<PaintSelector> selector;                            // of the kind being painted
+    int                            slot = 1;                            // the filament it prints with where no colour is painted
+    bool                           touched = false;                     // by the stroke in progress
+};
+
+// A point of the surface under the finger, in the coordinates of the part it is on.
+struct PaintHit {
+    int   part  = -1;
+    int   facet = -1;
+    Vec3f at    = Vec3f::Zero();
+    Vec3f eye   = Vec3f::Zero();   // where the ray came from
+};
+
+// What some parts looked like on the other side of a stroke, to go back (or forward again) to.
+struct PaintStep {
+    int kind = 0;
+    std::vector<std::pair<int, TriangleSelector::TriangleSplittingData>> parts;
+};
+
+struct PaintSession {
+    Model                  model;
+    ModelObject*           object = nullptr;
+    std::vector<PaintPart> parts;
+    int                    kind = -1;
+    std::vector<PaintStep> undo, redo;
+    int                    steps = 0;       // strokes in effect; 0 = the model is as it was opened
+    PaintHit               last, ahead;     // of the stroke in progress: the last point painted, and one too close to it to paint yet
+    bool                   has_ahead = false;
+};
+
+std::mutex                    g_paint_mutex;
+std::unique_ptr<PaintSession> g_paint;
+
+const size_t PAINT_UNDO_STEPS = 40;
+enum PaintTool { ptBrush = 0, ptSmartFill = 1, ptBucketFill = 2 };
+
+// The stroke in progress is over: its result goes onto the model, and what was there before is kept for undo.
+void paint_close_step(PaintSession& s)
+{
+    PaintStep step;
+    step.kind = s.kind;
+    for (size_t i = 0; i < s.parts.size(); ++i) {
+        PaintPart& p = s.parts[i];
+        if (!p.touched || !p.selector) continue;
+        p.touched = false;
+        FacetsAnnotation& a = annotation(*p.volume, s.kind);
+        TriangleSelector::TriangleSplittingData before = a.get_data();
+        if (a.set(*p.selector)) step.parts.emplace_back(int(i), std::move(before));
+    }
+    s.last = PaintHit();
+    s.has_ahead = false;
+    if (step.parts.empty()) return;
+    s.undo.push_back(std::move(step));
+    if (s.undo.size() > PAINT_UNDO_STEPS) s.undo.erase(s.undo.begin());
+    s.redo.clear();
+    ++s.steps;
+}
+
+// Unpacks the paint of one kind for every part. Only one kind is unpacked at a time: a selector
+// takes several times the memory of the mesh it sits on.
+void paint_show(PaintSession& s, int kind)
+{
+    kind = std::clamp(kind, 0, pkCount - 1);
+    if (s.kind == kind) return;
+    paint_close_step(s);
+    for (PaintPart& p : s.parts) {
+        p.selector.reset();
+        p.selector = std::make_unique<PaintSelector>(p.volume->mesh());
+        const FacetsAnnotation& a = annotation(*p.volume, kind);
+        if (!a.empty()) p.selector->deserialize(a.get_data(), false);
+    }
+    s.kind = kind;
+}
+
+PaintHit paint_cast(const PaintSession& s, const Vec3d& origin, const Vec3d& towards)
+{
+    PaintHit best;
+    if (towards.squaredNorm() < 1e-18) return best;
+    const Vec3d dir = towards.normalized();
+    double nearest = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < s.parts.size(); ++i) {
+        const PaintPart& p = s.parts[i];
+        const Vec3d o = p.to_part * origin, d = (p.to_part.linear() * dir).normalized();
+        const indexed_triangle_set& its = p.volume->mesh().its;
+        igl::Hit<float> hit;
+        if (!AABBTreeIndirect::intersect_ray_first_hit(its.vertices, its.indices, p.tree, o, d, hit)) continue;
+        const Vec3d at = o + d * double(hit.t);
+        // how far along the ray, measured where all the parts share one frame
+        const double along = (p.place.cast<double>() * at - origin).dot(dir);
+        if (along >= nearest) continue;
+        nearest = along;
+        best.part = int(i); best.facet = hit.id; best.at = at.cast<float>(); best.eye = o.cast<float>();
+    }
+    return best;
+}
+
+// One mark of the brush: a ball at `to`, or the sausage from `from` to `to` when both are on one part.
+void paint_mark(PaintSession& s, const PaintHit& from, const PaintHit& to, EnforcerBlockerType state, float radius)
+{
+    PaintPart& p = s.parts[to.part];
+    const TriangleSelector::ClippingPlane no_clip;
+    const bool joined = from.part == to.part && (from.at - to.at).squaredNorm() > 1e-10f;
+    std::unique_ptr<TriangleSelector::Cursor> cursor = joined
+        ? TriangleSelector::DoublePointCursor::cursor_factory(from.at, to.at, to.eye, radius, TriangleSelector::CursorType::SPHERE, p.trafo, no_clip)
+        : TriangleSelector::SinglePointCursor::cursor_factory(to.at, to.eye, radius, TriangleSelector::CursorType::SPHERE, p.trafo, no_clip);
+    p.selector->brush_detail(cursor_radius_sqr(p.trafo, radius));
+    p.selector->select_patch(joined ? from.facet : to.facet, std::move(cursor), state, p.turn, true);
+    p.touched = true;
+}
+
+void paint_flush_ahead(PaintSession& s, EnforcerBlockerType state, float radius)
+{
+    if (!s.has_ahead) return;
+    s.has_ahead = false;
+    paint_mark(s, s.last, s.ahead, state, radius);
+    s.last = s.ahead;
+}
+
+// The finger moved along `rays` (origin and direction, six floats each, in the model's frame).
+void paint_brush(PaintSession& s, const std::vector<float>& rays, EnforcerBlockerType state, float radius)
+{
+    for (size_t i = 0; i + 5 < rays.size(); i += 6) {
+        const PaintHit hit = paint_cast(s, Vec3d(rays[i], rays[i + 1], rays[i + 2]), Vec3d(rays[i + 3], rays[i + 4], rays[i + 5]));
+        if (hit.part < 0) {
+            // off the model: the stroke picks up again where the finger comes back onto it
+            paint_flush_ahead(s, state, radius);
+            s.last = PaintHit();
+        } else if (s.last.part != hit.part) {
+            paint_flush_ahead(s, state, radius);
+            paint_mark(s, PaintHit(), hit, state, radius);
+            s.last = hit;
+        } else if ((s.parts[hit.part].turn.linear() * (hit.at - s.last.at).cast<double>()).norm() < radius * 0.3) {
+            // marks closer together than this change next to nothing: wait for the finger to get further
+            s.ahead = hit;
+            s.has_ahead = true;
+        } else {
+            s.has_ahead = false;
+            paint_mark(s, s.last, hit, state, radius);
+            s.last = hit;
+        }
+    }
+    // what is on screen always reaches the finger
+    paint_flush_ahead(s, state, radius);
+}
+
+// A tap with a fill tool: the area around the first point of `rays` that lands on the model.
+void paint_fill(PaintSession& s, const std::vector<float>& rays, int tool, EnforcerBlockerType state, float angle)
+{
+    for (size_t i = 0; i + 5 < rays.size(); i += 6) {
+        const PaintHit hit = paint_cast(s, Vec3d(rays[i], rays[i + 1], rays[i + 2]), Vec3d(rays[i + 3], rays[i + 4], rays[i + 5]));
+        if (hit.part < 0) continue;
+        PaintPart& p = s.parts[hit.part];
+        const TriangleSelector::ClippingPlane no_clip;
+        // 90 degrees and up: no edge stops the fill
+        if (tool == ptBucketFill) p.selector->bucket_fill_select_triangles(hit.at, hit.facet, no_clip, angle >= 89.5f ? -1.f : angle, true, true);
+        else p.selector->seed_fill_select_triangles(hit.at, hit.facet, p.turn, no_clip, std::min(angle, 90.f), 0.f, Vec3f::UnitZ(), true);
+        p.selector->seed_fill_apply_on_triangles(state);
+        p.touched = true;
+        return;
+    }
+}
+
+// Every face that hangs over at less than `angle` degrees from level gets `state`, like the desktop's
+// "Highlight overhang areas" + Enforce. Faces lying on the plate are left out: nothing goes under them.
+void paint_overhangs(PaintSession& s, EnforcerBlockerType state, float angle)
+{
+    const double limit = std::cos(Geometry::deg2rad(double(std::clamp(angle, 1.f, 89.f))));
+    for (PaintPart& p : s.parts) {
+        const indexed_triangle_set& its = p.volume->mesh().its;
+        const Matrix3d normals = p.turn.linear().inverse().transpose();
+        for (size_t i = 0; i < its.indices.size(); ++i) {
+            const auto& f = its.indices[i];
+            const Vec3d a = p.trafo * its.vertices[f[0]].cast<double>(), b = p.trafo * its.vertices[f[1]].cast<double>(), c = p.trafo * its.vertices[f[2]].cast<double>();
+            if (a.z() < 0.05 && b.z() < 0.05 && c.z() < 0.05) continue;
+            const Vec3d n = (normals * its_face_normal(its, f).cast<double>()).normalized();
+            if (-n.z() <= limit) continue;
+            p.selector->set_facet(int(i), state);
+            p.touched = true;
+        }
+    }
+}
+
+bool paint_step_back(PaintSession& s, std::vector<PaintStep>& from, std::vector<PaintStep>& to)
+{
+    paint_close_step(s);
+    if (from.empty()) return false;
+    PaintStep step = std::move(from.back());
+    from.pop_back();
+    paint_show(s, step.kind);
+    PaintStep other;
+    other.kind = step.kind;
+    for (auto& [index, data] : step.parts) {
+        PaintPart& p = s.parts[index];
+        FacetsAnnotation& a = annotation(*p.volume, step.kind);
+        other.parts.emplace_back(index, a.get_data());
+        p.selector->deserialize(data, true);
+        a.set_data(std::move(data));
+    }
+    to.push_back(std::move(other));
+    return true;
+}
+
+bool paint_has(const PaintSession& s, int kind)
+{
+    for (const PaintPart& p : s.parts) if (!annotation(*p.volume, kind).empty()) return true;
+    return false;
+}
+
+// The model as it looks now, written into `jbuf` (a direct buffer the viewer uploads from), and what
+// the app shows around it. When the buffer is too small nothing is written and `need` says how many
+// bytes it takes.
+json paint_state(JNIEnv* env, PaintSession& s, jobject jbuf)
+{
+    size_t leaves = 0;
+    for (const PaintPart& p : s.parts) if (p.selector) leaves += p.selector->leaves();
+    json has = json::array();
+    for (int kind = 0; kind < pkCount; ++kind) has.push_back(paint_has(s, kind));
+    json info = {{"ok", true}, {"kind", s.kind}, {"triangles", leaves}, {"undo", s.undo.size()}, {"redo", s.redo.size()},
+                 {"changed", s.steps != 0}, {"has", has}};
+    const size_t need = leaves * 21 * sizeof(float);
+    void* at = jbuf ? env->GetDirectBufferAddress(jbuf) : nullptr;
+    const jlong room = jbuf ? env->GetDirectBufferCapacity(jbuf) : 0;
+    if (!at || room < 0 || size_t(room) < need) {
+        info["need"] = need;
+        return info;
+    }
+    float* out = static_cast<float*>(at);
+    for (const PaintPart& p : s.parts)
+        if (p.selector) out = p.selector->write(out, p.place, s.kind == pkColour ? p.slot : 0);
+    info["floats"] = leaves * 21;
+    return info;
+}
+
+// ---------------------------------------------------------------- the user's own presets
+// Orca keeps what a user saves or imports under <data dir>/user/default: one JSON per preset, holding
+// what differs from the preset it is built on ("inherits"). The app reads and writes the same files
+// with the same functions, so a preset can travel between the desktop and the phone, either way.
+
+fs::path user_dir() { return fs::path(data_dir()) / PRESET_USER_DIR / DEFAULT_USER_FOLDER_NAME; }
+
+const char* type_dir(const std::string& type)
+{
+    return type == "printer" ? PRESET_PRINTER_NAME : type == "filament" ? PRESET_FILAMENT_NAME : PRESET_PRINT_NAME;
+}
+
+// Which vendor's profiles hold one of Orca's presets, by type and name, read once from the vendor
+// index files. It tells which vendor has to be loaded for a preset of the user's to find its parent.
+const std::map<std::string, std::string>& vendor_index(const std::string& type)
+{
+    static std::map<std::string, std::map<std::string, std::string>> index;
+    static bool built = false;
+    if (!built) {
+        built = true;
+        struct List { const char* key; const char* type; };
+        const List lists[] = {{"machine_list", "printer"}, {"filament_list", "filament"}, {"process_list", "print"}};
+        try {
+            for (auto& e : fs::directory_iterator(g_profiles)) {
+                if (e.path().extension() != ".json" || !fs::is_directory(g_profiles / e.path().stem())) continue;
+                std::ifstream in(e.path().string(), std::ios::binary);
+                const json j = json::parse(in, nullptr, false);
+                if (!j.is_object()) continue;
+                for (const List& l : lists)
+                    if (j.contains(l.key) && j[l.key].is_array())
+                        for (auto& item : j[l.key])
+                            if (item.is_object() && item.contains("name") && item["name"].is_string())
+                                index[l.type].emplace(item["name"].get<std::string>(), e.path().stem().string());
+            }
+        } catch (const std::exception& e) {
+            LOGE("vendor index: %s", e.what());
+        }
+    }
+    return index[type];
+}
+
+// A preset file as far as the app has to know it before the engine gets it.
+struct PresetFile {
+    std::string type;       // "printer" | "filament" | "print", or empty when it is none of them
+    std::string name, inherits;
+    std::string entry;      // the name of the file it was read from
+    std::string text;       // the JSON itself, kept for the presets of a file being brought in
+    bool        version = false;
+};
+
+PresetFile read_preset_json(const json& j, const std::string& entry)
+{
+    PresetFile p;
+    p.entry = entry;
+    if (!j.is_object()) return p;
+    auto text = [&](const char* key) { return j.contains(key) && j[key].is_string() ? j[key].get<std::string>() : std::string(); };
+    p.name     = text(BBL_JSON_KEY_NAME);
+    p.inherits = text(BBL_JSON_KEY_INHERITS);
+    p.version  = Semver::parse(text(BBL_JSON_KEY_VERSION)).has_value();
+    // the engine tells the three kinds apart by the one key each of them alone has
+    p.type = j.contains("printer_settings_id") ? "printer" : j.contains("print_settings_id") ? "print" : j.contains("filament_settings_id") ? "filament" : "";
+    return p;
+}
+
+bool is_preset_archive(const std::string& path)
+{
+    using boost::algorithm::iends_with;
+    return iends_with(path, ".orca_printer") || iends_with(path, ".orca_filament") || iends_with(path, ".orca_bundle") || iends_with(path, ".zip");
+}
+
+// The presets in a file the desktop exported: one JSON, or an archive of them (the bundles are zips,
+// with the presets in folders and a bundle_structure.json that lists them).
+std::vector<PresetFile> scan_presets(const std::string& path)
+{
+    const size_t too_big = 8u << 20;
+    std::vector<PresetFile> found;
+    auto add = [&](std::string text, const std::string& entry) {
+        PresetFile p = read_preset_json(json::parse(text, nullptr, false), entry);
+        p.text = std::move(text);
+        found.push_back(std::move(p));
+    };
+    if (is_json_file(path)) {
+        boost::system::error_code ec;
+        if (fs::file_size(path, ec) > too_big || ec) return found;
+        std::ifstream in(path, std::ios::binary);
+        add(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()), fs::path(path).filename().string());
+        return found;
+    }
+    if (!is_preset_archive(path)) return found;
+    mz_zip_archive zip;
+    mz_zip_zero_struct(&zip);
+    if (!open_zip_reader(&zip, path)) return found;
+    const mz_uint count = mz_zip_reader_get_num_files(&zip);
+    for (mz_uint i = 0; i < count; ++i) {
+        mz_zip_archive_file_stat st;
+        if (!mz_zip_reader_file_stat(&zip, i, &st) || st.m_is_directory || st.m_uncomp_size == 0 || st.m_uncomp_size > too_big) continue;
+        std::string name = st.m_filename;
+        if (const size_t cut = name.find_last_of("/\\"); cut != std::string::npos) name = name.substr(cut + 1);
+        if (!boost::algorithm::iends_with(name, ".json") || name == BUNDLE_STRUCTURE_JSON_NAME || name == PRESET_BUNDLE_METADATA) continue;
+        std::string text((size_t)st.m_uncomp_size, '\0');
+        if (!mz_zip_reader_extract_to_mem(&zip, i, text.data(), text.size(), 0)) continue;
+        add(std::move(text), name);
+    }
+    close_zip_reader(&zip);
+    return found;
+}
+
+// The user's presets of one type as they are on disk, whatever vendor is loaded.
+std::vector<PresetFile> own_preset_files(const std::string& type)
+{
+    std::vector<PresetFile> found;
+    boost::system::error_code ec;
+    for (const fs::path& dir : {user_dir() / type_dir(type), user_dir() / type_dir(type) / "base"}) {
+        if (!fs::is_directory(dir, ec)) continue;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() != ".json") continue;
+            std::ifstream in(it->path().string(), std::ios::binary);
+            PresetFile p = read_preset_json(json::parse(in, nullptr, false), it->path().filename().string());
+            if (p.name.empty()) p.name = it->path().stem().string();
+            p.type = type;
+            found.push_back(std::move(p));
+        }
+    }
+    return found;
+}
+
+// The vendor a preset of the user's hangs from: up through what it is built on, across the user's
+// own files, to one of Orca's presets. Empty when it stands on its own, "?" when the chain breaks.
+std::string vendor_of(const PresetFile& p, const std::vector<PresetFile>& all, int depth = 0)
+{
+    if (p.inherits.empty()) return {};
+    const auto& index = vendor_index(p.type);
+    if (auto it = index.find(p.inherits); it != index.end()) return it->second;
+    if (depth < 8)
+        for (const PresetFile& q : all)
+            if (q.type == p.type && q.name == p.inherits && &q != &p) return vendor_of(q, all, depth + 1);
+    return "?";
+}
+
+// ---------------------------------------------------------------- the settings a 3MF project was saved with
+// A project of OrcaSlicer or Bambu Studio carries the whole configuration it was saved with
+// (Metadata/project_settings.config): every value, the names of the presets it stood on, and the
+// settings its author had changed on them ("different_settings_to_system": the process, then each
+// filament, then the printer). The desktop loads all of it, printer included. A phone is set up
+// for one printer, so here the printer stays and a plan says what carries over: for the process
+// and for each filament, the nearest preset of the chosen printer, with the author's changes on
+// top as edits. Printer settings and custom G-code are never taken from a project.
+
+std::string short_name(const std::string& preset)
+{
+    const size_t at = preset.find(" @");
+    return boost::algorithm::trim_copy(at == std::string::npos ? preset : preset.substr(0, at));
+}
+
+// One of the presets the lists of the chosen printer show.
+bool pickable(const Preset* p) { return p && p->is_compatible && (is_own(*p) ? p->is_visible : listable(*p)); }
+
+std::string text_of(const DynamicPrintConfig& c, const char* key)
+{
+    auto* o = c.option<ConfigOptionString>(key);
+    return o ? o->value : std::string();
+}
+
+std::vector<std::string> texts_of(const DynamicPrintConfig& c, const char* key)
+{
+    auto* o = c.option<ConfigOptionStrings>(key);
+    return o ? o->values : std::vector<std::string>();
+}
+
+// The configuration a project was saved with, read the way the desktop reads it (old names of
+// settings are brought up to date on the way). False for a file without one. `listed` gets the
+// lists of changed settings as the file has them: the reader drops from its own copy the names
+// this version of Orca has no setting for.
+bool read_project_config(const std::string& path, DynamicPrintConfig& cfg, std::vector<std::string>& listed)
+{
+    if (!boost::algorithm::iends_with(path, ".3mf")) return false;
+    mz_zip_archive zip;
+    mz_zip_zero_struct(&zip);
+    if (!open_zip_reader(&zip, path)) return false;
+    const fs::path tmp = fs::path(data_dir()) / "tmp" / "project_settings.json";
+    boost::system::error_code ec;
+    fs::create_directories(tmp.parent_path(), ec);
+    bool got = false;
+    const int idx = mz_zip_reader_locate_file(&zip, "Metadata/project_settings.config", nullptr, 0);
+    mz_zip_archive_file_stat st;
+    // "{}" is what a model saved without its settings carries
+    if (idx >= 0 && mz_zip_reader_file_stat(&zip, idx, &st) && st.m_uncomp_size > 8 && st.m_uncomp_size < (16u << 20))
+        got = mz_zip_reader_extract_to_file(&zip, idx, tmp.string().c_str(), 0);
+    close_zip_reader(&zip);
+    int ret = -1;
+    if (got) {
+        try {
+            ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::EnableSilent);
+            std::map<std::string, std::string> key_values;
+            std::string reason;
+            ret = cfg.load_from_json(tmp.string(), ctx, true, key_values, reason);
+            if (ret != 0) LOGE("project settings: %s", reason.c_str());
+            std::ifstream in(tmp.string(), std::ios::binary);
+            const json j = json::parse(in, nullptr, false);
+            if (j.is_object() && j.contains("different_settings_to_system") && j["different_settings_to_system"].is_array())
+                for (auto& e : j["different_settings_to_system"]) listed.push_back(e.is_string() ? e.get<std::string>() : std::string());
+        } catch (const std::exception& e) {
+            LOGE("project settings: %s", e.what());
+        }
+    }
+    fs::remove(tmp, ec);
+    return ret == 0;
+}
+
+// Entry `col` of a setting that holds a list, as text.
+std::string element_text(const ConfigOption& opt, size_t col)
+{
+    const auto* vec = static_cast<const ConfigOptionVectorBase*>(&opt);
+    if (vec->size() == 0) return {};
+    std::unique_ptr<ConfigOption> one(opt.clone());
+    auto* v = static_cast<ConfigOptionVectorBase*>(one.get());
+    v->resize(1);
+    v->set_at(&opt, 0, std::min(col, vec->size() - 1));
+    return one->serialize();
+}
+
+// A setting as the text an edit of the app carries (see apply_override): one value where every
+// nozzle variant has the same, or where only the first counts; the whole list otherwise.
+std::string edit_text(const ConfigOption& opt, bool first_only)
+{
+    if (!opt.is_vector() || opt.type() == coPoints || opt.type() == coStrings) return opt.serialize();
+    const auto* vec = static_cast<const ConfigOptionVectorBase*>(&opt);
+    if (vec->size() <= 1) return opt.serialize();
+    if (!first_only) {
+        const std::vector<std::string> all = vec->vserialize();
+        if (std::any_of(all.begin(), all.end(), [&](const std::string& e) { return e != all.front(); })) return opt.serialize();
+    }
+    return element_text(opt, 0);
+}
+
+// What a project changed and the app leaves where it is: custom G-code, settings this version of
+// Orca doesn't have, and everything about the printer.
+struct ProjectLeft { int gcode = 0, unknown = 0, printer = 0; };
+
+// Never taken from a project: G-code and scripts, so that a file from somewhere can't put commands
+// into a print unseen, and what only ties a preset to its place among the others.
+bool project_key_left(const std::string& key, bool listed, ProjectLeft& left)
+{
+    static const std::set<std::string> ties{
+        "inherits", "print_settings_id", "filament_settings_id", "printer_settings_id", "compatible_printers",
+        "compatible_printers_condition", "compatible_prints", "compatible_prints_condition", "print_extruder_id",
+        "print_extruder_variant", "filament_extruder_variant", "filament_self_index", "notes", "filament_notes",
+        "filename_format", "default_filament_colour"};
+    if (ties.count(key)) return true;
+    const ConfigOptionDef* def = print_config_def.get(key);
+    if (!def) return true;
+    const bool text = def->type == coString || def->type == coStrings;
+    if (key == "post_process" || (text && (def->is_code || boost::algorithm::ends_with(key, "_gcode")))) {
+        if (listed) ++left.gcode;
+        return true;
+    }
+    return false;
+}
+
+// The settings a project lists as changed for one of its presets, under the names they have today.
+// `unknown` counts those this version of Orca has no setting for.
+std::set<std::string> project_changed(const std::string& list, int* unknown = nullptr)
+{
+    std::vector<std::string> keys;
+    unescape_strings_cstyle(list, keys);
+    std::set<std::string> changed;
+    for (std::string key : keys) {
+        if (key.empty()) continue;
+        std::string value;
+        try { PrintConfigDef::handle_legacy(key, value); } catch (const std::exception&) { key.clear(); }   // leaves the name empty when it knows none
+        if (!key.empty() && print_config_def.get(key)) changed.insert(key);
+        else if (unknown) ++*unknown;
+    }
+    return changed;
+}
+
+// The process to print a project with on the chosen printer, and the edits that go on top of it.
+json plan_process(const DynamicPrintConfig& project, const std::string& base_name, const std::set<std::string>& changed,
+                  const std::string& current, ProjectLeft& left)
+{
+    PresetCollection& prints = g_bundle->prints;
+    const std::string name = text_of(project, "print_settings_id");
+    double layer = 0;
+    if (auto* o = project.option<ConfigOptionFloat>("layer_height")) layer = o->value;
+    auto layer_of = [](const Preset& p) { auto* o = p.config.option<ConfigOptionFloat>("layer_height"); return o ? o->value : 0.; };
+
+    const Preset* by_name = name.empty() ? nullptr : prints.find_preset(name, false, true);
+    const Preset* by_base = base_name.empty() ? nullptr : prints.find_preset(base_name, false, true);
+    const Preset* target  = pickable(by_name) ? by_name : pickable(by_base) ? by_base : nullptr;
+    std::string kind = "same";
+    if (!target) {
+        // Nothing of that name here. A process of the user's own that is in use and has the
+        // project's layer height stays: it is how they tuned this printer. Else the namesake for
+        // this printer, else a process of the same layer height, else the one in use.
+        const std::string want = short_name(name), want_base = short_name(base_name);
+        int best = -1;
+        for (const Preset& p : prints) {
+            if (!pickable(&p)) continue;
+            const std::string mine = short_name(p.name);
+            const bool namesake = (!want.empty() && mine == want) || (!want_base.empty() && mine == want_base);
+            const bool same_layer = layer > 0 && std::abs(layer_of(p) - layer) < 1e-4;
+            const bool tuned = same_layer && p.name == current && is_own(p);
+            const int score = (tuned ? 16 : 0) + (namesake ? 8 : 0) + (same_layer ? 4 : 0) + (p.name == current ? 2 : 0) + (p.is_system ? 1 : 0);
+            if (score > best) { best = score; target = &p; kind = namesake ? "kin" : same_layer ? "near" : "none"; }
+        }
+    }
+    json plan{{"name", name}, {"layer", layer}, {"kind", target ? kind : "none"}, {"preset", target ? target->name : current}, {"edits", json::object()}};
+    if (!target) return plan;
+
+    json& edits = plan["edits"];
+    if (kind == "same") {
+        // As the desktop does: what the project lists as changed comes from the project, the rest
+        // from the preset it was built on as it is here, and that is laid over the preset found.
+        const DynamicPrintConfig* base = by_base ? &by_base->config : target->is_system ? &target->config : nullptr;
+        for (const std::string& key : Preset::print_options()) {
+            const bool listed = changed.count(key) > 0;
+            if (project_key_left(key, listed, left)) continue;
+            const ConfigOption* want = !base || listed ? project.option(key) : base->option(key);
+            const ConfigOption* have = target->config.option(key);
+            if (!want || !have) continue;
+            const std::string value = edit_text(*want, false);
+            if (value != edit_text(*have, false)) edits[key] = value;
+        }
+    } else {
+        const std::vector<std::string>& options = Preset::print_options();
+        for (const std::string& key : changed) {
+            if (std::find(options.begin(), options.end(), key) == options.end() || project_key_left(key, true, left)) continue;
+            const ConfigOption* want = project.option(key);
+            const ConfigOption* have = target->config.option(key);
+            if (!want || !have) continue;
+            const std::string value = edit_text(*want, true);
+            if (value != edit_text(*have, true)) edits[key] = value;
+        }
+        // No process of the project's layer height for this printer: the height itself carries
+        // over where the nozzle allows it.
+        if (kind == "none" && layer > 0 && !edits.contains("layer_height") && std::abs(layer_of(*target) - layer) > 1e-4) {
+            const DynamicPrintConfig& printer = g_bundle->printers.get_edited_preset().config;
+            auto* lo = printer.option<ConfigOptionFloats>("min_layer_height");
+            auto* hi = printer.option<ConfigOptionFloats>("max_layer_height");
+            const bool fits = (!lo || lo->values.empty() || layer >= lo->values.front() - 1e-6) && (!hi || hi->values.empty() || hi->values.front() <= 0 || layer <= hi->values.front() + 1e-6);
+            if (fits)
+                if (const ConfigOption* o = project.option("layer_height")) edits["layer_height"] = o->serialize();
+        }
+    }
+    return plan;
+}
+
+std::string material_of(const DynamicPrintConfig& c)
+{
+    auto* o = c.option<ConfigOptionStrings>("filament_type");
+    return o && !o->values.empty() ? boost::algorithm::to_upper_copy(boost::algorithm::trim_copy(o->values.front())) : std::string();
+}
+
+// The preset for one filament of a project on the chosen printer, and the edits on top of it.
+// `index` counts the project's filaments from 0; `self_index` tells which filament each column of
+// a setting kept per nozzle variant belongs to.
+json plan_filament(const DynamicPrintConfig& project, size_t index, size_t count, const std::string& name, const std::string& base_name,
+                   const std::set<std::string>& changed, const std::string& current, const std::vector<int>& self_index, ProjectLeft& left)
+{
+    PresetCollection& fils = g_bundle->filaments;
+    const std::vector<std::string> types = texts_of(project, "filament_type");
+    const std::string material = index < types.size() ? boost::algorithm::to_upper_copy(boost::algorithm::trim_copy(types[index])) : std::string();
+    // the project's value of a setting for this filament
+    auto mine = [&](const ConfigOption& opt) {
+        if (!opt.is_vector()) return opt.serialize();
+        const size_t size = static_cast<const ConfigOptionVectorBase*>(&opt)->size();
+        size_t col = index < size ? index : 0;
+        if (size == self_index.size() && size > count)
+            for (size_t c = 0; c < size; ++c)
+                if (self_index[c] == int(index) + 1) { col = c; break; }
+        return element_text(opt, col);
+    };
+    auto first = [](const ConfigOption& opt) { return opt.is_vector() ? element_text(opt, 0) : opt.serialize(); };
+
+    const Preset* by_name = name.empty() ? nullptr : fils.find_preset(name, false, true);
+    const Preset* by_base = base_name.empty() ? nullptr : fils.find_preset(base_name, false, true);
+    const Preset* in_use  = fils.find_preset(current, false, true);
+    const Preset* target  = pickable(by_name) ? by_name : pickable(by_base) ? by_base : nullptr;
+    std::string kind = "same";
+    const bool loaded = pickable(in_use);
+    const std::string want = short_name(name), want_base = short_name(base_name);
+    auto namesake = [&](const Preset& p) {
+        const std::string mine = short_name(p.name);
+        return (!want.empty() && mine == want) || (!want_base.empty() && mine == want_base);
+    };
+    // the same filament as Orca has it for this printer, when that is what the slot holds
+    if (!target && loaded && namesake(*in_use)) { target = in_use; kind = "kin"; }
+    // The slot holds the same material of another make: that spool is the user's and stays, with
+    // its own values. The author's changes were made for theirs.
+    if (!target && loaded && !material.empty() && material_of(in_use->config) == material) { target = in_use; kind = "near"; }
+    // another material: the project's filament as Orca has it for this printer, else Orca's
+    // generic preset for the material
+    if (!target)
+        for (const Preset& p : fils)
+            if (pickable(&p) && namesake(p)) { target = &p; kind = "kin"; break; }
+    if (!target && !material.empty()) {
+        int best = -1;
+        for (const Preset& p : fils) {
+            if (!pickable(&p) || material_of(p.config) != material) continue;
+            const int score = (short_name(p.name) == "Generic " + material ? 4 : 0) + (boost::algorithm::icontains(p.name, "Generic") ? 2 : 0) + (p.is_system ? 1 : 0);
+            if (score > best) { best = score; target = &p; kind = "near"; }
+        }
+    }
+    if (!target) { kind = "none"; target = in_use; }
+    const std::vector<std::string> colours = texts_of(project, "filament_colour");
+    json plan{{"file", index + 1}, {"name", name}, {"type", index < types.size() ? types[index] : std::string()},
+              {"colour", index < colours.size() ? colours[index] : std::string()}, {"kind", kind},
+              {"preset", target ? target->name : current}, {"edits", json::object()}};
+    if (!target || kind == "near" || kind == "none") return plan;   // another make of the material: its own values stand
+
+    json& edits = plan["edits"];
+    const DynamicPrintConfig* base = kind != "same" ? nullptr : by_base ? &by_base->config : target->is_system ? &target->config : nullptr;
+    for (const std::string& key : Preset::filament_options()) {
+        const bool listed = changed.count(key) > 0;
+        if (kind == "kin" && !listed) continue;
+        if (project_key_left(key, listed, left)) continue;
+        const ConfigOption* from_project = project.option(key);
+        const ConfigOption* from_base    = base ? base->option(key) : nullptr;
+        const ConfigOption* have         = target->config.option(key);
+        if (!have) continue;
+        std::string value;
+        if (kind == "same" && base && !listed) { if (!from_base) continue; value = first(*from_base); }
+        else { if (!from_project) continue; value = mine(*from_project); }
+        if (value != first(*have)) edits[key] = value;
+    }
+    return plan;
+}
+
+// ---------------------------------------------------------------- the plate's picture
+
+// The picture of the plate that the desktop puts at the head of a G-code file, where the printer's
+// screen and its web page look for it (the sizes and the format are the printer profile's
+// `thumbnails`). The desktop renders it with OpenGL. Here the same view is drawn by a small
+// rasterizer, so it needs no surface and comes out the same on every phone: Orca's default view
+// (from the front left, 45 degrees up, no perspective), its two lights, each part in the colour
+// of its filament and what is painted in the colour it is painted with, on a clear background.
+struct PictureMesh {
+    const indexed_triangle_set* its = nullptr;   // a part's own mesh, or
+    indexed_triangle_set        own;             // the triangles painted in one colour
+    Transform3d                 world = Transform3d::Identity();
+    Rgba                        colour;
+    const indexed_triangle_set& triangles() const { return its ? *its : own; }
+};
+
+std::vector<PictureMesh> picture_meshes(const Model& model, const std::vector<Rgba>& colours)
+{
+    std::vector<PictureMesh> out;
+    auto colour_of = [&](int filament) {
+        Rgba c = colours.empty() ? Rgba{} : colours[filament >= 1 && size_t(filament) <= colours.size() ? size_t(filament - 1) : 0];
+        // black gives the shading nothing to work with: lifted to dark grey, as the desktop does
+        if (c.r < 51 && c.g < 51 && c.b < 51) c.r = c.g = c.b = 51;
+        return c;
+    };
+    for (const ModelObject* mo : model.objects) {
+        if (mo->instances.empty()) continue;
+        const Transform3d instance = mo->instances.front()->get_matrix();
+        for (const ModelVolume* mv : mo->volumes) {
+            if (!mv->is_model_part()) continue;
+            const int filament = mv->extruder_id();
+            PictureMesh piece;
+            piece.world = instance * mv->get_matrix();
+            if (mv->mmu_segmentation_facets.empty()) {
+                piece.its = &mv->mesh().its;
+                piece.colour = colour_of(filament);
+                out.push_back(std::move(piece));
+                continue;
+            }
+            // painted: state 0 is what was left alone, state k what prints with filament k
+            std::vector<indexed_triangle_set> by_state;
+            mv->mmu_segmentation_facets.get_facets(*mv, by_state);
+            for (size_t state = 0; state < by_state.size(); ++state) {
+                if (by_state[state].indices.empty()) continue;
+                PictureMesh part = piece;
+                part.own = std::move(by_state[state]);
+                part.colour = colour_of(state == 0 ? filament : int(state));
+                out.push_back(std::move(part));
+            }
+        }
+    }
+    return out;
+}
+
+// One picture, `w` by `h`: RGBA, rows from the bottom up (what Orca's writers take).
+ThumbnailData draw_picture(const std::vector<PictureMesh>& meshes, unsigned w, unsigned h)
+{
+    ThumbnailData data;
+    if (w == 0 || h == 0 || w > 4096 || h > 4096) return data;
+    data.set(w, h);
+    std::fill(data.pixels.begin(), data.pixels.end(), (unsigned char)0);
+
+    Transform3d view = Transform3d::Identity();
+    view.linear() = (Eigen::AngleAxisd(-PI / 4, Vec3d::UnitX()) * Eigen::AngleAxisd(PI / 4, Vec3d::UnitZ())).toRotationMatrix();
+    Vec3d lo = Vec3d::Constant(std::numeric_limits<double>::max()), hi = Vec3d::Constant(std::numeric_limits<double>::lowest());
+    for (const PictureMesh& m : meshes) {
+        const Transform3d t = view * m.world;
+        for (const stl_vertex& v : m.triangles().vertices) {
+            const Vec3d e = t * v.cast<double>();
+            lo = lo.cwiseMin(e); hi = hi.cwiseMax(e);
+        }
+    }
+    if (lo.x() > hi.x()) return data;
+
+    // drawn several times the size and averaged down, which smooths the edges
+    const int ss = w * h <= 160u * 160u ? 4 : w * h <= 640u * 640u ? 3 : w * h <= 1500u * 1500u ? 2 : 1;
+    const int W = int(w) * ss, H = int(h) * ss;
+    const double scale = 0.92 * std::min(W / std::max(hi.x() - lo.x(), 1e-6), H / std::max(hi.y() - lo.y(), 1e-6));
+    const double ox = W / 2. - (lo.x() + hi.x()) / 2. * scale, oy = H / 2. - (lo.y() + hi.y()) / 2. * scale;
+    const float nothing = std::numeric_limits<float>::lowest();
+    std::vector<float>         depth(size_t(W) * H, nothing);
+    std::vector<unsigned char> rgb(size_t(W) * H * 3);
+
+    // Orca's lights (shaders/gouraud_light.vs), in the viewer's frame
+    static const Vec3f top(-0.4574957f, 0.4574957f, 0.7624929f), front(0.6985074f, 0.1397015f, 0.6985074f);
+    std::vector<Vec3f> pts;
+    for (const PictureMesh& m : meshes) {
+        const Transform3d t = view * m.world;
+        const indexed_triangle_set& its = m.triangles();
+        pts.resize(its.vertices.size());
+        for (size_t i = 0; i < pts.size(); ++i) {
+            const Vec3d e = t * its.vertices[i].cast<double>();
+            pts[i] = Vec3f(float(e.x() * scale + ox), float(e.y() * scale + oy), float(e.z()));
+        }
+        for (const stl_triangle_vertex_indices& f : its.indices) {
+            const Vec3f &a = pts[f[0]], &b = pts[f[1]], &c = pts[f[2]];
+            const float area = (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x());
+            if (std::abs(area) < 1e-9f) continue;   // seen edge on
+            const int x0 = std::max(0, int(std::floor(std::min({a.x(), b.x(), c.x()})))), x1 = std::min(W - 1, int(std::ceil(std::max({a.x(), b.x(), c.x()}))));
+            const int y0 = std::max(0, int(std::floor(std::min({a.y(), b.y(), c.y()})))), y1 = std::min(H - 1, int(std::ceil(std::max({a.y(), b.y(), c.y()}))));
+            if (x0 > x1 || y0 > y1) continue;
+            // the face's normal: x and y are in pixels here, z still in mm
+            Vec3f n = (b - a).cross(c - a);
+            n = Vec3f(n.x() * float(scale), n.y() * float(scale), n.z());
+            const float len = n.norm();
+            if (len <= 0.f) continue;
+            n /= len;
+            if (n.z() < 0.f) n = -n;   // the side that is seen is the one that is lit
+            const float light = 0.4f + std::max(n.dot(top), 0.f) * 0.48f + std::max(n.dot(front), 0.f) * 0.18f;
+            const float shine = 0.075f * std::pow(std::max(2.f * n.dot(top) * n.z() - top.z(), 0.f), 20.f);
+            auto lit = [&](unsigned char ch) { return (unsigned char)std::lround(std::clamp(shine + ch / 255.f * light, 0.f, 1.f) * 255.f); };
+            const unsigned char r = lit(m.colour.r), g = lit(m.colour.g), bl = lit(m.colour.b);
+            const float inv = 1.f / area;
+            for (int y = y0; y <= y1; ++y) {
+                const float py = y + 0.5f;
+                for (int x = x0; x <= x1; ++x) {
+                    const float px = x + 0.5f;
+                    const float wa = ((b.x() - px) * (c.y() - py) - (b.y() - py) * (c.x() - px)) * inv;
+                    const float wb = ((c.x() - px) * (a.y() - py) - (c.y() - py) * (a.x() - px)) * inv;
+                    const float wc = 1.f - wa - wb;
+                    if (wa < 0.f || wb < 0.f || wc < 0.f) continue;
+                    const float z = wa * a.z() + wb * b.z() + wc * c.z();
+                    const size_t at = size_t(y) * W + x;
+                    if (z <= depth[at]) continue;
+                    depth[at] = z;
+                    rgb[at * 3] = r; rgb[at * 3 + 1] = g; rgb[at * 3 + 2] = bl;
+                }
+            }
+        }
+    }
+
+    for (unsigned y = 0; y < h; ++y)
+        for (unsigned x = 0; x < w; ++x) {
+            unsigned sum[3] = {0, 0, 0}, covered = 0;
+            for (int sy = 0; sy < ss; ++sy)
+                for (int sx = 0; sx < ss; ++sx) {
+                    const size_t at = size_t(y * ss + sy) * W + (x * ss + sx);
+                    if (depth[at] == nothing) continue;
+                    ++covered;
+                    for (int k = 0; k < 3; ++k) sum[k] += rgb[at * 3 + k];
+                }
+            if (covered == 0) continue;
+            unsigned char* px = &data.pixels[(size_t(y) * w + x) * 4];
+            for (int k = 0; k < 3; ++k) px[k] = (unsigned char)(sum[k] / covered);
+            px[3] = (unsigned char)(255u * covered / unsigned(ss * ss));
+        }
+    return data;
+}
+
+// ---------------------------------------------------------------- the spools a printer holds
+
+// A printer that keeps its spools in a box (a Creality CFS, a Happy Hare unit, AFC lanes) says
+// what material is in each place, in its own words. Orca's word for it:
+std::string spool_material(std::string type)
+{
+    boost::algorithm::trim(type);
+    boost::algorithm::to_upper(type);
+    static const std::map<std::string, std::string> same = {
+        {"PLA+", "PLA"}, {"PLA PRO", "PLA"}, {"PLA MATTE", "PLA"}, {"PLA-MATTE", "PLA"}, {"PLA SILK", "PLA"}, {"PLA-SILK", "PLA"},
+        {"PLA HIGH SPEED", "PLA"}, {"PLA-HS", "PLA"}, {"PLA HS", "PLA"}, {"HYPER PLA", "PLA"}, {"ABS+", "ABS"}, {"PETG+", "PETG"},
+        {"PET", "PETG"}, {"PETG HF", "PETG"}, {"PETG-HF", "PETG"}, {"NYLON", "PA"}, {"PPA", "PPA-CF"}};
+    auto it = same.find(type);
+    return it == same.end() ? type : it->second;
+}
+
+// The preset for a material among those the lists of the chosen printer show: Orca's generic one
+// before a brand's, the one made for this printer model before one for all, and the user's own
+// copy of it before Orca's. Null when nothing there prints the material.
+const Preset* preset_for_material(const std::string& material)
+{
+    if (material.empty() || !g_bundle) return nullptr;
+    // the model without its maker's name, as filament presets made for it carry it: "K1 Max_CFS-C"
+    std::string model = printer_model_of(g_bundle->printers.get_selected_preset());
+    if (const size_t space = model.find(' '); space != std::string::npos) model = model.substr(space + 1);
+    const Preset* pick = nullptr;
+    int best = -1;
+    for (const Preset& p : g_bundle->filaments) {
+        if (!pickable(&p) || material_of(p.config) != material) continue;
+        const int score = (boost::algorithm::iequals(short_name(p.name), "Generic " + material) ? 8 : 0) +
+                          (!model.empty() && boost::algorithm::icontains(p.name, model) ? 4 : 0) +
+                          (boost::algorithm::icontains(p.name, "Generic") ? 2 : 0) + (is_own(p) ? 1 : 0);
+        if (score > best) { best = score; pick = &p; }
+    }
+    return pick;
+}
+
 } // namespace
 
 extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void*)
@@ -157,7 +1932,7 @@ FN(init)(JNIEnv* env, jobject, jstring resources, jstring data)
         set_temporary_dir((dat / "tmp").string());
         g_profiles = res / "profiles";
         boost::log::core::get()->set_filter(boost::log::trivial::severity >= boost::log::trivial::warning);
-        return out(env, json{{"ok", true}, {"version", SLIC3R_VERSION}});
+        return out(env, json{{"ok", true}, {"version", SoftFever_VERSION}});
     } catch (const std::exception& e) {
         return out(env, err(e.what()));
     }
@@ -184,14 +1959,16 @@ FN(printerModels)(JNIEnv* env, jobject, jstring jvendor)
     try {
         std::lock_guard<std::mutex> lk(g_mutex);
         std::string vendor = jstr(env, jvendor);
-        ensure_vendor(vendor);
         json a = json::array();
-        auto vit = g_bundle->vendors.find(vendor);
-        if (vit == g_bundle->vendors.end()) return out(env, a);
+        // no brand: the picker was closed, and what it was looking at can go
+        if (vendor.empty()) { drop_browse(); return out(env, a); }
+        PresetBundle& bundle = browse_vendor(vendor);
+        auto vit = bundle.vendors.find(vendor);
+        if (vit == bundle.vendors.end()) return out(env, a);
         for (const auto& m : vit->second.models) {
             json nozzles = json::array(), presets = json::array();
             for (const auto& v : m.variants) nozzles.push_back(v.name);
-            for (const Preset& p : g_bundle->printers)
+            for (const Preset& p : bundle.printers)
                 if (listable(p) && printer_model_of(p) == m.id) presets.push_back(p.name);
             if (presets.empty()) continue;
             a.push_back({{"model", m.id}, {"name", m.name.empty() ? m.id : m.name}, {"family", m.family}, {"nozzles", nozzles}, {"presets", presets}});
@@ -208,21 +1985,39 @@ FN(selectPrinter)(JNIEnv* env, jobject, jstring jvendor, jstring jpreset)
         std::lock_guard<std::mutex> lk(g_mutex);
         std::string vendor = jstr(env, jvendor), name = jstr(env, jpreset);
         ensure_vendor(vendor);
-        if (!g_bundle->printers.select_preset_by_name(name, true))
+        if (!select_exact(g_bundle->printers, name))
             return out(env, err("Printer profile not found: " + name));
         g_bundle->update_compatible(PresetSelectCompatibleType::Always);
         const Preset& printer = g_bundle->printers.get_selected_preset();
-        json fil = json::array(), proc = json::array();
-        for (const Preset& p : g_bundle->filaments) if (listable(p) && p.is_compatible) fil.push_back(p.name);
-        for (const Preset& p : g_bundle->prints) if (listable(p) && p.is_compatible) proc.push_back(p.name);
+        json own_fil, own_proc;
+        const json fil = compatible_names(g_bundle->filaments, own_fil), proc = compatible_names(g_bundle->prints, own_proc);
         std::string def_fil, def_proc;
         if (auto* o = printer.config.option<ConfigOptionStrings>("default_filament_profile"); o && !o->values.empty()) def_fil = o->values.front();
         if (auto* o = printer.config.option<ConfigOptionString>("default_print_profile")) def_proc = o->value;
         auto contains = [](const json& a, const std::string& s) { for (auto& x : a) if (x == s) return true; return false; };
-        if (!contains(fil, def_fil)) def_fil = fil.empty() ? "" : fil[0].get<std::string>();
-        if (!contains(proc, def_proc)) def_proc = proc.empty() ? "" : proc[0].get<std::string>();
-        return out(env, json{{"ok", true}, {"bed", bed_of(printer.config)}, {"filaments", fil}, {"processes", proc},
-                             {"defaultFilament", def_fil}, {"defaultProcess", def_proc}, {"model", printer_model_of(printer)}});
+        // failing the printer's own choice, the first of Orca's presets (the user's own come before them)
+        auto first = [](const json& a, const json& own) { return a.empty() ? std::string() : a[own.size() < a.size() ? own.size() : 0].get<std::string>(); };
+        if (!contains(fil, def_fil)) {
+            // The profile names a filament its own lists don't show (Orca's K1 printers with a CFS
+            // do): the same material among those they do show, as the desktop picks it, and PLA
+            // when the name says nothing. Never just the first of the list, which is ABS.
+            const Preset* named = def_fil.empty() ? nullptr : g_bundle->filaments.find_preset(def_fil, false, true);
+            const Preset* same = preset_for_material(named ? material_of(named->config) : std::string("PLA"));
+            def_fil = same ? same->name : first(fil, own_fil);
+        }
+        if (!contains(proc, def_proc)) def_proc = first(proc, own_proc);
+        // Same default the desktop sidebar applies when the printer changes.
+        BedType bed_type = g_bundle->printers.get_edited_preset().get_default_bed_type(g_bundle.get());
+        g_bundle->project_config.option<ConfigOptionEnum<BedType>>("curr_bed_type", true)->value = bed_type;
+        const bool multi_bed = is_bbl(printer.config) || (printer.config.has("support_multi_bed_types") && printer.config.opt_bool("support_multi_bed_types"));
+        std::string host_type = printer.config.has("host_type") ? printer.config.opt_serialize("host_type") : "";
+        const bool shared_nozzle = !printer.config.has("single_extruder_multi_material") || printer.config.opt_bool("single_extruder_multi_material");
+        return out(env, json{{"ok", true}, {"name", printer.name}, {"bed", bed_of(printer.config)}, {"filaments", fil}, {"processes", proc},
+                             {"ownFilaments", own_fil}, {"ownProcesses", own_proc}, {"own", is_own(printer)}, {"parent", printer.inherits()},
+                             {"defaultFilament", def_fil}, {"defaultProcess", def_proc}, {"model", printer_model_of(printer)},
+                             {"bedType", g_bundle->project_config.opt_serialize("curr_bed_type")}, {"multiBed", multi_bed},
+                             {"hostType", host_type}, {"bbl", is_bbl(printer.config)},
+                             {"nozzles", std::max(1, g_bundle->get_printer_extruder_count())}, {"sharedNozzle", shared_nozzle}});
     } catch (const std::exception& e) {
         return out(env, err(e.what()));
     }
@@ -233,7 +2028,7 @@ FN(presetOptions)(JNIEnv* env, jobject, jstring jtype, jstring jname)
     try {
         std::lock_guard<std::mutex> lk(g_mutex);
         if (!g_bundle) return out(env, json::object());
-        const Preset* p = collection(jstr(env, jtype)).find_preset(jstr(env, jname), false);
+        const Preset* p = collection(jstr(env, jtype)).find_preset(jstr(env, jname), false, true);
         if (!p) return out(env, json::object());
         json o = json::object();
         for (const std::string& k : p->config.keys()) {
@@ -255,7 +2050,8 @@ FN(optionDefs)(JNIEnv* env, jobject, jstring jkeys)
             const ConfigOptionDef* d = print_config_def.get(k.get<std::string>());
             if (!d) continue;
             json e{{"label", d->label}, {"full_label", d->full_label}, {"category", d->category}, {"tooltip", d->tooltip},
-                   {"type", type_name(d->type)}, {"sidetext", d->sidetext}, {"mode", (int)d->mode}};
+                   {"type", type_name(d->type)}, {"sidetext", d->sidetext}, {"mode", (int)d->mode}, {"multiline", d->multiline || d->is_code},
+                   {"readonly", d->readonly}};
             if (!d->enum_values.empty()) { e["enum_values"] = d->enum_values; e["enum_labels"] = d->enum_labels; }
             if (d->min > -FLT_MAX) e["min"] = d->min;
             if (d->max < FLT_MAX) e["max"] = d->max;
@@ -265,10 +2061,964 @@ FN(optionDefs)(JNIEnv* env, jobject, jstring jkeys)
     return out(env, o);
 }
 
+// The user's own printers, whatever vendor is loaded, each with the vendor its parent belongs to:
+// [{name, label, parent, vendor, bundle}]. A printer made from scratch has no vendor.
+FN(userPrinters)(JNIEnv* env, jobject)
+{
+    json a = json::array();
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const std::vector<PresetFile> all = own_preset_files("printer");
+        for (const PresetFile& p : all) {
+            const std::string vendor = vendor_of(p, all);
+            if (vendor == "?") continue;   // built on a preset this Orca doesn't have: it can't be loaded
+            a.push_back({{"name", p.name}, {"parent", p.inherits}, {"vendor", vendor}});
+        }
+    } catch (const std::exception& e) { LOGE("userPrinters: %s", e.what()); }
+    return out(env, a);
+}
+
+// Saves a preset with the user's edits as one of their own: {type, base, name, overrides:{}}.
+// With `name` = `base` (a preset of the user's) the edits go into that preset; any other name makes
+// a new one built on what `base` is built on, or replaces the user's preset of that name.
+FN(savePreset)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        drop_browse();   // the user's presets are about to change: a brand loaded for the picker would be out of date
+        if (!g_bundle) return out(env, err("Pick a printer first"));
+        const json req = json::parse(jstr(env, jreq));
+        const std::string type = req.at("type"), base = req.at("base");
+        std::string name = req.at("name");
+        boost::algorithm::trim(name);
+        if (name.empty()) return out(env, err("Give the preset a name."));
+        if (name.size() > 120) return out(env, err("That name is too long."));
+        if (name.find_first_of("<>[]:/\\|?*\"") != std::string::npos)
+            return out(env, err("A name can't have any of these in it: < > [ ] : / \\ | ? * \""));
+        PresetCollection& c = collection(type);
+        if (const Preset* taken = c.find_preset(name, false, true); taken && !taken->can_overwrite())
+            return out(env, err("\"" + name + "\" is one of Orca's own presets. Choose another name."));
+        if (!select_exact(c, base)) return out(env, err("The preset \"" + base + "\" is gone."));
+        if (req.contains("overrides"))
+            for (auto& [k, v] : req["overrides"].items()) apply_override(c.get_edited_preset().config, k, v.get<std::string>());
+        g_bundle->update_user_presets_directory(DEFAULT_USER_FOLDER_NAME);
+        c.save_current_preset(name);
+        const Preset& saved = c.get_selected_preset();
+        boost::system::error_code ec;
+        if (saved.name != name || !fs::exists(saved.file, ec)) return out(env, err("The preset couldn't be saved."));
+        g_bundle->update_compatible(PresetSelectCompatibleType::Never);
+        return out(env, json{{"ok", true}, {"name", saved.name}, {"parent", saved.inherits()}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// Takes one of the user's presets out of a collection and off the disk. The collection must not be
+// left pointing at a preset that is gone, nor at the wrong one once the list has moved up: when the
+// preset is the selected one, `fallback` is selected first (or the first preset there is).
+bool remove_preset(PresetCollection& c, const std::string& name, const std::string& fallback)
+{
+    std::string selected = c.get_selected_preset_name();
+    if (selected == name) {
+        c.select_preset_by_name(fallback, true);
+        selected = c.get_selected_preset_name();
+        if (selected == name) return false;
+    }
+    if (!c.delete_preset(name, true)) return false;
+    c.select_preset_by_name(selected, true);
+    return true;
+}
+
+// Deletes one of the user's presets (saved here or imported). With a printer made from scratch go the
+// filaments and processes made for it alone, as on the desktop: nothing else could ever show them.
+// Returns {ok, parent, also}: what it was built on, and how many presets went with it.
+FN(deletePreset)(JNIEnv* env, jobject, jstring jtype, jstring jname)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        drop_browse();   // the user's presets are about to change: a brand loaded for the picker would be out of date
+        if (!g_bundle) return out(env, err("Pick a printer first"));
+        const std::string name = jstr(env, jname);
+        PresetCollection& c = collection(jstr(env, jtype));
+        const Preset* p = c.find_preset(name, false, true);
+        if (!p || p->name != name) return out(env, err("That preset is gone already."));
+        if (!is_own(*p)) return out(env, err("Orca's own presets can't be deleted."));
+        const std::string parent = p->inherits();
+        for (const Preset& q : c)
+            if (is_own(q) && q.name != name && q.inherits() == name)
+                return out(env, err("\"" + q.name + "\" is built on this preset. Delete that one first."));
+        if (!remove_preset(c, name, parent)) return out(env, err("The preset couldn't be deleted."));
+        int also = 0;
+        if (&c == &g_bundle->printers && parent.empty())
+            for (PresetCollection* other : {&g_bundle->filaments, &g_bundle->prints}) {
+                std::vector<std::string> its;
+                for (const Preset& q : *other) {
+                    const auto* suits = q.config.option<ConfigOptionStrings>("compatible_printers");
+                    if (is_own(q) && suits && suits->values.size() == 1 && suits->values.front() == name) its.push_back(q.name);
+                }
+                for (const std::string& n : its) also += remove_preset(*other, n, "");
+            }
+        g_bundle->update_compatible(PresetSelectCompatibleType::Never);
+        return out(env, json{{"ok", true}, {"parent", parent}, {"also", also}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// Copies the file of one of the user's presets to `out`, as the desktop's "Import configs" takes it.
+FN(exportPreset)(JNIEnv* env, jobject, jstring jtype, jstring jname, jstring jout)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (!g_bundle) return out(env, err("Pick a printer first"));
+        const std::string name = jstr(env, jname);
+        const Preset* p = collection(jstr(env, jtype)).find_preset(name, false, true);
+        if (!p || p->name != name || !is_own(*p)) return out(env, err("Only presets of your own can be shared."));
+        fs::copy_file(p->file, jstr(env, jout), fs::copy_options::overwrite_existing);
+        return out(env, json{{"ok", true}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// Brings in presets exported from the desktop: {files:[path…]}, each a preset JSON or an archive of
+// them (.orca_printer, .orca_filament, .orca_bundle, .zip).
+// Orca's own importer reads each preset, but the app hands them to it one by one rather than as the
+// archive they came in, for three reasons. A preset only loads next to the preset it is built on,
+// and only one vendor's profiles are loaded at a time, so each goes in with the vendor it hangs from
+// loaded (without that, Orca would quietly rebuild a "Generic" filament on its library's or leave
+// the preset out). A parent has to be in before what is built on it, whatever the order in the
+// archive. And the desktop keeps a bundle's presets in a folder of their own, read-only and under a
+// new id each time it comes in: on a phone they are more use as plain presets, which can be edited
+// and are replaced when the same file is brought in again.
+// Returns {ok, imported:[{type, name, parent, vendor}], skipped:[{label, reason}]}; `vendor` is
+// empty for a preset that loads with any.
+FN(importPresets)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        drop_browse();   // the user's presets are about to change: a brand loaded for the picker would be out of date
+        const json req = json::parse(jstr(env, jreq));
+        const std::string home = g_vendor;
+        if (!g_bundle) ensure_vendor(PresetBundle::ORCA_FILAMENT_LIBRARY);
+        json imported = json::array(), skipped = json::array();
+
+        // What the files hold. A preset that is there twice is taken once: the desktop's zips repeat
+        // a filament under every printer it suits.
+        std::vector<PresetFile> good;
+        std::set<std::pair<std::string, std::string>> seen;
+        for (auto& f : req.at("files")) {
+            const std::string path = f.get<std::string>();
+            const std::string file_label = fs::path(path).filename().string();
+            const size_t skipped_before = skipped.size();
+            bool any = false;
+            for (PresetFile& p : scan_presets(path)) {
+                if (p.type.empty() || p.name.empty() || !p.version) {
+                    skipped.push_back({{"label", p.name.empty() ? p.entry : p.name}, {"reason", "It isn't a printer, filament or process preset of OrcaSlicer."}});
+                    continue;
+                }
+                any = true;
+                if (seen.insert({p.type, p.name}).second) good.push_back(std::move(p));
+            }
+            if (any) continue;
+            // an archive of something else (models, most likely) is said once, not file by file
+            if (is_preset_archive(path)) {
+                skipped.erase(skipped.begin() + skipped_before, skipped.end());
+                skipped.push_back({{"label", file_label}, {"reason", boost::algorithm::iends_with(path, ".zip")
+                    ? "There are no OrcaSlicer presets in it. Models packed in a zip have to be unpacked first."
+                    : "There are no OrcaSlicer presets in it."}});
+            } else if (skipped.size() == skipped_before)
+                skipped.push_back({{"label", file_label}, {"reason", "It isn't a preset file of OrcaSlicer."}});
+        }
+
+        // Parents first.
+        std::vector<const PresetFile*> order;
+        {
+            std::vector<bool> placed(good.size(), false);
+            auto waits = [&](size_t i) {
+                for (size_t k = 0; k < good.size(); ++k)
+                    if (k != i && !placed[k] && good[k].type == good[i].type && good[k].name == good[i].inherits) return true;
+                return false;
+            };
+            // the last round takes what is left: presets built on each other in a circle, which the importer will refuse
+            for (size_t round = 0; round <= good.size() && order.size() < good.size(); ++round)
+                for (size_t i = 0; i < good.size(); ++i)
+                    if (!placed[i] && (round == good.size() || !waits(i))) { placed[i] = true; order.push_back(&good[i]); }
+        }
+
+        // The vendor each one needs: the one whose preset it is built on, be it through other presets
+        // of this import or through presets the user has already.
+        std::vector<PresetFile> known = good;
+        for (PresetFile& p : known) p.text.clear();
+        for (const char* type : {"printer", "filament", "print"})
+            for (PresetFile& p : own_preset_files(type)) known.push_back(std::move(p));
+        struct Group { std::string vendor; std::vector<const PresetFile*> presets; };
+        std::vector<Group> groups;
+        for (const PresetFile* p : order) {
+            // Orca builds a preset on one of its own or on one made from scratch, never on one that is built on
+            // another in turn: its importer would take such a preset, and it would be missing at the next start.
+            if (!p->inherits.empty() && !vendor_index(p->type).count(p->inherits)) {
+                const auto parent = std::find_if(known.begin(), known.end(), [&](const PresetFile& q) { return q.type == p->type && q.name == p->inherits; });
+                if (parent != known.end() && !parent->inherits.empty()) {
+                    skipped.push_back({{"label", p->name}, {"reason", "It is built on \"" + p->inherits + "\", which is built on another preset in turn. Orca can't keep presets stacked like that."}});
+                    continue;
+                }
+            }
+            std::string vendor = vendor_of(*p, known);
+            // built on nothing or on Orca's filament library: any vendor does. Built on a preset nobody
+            // knows: the importer may still know it under a newer name, with whatever is loaded.
+            if (vendor == "?" || vendor == PresetBundle::ORCA_FILAMENT_LIBRARY) vendor.clear();
+            auto it = std::find_if(groups.begin(), groups.end(), [&](const Group& g) { return g.vendor == vendor; });
+            if (it == groups.end()) it = groups.insert(groups.end(), Group{vendor, {}});
+            it->presets.push_back(p);
+        }
+        // with what is loaded first: mostly nothing else has to be
+        std::stable_sort(groups.begin(), groups.end(), [&](const Group& a, const Group& b) {
+            auto rank = [&](const Group& g) { return g.vendor.empty() ? 0 : g.vendor == home ? 1 : 2; };
+            return rank(a) < rank(b);
+        });
+
+        boost::system::error_code ec;
+        const fs::path stage = fs::path(data_dir()) / "tmp" / "preset-import";
+        fs::remove_all(stage, ec);
+        fs::create_directories(stage, ec);
+        size_t serial = 0;
+        for (const Group& g : groups) {
+            if (!g.vendor.empty() && g.vendor != g_vendor) {
+                try {
+                    ensure_vendor(g.vendor);
+                } catch (const std::exception& e) {
+                    LOGE("import: %s", e.what());
+                    for (const PresetFile* p : g.presets) skipped.push_back({{"label", p->name}, {"reason", "The profiles it is built on couldn't be loaded."}});
+                    continue;
+                }
+            }
+            std::vector<std::string> files;
+            std::map<const PresetFile*, std::string> staged;
+            for (const PresetFile* p : g.presets) {
+                const std::string file = (stage / (std::to_string(serial++) + ".json")).string();
+                std::ofstream(file, std::ios::binary) << p->text;
+                files.push_back(file);
+                staged[p] = file;
+            }
+            try {
+                AppConfig app_config;
+                // a preset of the user's with the same name is replaced: bringing it in again is how it is updated
+                g_bundle->import_presets(files, [](const std::string&) { return 1; }, ForwardCompatibilitySubstitutionRule::EnableSilent, app_config);
+            } catch (const std::exception& e) {
+                LOGE("import: %s", e.what());
+                files.clear();
+            }
+            const std::set<std::string> done(files.begin(), files.end());   // the importer leaves the files it took
+            for (const PresetFile* p : g.presets) {
+                PresetCollection& c = collection(p->type);
+                const Preset* got = c.find_preset(p->name, false, true);
+                if (done.count(staged[p]) && got && got->name == p->name && is_own(*got)) {
+                    imported.push_back({{"type", p->type}, {"name", got->name}, {"parent", got->inherits()}, {"vendor", g.vendor}});
+                    continue;
+                }
+                std::string reason = "Orca couldn't read it.";
+                if (got && !is_own(*got)) reason = "One of Orca's own presets has this name already.";
+                else if (!p->inherits.empty() && !c.find_preset2(p->inherits, true))
+                    reason = "It is built on \"" + p->inherits + "\", a preset this version of Orca doesn't have.";
+                skipped.push_back({{"label", p->name}, {"reason", reason}});
+            }
+        }
+        fs::remove_all(stage, ec);
+        if (!home.empty() && g_vendor != home) ensure_vendor(home);
+        return out(env, json{{"ok", true}, {"imported", imported}, {"skipped", skipped}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// What the settings of a 3MF project come to on the printer in use.
+// Request: {path, printer, process, filaments:[{file, preset}…]}: the project, the printer and the
+// process in use, and for each filament of the project that the plate needs (`file`, from 1) the
+// preset its slot has now.
+// Answer: {ok, has:false} for a file without settings, else {ok, has:true,
+//   printer, model, sameModel, nozzle, ownNozzle, bedType: what it was saved for, and whether that is this printer's model,
+//   process:{name, layer, kind, preset, edits:{key: value…}},
+//   filaments:[{file, name, type, colour, kind, preset, edits}…],
+//   left:{gcode, unknown, printer}: changes of the author's that stay behind: custom G-code,
+//   settings this Orca doesn't have, and the printer settings it had changed that are otherwise
+//   on the printer in use}.
+// `kind` says how near `preset` comes: "same" = the project's own preset or the one it was built on,
+// "kin" = its namesake for this printer, "near" = the closest there is (same layer height, same
+// material), "none" = nothing nearer than what is in use.
+FN(projectPlan)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        const json req = json::parse(jstr(env, jreq));
+        DynamicPrintConfig project;
+        std::vector<std::string> listed;
+        if (!read_project_config(req.at("path").get<std::string>(), project, listed)) return out(env, json{{"ok", true}, {"has", false}});
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (!g_bundle) return out(env, err("Pick a printer first"));
+        const std::string printer = req.at("printer");
+        if (!select_exact(g_bundle->printers, printer)) return out(env, err("The printer preset \"" + printer + "\" is gone. Choose the printer again."));
+        g_bundle->update_compatible(PresetSelectCompatibleType::Never);
+
+        const size_t count = std::max(texts_of(project, "filament_colour").size(), texts_of(project, "filament_settings_id").size());
+        // the lists below hold the process first, then the filaments, then the printer
+        std::vector<std::string> bases = texts_of(project, "inherits_group"), lists = texts_of(project, "different_settings_to_system");
+        bases.resize(count + 2);
+        lists.resize(count + 2);
+        std::vector<int> self_index;
+        if (auto* o = project.option<ConfigOptionInts>("filament_self_index")) self_index = o->values;
+        const std::vector<std::string> names = texts_of(project, "filament_settings_id");
+
+        listed.resize(count + 2);
+        ProjectLeft left;
+        const std::set<std::string> process_changed = project_changed(lists[0]);
+        project_changed(listed[0], &left.unknown);
+        json answer{{"ok", true}, {"has", true}, {"printer", text_of(project, "printer_settings_id")}, {"model", text_of(project, "printer_model")}};
+        answer["process"] = plan_process(project, bases[0], process_changed, req.value("process", std::string()), left);
+        answer["filaments"] = json::array();
+        if (req.contains("filaments"))
+            for (auto& f : req["filaments"]) {
+                const int file = f.value("file", 0);
+                if (file < 1 || size_t(file) > count) continue;
+                const std::set<std::string> changed = project_changed(lists[file]);
+                project_changed(listed[file], &left.unknown);
+                answer["filaments"].push_back(plan_filament(project, size_t(file - 1), count, size_t(file - 1) < names.size() ? names[file - 1] : std::string(),
+                                                            bases[file], changed, f.value("preset", std::string()), self_index, left));
+            }
+        const DynamicPrintConfig& own = g_bundle->printers.get_edited_preset().config;
+        answer["sameModel"] = !text_of(project, "printer_model").empty() && text_of(project, "printer_model") == text_of(own, "printer_model");
+        auto nozzle = [](const DynamicPrintConfig& c) { auto* o = c.option<ConfigOptionFloats>("nozzle_diameter"); return o && !o->values.empty() ? o->values.front() : 0.; };
+        answer["nozzle"] = nozzle(project);
+        answer["ownNozzle"] = nozzle(own);
+        answer["bedType"] = project.has("curr_bed_type") ? project.opt_serialize("curr_bed_type") : std::string();
+        // the printer settings the project had changed, as far as the printer in use differs in them
+        for (const std::string& key : project_changed(lists[count + 1])) {
+            const ConfigOption* theirs = project.option(key);
+            const ConfigOption* mine   = own.option(key);
+            if (theirs && mine && edit_text(*theirs, false) != edit_text(*mine, false)) ++left.printer;
+        }
+        answer["left"] = {{"gcode", left.gcode}, {"unknown", left.unknown}, {"printer", left.printer}};
+        return out(env, answer);
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
 extern "C" JNIEXPORT void JNICALL Java_app_orcamobile_core_OrcaCore_cancel(JNIEnv*, jobject)
 {
     if (Print* p = g_print.load()) p->cancel();
 }
+
+// Which preset prints a material in each filament slot, for the printer in use. Two askers: the
+// spools a printer says it holds, and the slots a change of printer left with a preset the new
+// printer's lists don't show.
+// Request: {types:["PLA","",…] (the material wanted in each place, "" = none), like:[the preset
+// the slot had on the printer that was left: its namesake here is wanted, and its material where
+// `types` says nothing and it is still loaded], current:[the preset of each slot of the plate],
+// prefer:{"PLA": the preset the user last chose for it}, usual: the printer's default filament}
+// → {ok, slots:[{preset, kind, have, material}]}, one per place:
+//   "kept"   the slot's own preset is that material already: the user chose it and it stays,
+//   "picked" another preset: the namesake of `like` for this printer, else the one another slot
+//            prints this material with, else the one the user last chose for it, else `usual`
+//            when it is that material, else Orca's (see preset_for_material),
+//   "none"   nothing here prints that material: the slot is left as it is,
+//   "empty"  no material is wanted in that place.
+// `have` is the material of the slot's own preset, `material` the wanted one in Orca's words.
+FN(matchFilaments)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        if (!g_bundle) return out(env, err("No printer chosen yet"));
+        const json req = json::parse(jstr(env, jreq));
+        const json nothing = json::array();
+        const json& types   = req.contains("types") && req["types"].is_array() ? req["types"] : nothing;
+        const json& current = req.contains("current") && req["current"].is_array() ? req["current"] : nothing;
+        const json& like    = req.contains("like") && req["like"].is_array() ? req["like"] : nothing;
+        const json prefer   = req.contains("prefer") && req["prefer"].is_object() ? req["prefer"] : json::object();
+        auto text = [](const json& a, size_t i) { return i < a.size() && a[i].is_string() ? a[i].get<std::string>() : std::string(); };
+        PresetCollection& fils = g_bundle->filaments;
+        // the printer's own first choice of filament, taken for its material before a generic one
+        const Preset* usual = fils.find_preset(req.value("usual", std::string()), false, true);
+        if (!pickable(usual)) usual = nullptr;
+        // among presets of one name, the one made for this printer model before one for any, and the user's own before Orca's
+        std::string model = printer_model_of(g_bundle->printers.get_selected_preset());
+        if (const size_t space = model.find(' '); space != std::string::npos) model = model.substr(space + 1);
+        auto rank = [&model](const Preset& p) { return (!model.empty() && boost::algorithm::icontains(p.name, model) ? 2 : 0) + (is_own(p) ? 1 : 0); };
+
+        // what the plate already prints each material with
+        std::map<std::string, std::string> in_use;
+        for (size_t i = 0; i < current.size(); ++i) {
+            const Preset* p = fils.find_preset(text(current, i), false, true);
+            if (pickable(p)) in_use.emplace(material_of(p->config), p->name);
+        }
+        json slots = json::array();
+        for (size_t i = 0; i < std::max(types.size(), like.size()); ++i) {
+            std::string material = spool_material(text(types, i));
+            if (material.empty() && !text(like, i).empty())
+                if (const Preset* model = fils.find_preset(text(like, i), false, true)) material = material_of(model->config);
+            // nothing says what the old preset was made of (its brand is not loaded any more): its namesake here does
+            if (const std::string wanted = short_name(text(like, i)); material.empty() && !wanted.empty())
+                for (const Preset& p : fils)
+                    if (pickable(&p) && boost::algorithm::iequals(short_name(p.name), wanted)) { material = material_of(p.config); break; }
+            const Preset* mine = fils.find_preset(text(current, i), false, true);
+            if (mine && !pickable(mine)) mine = nullptr;
+            const std::string have = mine ? material_of(mine->config) : std::string();
+            json slot{{"preset", mine ? mine->name : std::string()}, {"have", have}, {"material", material}, {"kind", "empty"}};
+            if (material.empty()) { slots.push_back(slot); continue; }
+            if (mine && have == material) { slot["kind"] = "kept"; slots.push_back(slot); continue; }
+            const Preset* pick = nullptr;
+            // The same filament as made for this printer ("Hyper PLA @K1-all" for "Hyper PLA @K1 Max_CFS-C-all"):
+            // what the desktop does when the printer changes, where it goes by the preset's alias.
+            if (const std::string wanted = short_name(text(like, i)); !wanted.empty())
+                for (const Preset& p : fils)
+                    if (pickable(&p) && material_of(p.config) == material && boost::algorithm::iequals(short_name(p.name), wanted) &&
+                        (!pick || rank(p) > rank(*pick))) pick = &p;
+            if (auto it = in_use.find(material); !pick && it != in_use.end()) pick = fils.find_preset(it->second, false, true);
+            if (!pick && prefer.contains(material) && prefer[material].is_string()) {
+                const Preset* chosen = fils.find_preset(prefer[material].get<std::string>(), false, true);
+                if (pickable(chosen) && material_of(chosen->config) == material) pick = chosen;
+            }
+            if (!pick && usual && material_of(usual->config) == material) pick = usual;
+            if (!pick) pick = preset_for_material(material);
+            if (pick) { slot["kind"] = "picked"; slot["preset"] = pick->name; in_use.emplace(material, pick->name); }
+            else slot["kind"] = "none";
+            slots.push_back(slot);
+        }
+        return out(env, json{{"ok", true}, {"slots", slots}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// ---------------------------------------------------------------- calibration tests
+// The desktop's Calibration menu. A test is a model out of resources/calib on an otherwise empty
+// plate, a handful of settings changed for it, and a note on the print saying which test it is: the
+// G-code generator then changes the value under test as the print grows (GCode.cpp, "Calibration
+// Layer-specific GCode"). The desktop does the first two in its GUI (Plater::calib_*), which is not
+// part of this build. What follows does the same to a slice request, setting by setting: what the
+// desktop puts on the edited presets goes into the request's overrides, on top of the user's own
+// edits, and what it puts on the model goes on the model.
+//
+// One thing is done differently. The desktop tests the first filament of the project. Here the
+// request says which slot is under test, so that a printer with a filament box prints the test with
+// the spool it is about: the test's models print with that slot, and its filament settings go on
+// that slot alone.
+
+struct Calibration {
+    Calib_Params params;
+    size_t       filament = 0;        // the slot under test, from 0
+    bool         one_filament = false;   // build() wants the settings as they are with that slot alone
+    // Puts the test's models on the plate. `one` is the configuration with the slot under test as
+    // its only filament, for the one test that asks for it.
+    std::function<void(Model&, const DynamicPrintConfig&, const DynamicPrintConfig* one)> build;
+    // The pattern test draws its lines itself; it keeps a reference to `params`.
+    std::unique_ptr<CalibPressureAdvancePattern> pattern;
+    std::vector<std::string> notes;   // what the user should know about the test as it was made
+};
+
+// A setting the way a request's overrides are written. Takes the option over.
+std::string written(const std::string& key, ConfigOption* opt)
+{
+    DynamicPrintConfig c;
+    c.set_key_value(key, opt);
+    return c.opt_serialize(key);
+}
+
+// The desktop's has_junction_deviation(): Marlin 2 with a junction deviation set drives corners by
+// that, everything else by jerk.
+bool has_junction_deviation(const DynamicPrintConfig& cfg)
+{
+    const auto* flavor = cfg.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor");
+    const auto* jd = cfg.option<ConfigOptionFloats>("machine_max_junction_deviation");
+    return flavor && flavor->value == gcfMarlinFirmware && jd && !jd->values.empty() && jd->values.front() > 0.;
+}
+
+// A model out of resources/calib as objects of `model`, each centred on its own middle and not
+// placed yet: most tests cut or resize theirs first. `origins` gets where each sat in the file, for
+// the tests whose file lays several out. `whole` makes one object of everything in the file.
+std::vector<ModelObject*> add_calib_models(Model& model, const std::string& file, bool whole, std::vector<Vec3d>* origins = nullptr)
+{
+    const fs::path path = fs::path(resources_dir()) / "calib" / file;
+    if (!fs::exists(path)) throw Slic3r::RuntimeError("The model of this test is missing from the app: " + file);
+    const Model read = Model::read_from_file(path.string(), nullptr, nullptr, LoadStrategy::LoadModel | LoadStrategy::AddDefaultInstances);
+    std::vector<const ModelObject*> sources;
+    for (const ModelObject* o : read.objects) sources.push_back(o);
+    if (sources.empty()) throw Slic3r::RuntimeError("Nothing to print in " + file);
+    std::vector<ModelObject*> made;
+    const std::string stem = path.stem().string();
+    if (whole) made.push_back(merge_objects(model, sources, stem));
+    else
+        for (const ModelObject* src : sources) {
+            FileFacts facts;
+            made.push_back(merge_objects(model, {src}, stem, &facts));
+            if (origins) origins->push_back(facts.origin);
+        }
+    for (ModelObject* mo : made) mo->config.reset();   // nothing of the project the file was saved from
+    return made;
+}
+
+// Keeps what of a model lies below (or above) a height measured up from its lowest point: the
+// desktop's cut_horizontal() with KeepLower or KeepUpper. A height at or above its top leaves it whole.
+void keep_part(ModelObject& mo, double height, bool lower)
+{
+    const TriangleMesh whole = mo.raw_mesh();
+    const BoundingBoxf3 bb = whole.bounding_box();
+    if (!(height < bb.size().z())) return;
+    indexed_triangle_set above, below;
+    cut_mesh(whole.its, float(bb.min.z() + std::max(height, 0.)), &above, &below, true);
+    indexed_triangle_set& kept = lower ? below : above;
+    its_remove_degenerate_faces(kept);
+    its_compactify_vertices(kept);
+    if (kept.indices.empty()) throw Slic3r::RuntimeError("Nothing is left of the test model with these values");
+    const std::string name = mo.name;
+    mo.clear_volumes();
+    mo.add_volume(TriangleMesh(std::move(kept)))->name = name;
+    mo.invalidate_bounding_box();
+}
+
+// Stands a test model on the plate with its middle at `at`.
+void place_calib(ModelObject& mo, const Vec2d& at)
+{
+    mo.center_around_origin(false);
+    Transform3d t = Transform3d::Identity();
+    t.translation() = Vec3d(at.x(), at.y(), 0.);
+    mo.instances.front()->set_transformation(Geometry::Transformation(t));
+    mo.invalidate_bounding_box();
+    mo.ensure_on_bed();
+}
+
+// The plate of a configuration: where its middle is, and whether `size` (x, y, height) fits on it.
+BoundingBoxf plate_of(const DynamicPrintConfig& cfg)
+{
+    BoundingBoxf bed;
+    if (auto* area = cfg.option<ConfigOptionPoints>("printable_area"))
+        for (const Vec2d& pt : area->values) bed.merge(pt);
+    if (!bed.defined) bed = BoundingBoxf(Vec2d(0, 0), Vec2d(220, 220));
+    return bed;
+}
+
+void check_fits(const DynamicPrintConfig& cfg, const Vec3d& size)
+{
+    const BoundingBoxf bed = plate_of(cfg);
+    const double height = cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.;
+    if (size.x() <= bed.size().x() + EPSILON && size.y() <= bed.size().y() + EPSILON && size.z() <= height + EPSILON) return;
+    char text[200];
+    snprintf(text, sizeof text, "This test is %.0f × %.0f × %.0f mm, and the printer's plate takes %.0f × %.0f × %.0f mm. A shorter range makes a smaller test.",
+             size.x(), size.y(), size.z(), bed.size().x(), bed.size().y(), height);
+    throw Slic3r::RuntimeError(text);
+}
+
+// Reads a test out of `req["calib"]` and writes the settings it needs into the request's overrides.
+// {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa, slot (from 1),
+//  start, end, step, resize? (temp, vfa: sized for the nozzle), linear?, pass? 1|2, monotonic? (flow),
+//  numbers? (pa_line)}
+std::unique_ptr<Calibration> plan_calibration(json& req)
+{
+    const json c = req.at("calib");
+    const std::string test = c.value("test", std::string());
+    // the settings as the user has them: what the tests work their own out from
+    const Setup base = build_config(req);
+    const DynamicPrintConfig& cfg = base.config;
+    if (cfg.has("belt_printer") && cfg.opt_bool("belt_printer"))
+        throw Slic3r::RuntimeError("The calibration tests aren't adapted to belt printers in this app yet.");
+
+    auto calib = std::make_unique<Calibration>();
+    Calibration* self = calib.get();
+    Calib_Params& p = calib->params;
+    const size_t fi = (size_t)std::clamp(c.value("slot", 1), 1, (int)base.filaments) - 1;
+    const size_t ni = std::min(fi, (size_t)base.nozzles - 1);   // its nozzle: see filament_map in build_config
+    calib->filament = fi;
+    p.extruder_id = (int)ni;
+    p.start = c.value("start", 0.);
+    p.end   = c.value("end", 0.);
+    p.step  = c.value("step", 0.);
+
+    if (!req.contains("overrides") || !req["overrides"].is_object()) req["overrides"] = json::object();
+    json& ovr = req["overrides"];
+    for (const char* part : {"print", "printer"})
+        if (!ovr.contains(part) || !ovr[part].is_object()) ovr[part] = json::object();
+    json& slot_edits = req["filaments"][fi]["overrides"];
+    if (!slot_edits.is_object()) slot_edits = json::object();
+    auto print    = [&](const char* key, ConfigOption* o) { ovr["print"][key] = written(key, o); };
+    auto printer  = [&](const char* key, ConfigOption* o) { ovr["printer"][key] = written(key, o); };
+    auto filament = [&](const char* key, ConfigOption* o) { slot_edits[key] = written(key, o); };
+
+    auto at = [&](const char* key, size_t i) { const auto* o = cfg.option<ConfigOptionFloats>(key); return o && !o->values.empty() ? o->get_at(i) : 0.; };
+    const double nozzle     = at("nozzle_diameter", ni) > 0. ? at("nozzle_diameter", ni) : 0.4;
+    const double max_flow   = at("filament_max_volumetric_speed", fi);
+    const double flow_ratio = at("filament_flow_ratio", fi) > 0. ? at("filament_flow_ratio", fi) : 1.;
+    const Vec2d  middle     = plate_of(cfg).center();
+    const int    slot       = int(fi) + 1;
+    // the layers a nozzle must be allowed to print for a test that sets its own height
+    auto allow_layer = [&](double height) {
+        auto* max_lh = cfg.option<ConfigOptionFloats>("max_layer_height");
+        if (!max_lh || max_lh->values.empty()) return;
+        auto* raised = new ConfigOptionFloats(*max_lh);
+        bool changed = false;
+        for (double& v : raised->values) if (v < height) { v = height; changed = true; }
+        if (changed) printer("max_layer_height", raised); else delete raised;
+    };
+    auto finish = [slot](ModelObject& mo, const DynamicPrintConfig& now, const Vec2d& where) {
+        mo.config.set_key_value("extruder", new ConfigOptionInt(slot));
+        place_calib(mo, where);
+        check_fits(now, mo.instance_bounding_box(0).size());
+    };
+    auto range_error = [](const char* what) { return Slic3r::RuntimeError(std::string("These values don't make a test: ") + what); };
+    printer("resonance_avoidance", new ConfigOptionBool(false));
+    // The desktop starts a test in a project of its own. Here the settings in use are the plate's,
+    // and what was switched on for the models on it has no place on a test: supports under a
+    // tower that is there to show overhangs, a fuzzy skin on a wall that is read by its surface,
+    // objects printed one after the other where a test's pieces stand side by side. A test that is
+    // printed as a spiral says so itself, further down.
+    print("enable_support", new ConfigOptionBool(false));
+    print("raft_layers", new ConfigOptionInt(0));
+    print("fuzzy_skin", new ConfigOptionEnum<FuzzySkinType>(FuzzySkinType::Disabled_fuzzy));
+    print("spiral_mode", new ConfigOptionBool(false));
+    print("ironing_type", new ConfigOptionEnum<IroningType>(IroningType::NoIroning));
+    print("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
+
+    if (test == "temp") {
+        // Plater::calib_temp
+        const long start = lround(p.start), end = lround(p.end);
+        if (start > 500 || end < 155 || start < end + 5) throw range_error("temperatures from 155 to 500 °C, the first at least 5 °C above the last.");
+        p.mode = CalibMode::Calib_Temp_Tower;
+        p.start = (double)start; p.end = (double)end; p.step = 5.;
+        const bool resize = p.nozzle_based_resize = c.value("resize", true);
+        filament("nozzle_temperature_initial_layer", new ConfigOptionInt((int)start));
+        filament("nozzle_temperature", new ConfigOptionInt((int)start));
+        print("enable_wrapping_detection", new ConfigOptionBool(false));
+        if (resize) print("initial_layer_print_height", new ConfigOptionFloat(nozzle / 2));
+        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            ModelObject* mo = add_calib_models(model, "temperature_tower/temperature_tower.drc", true).front();
+            mo->name = "temperature_tower";   // printers list a print's objects by name
+            // the model is a block of 10 mm for every 5 °C from 500 °C down: what is hotter than the
+            // first temperature comes off below, what is colder than the last comes off the top
+            const double block = 10.;
+            keep_part(*mo, double(lround((500 - end) / 5. + 1)) * block - EPSILON, true);
+            const long below = lround((500 - start) / 5.);
+            if (below > 0) keep_part(*mo, double(below) * block + EPSILON, false);
+            const double k = nozzle / 0.4;
+            if (resize && std::abs(k - 1.) > EPSILON) mo->scale(k, k, k);
+            if (resize) mo->config.set_key_value("layer_height", new ConfigOptionFloat(nozzle / 2));
+            mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterOnly));
+            mo->config.set_key_value("brim_width", new ConfigOptionFloat(5.));
+            mo->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
+            mo->config.set_key_value("alternate_extra_wall", new ConfigOptionBool(false));
+            mo->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
+            mo->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
+            mo->config.set_key_value("precise_z_height", new ConfigOptionBool(false));
+            finish(*mo, now, middle);
+        };
+    } else if (test == "flow") {
+        // Plater::calib_flowrate + adjust_settings_for_flowrate_calib
+        const bool linear = c.value("linear", true);
+        const int  pass   = c.value("pass", 1) == 2 ? 2 : 1;
+        const InfillPattern pattern = c.value("monotonic", false) ? ipMonotonic : ipArchimedeanChords;
+        p.mode = CalibMode::Calib_Flow_Rate;
+        const double layer = nozzle / 2.;
+        const double first = std::max(cfg.opt_float("initial_layer_print_height"), layer);
+        const double line  = nozzle * 1.2;
+        // the fastest the blocks' solid layers may print without asking the filament for more than it melts
+        auto capped = [&](const char* key) {
+            const double asked = cfg.get_abs_value_at(key, ni);
+            if (!(max_flow > 0.)) return std::floor(asked);
+            const Flow flow((float)line, (float)layer, (float)nozzle);
+            const double limit = linear ? max_flow / (flow.mm3_per_mm() * (flow_ratio + (pass == 2 ? 0.035 : 0.05)) / flow_ratio)
+                                        : max_flow / (flow.mm3_per_mm() * (pass == 1 ? 1.2 : 1.));
+            return std::floor(std::min(asked, limit));
+        };
+        const double solid_speed = capped("internal_solid_infill_speed"), top_speed = capped("top_surface_speed");
+        print("layer_height", new ConfigOptionFloat(layer));
+        print("alternate_extra_wall", new ConfigOptionBool(false));
+        print("initial_layer_print_height", new ConfigOptionFloat(first));
+        print("reduce_crossing_wall", new ConfigOptionBool(true));
+        print("enable_wrapping_detection", new ConfigOptionBool(false));
+        print("max_volumetric_extrusion_rate_slope", new ConfigOptionFloat(0.));
+        const char* file = linear ? (pass == 1 ? "filament_flow/Orca-LinearFlow.3mf" : "filament_flow/Orca-LinearFlow_fine.3mf")
+                                  : (pass == 1 ? "filament_flow/flowrate-test-pass1.3mf" : "filament_flow/flowrate-test-pass2.3mf");
+        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            std::vector<Vec3d> origins;
+            const std::vector<ModelObject*> blocks = add_calib_models(model, file, false, &origins);
+            // drawn for a 0.4 mm nozzle and 2 mm high: ten layers high for this one, and wider only for a much bigger nozzle
+            const double xy = nozzle / 0.6 > 1.2 ? nozzle / 0.6 : 1., z = (first + 9 * layer) / 2.;
+            BoundingBoxf3 all;
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                blocks[i]->scale(xy, xy, z);
+                const Vec3d half = blocks[i]->raw_mesh_bounding_box().size() / 2.;
+                all.merge(origins[i] * xy - half);
+                all.merge(origins[i] * xy + half);
+            }
+            check_fits(now, all.size());
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                ModelObject& mo = *blocks[i];
+                ModelConfig& own = mo.config;
+                own.set_key_value("wall_loops", new ConfigOptionInt(1));
+                own.set_key_value("only_one_wall_top", new ConfigOptionBool(true));
+                own.set_key_value("thick_internal_bridges", new ConfigOptionBool(false));
+                own.set_key_value("enable_extra_bridge_layer", new ConfigOptionEnum<EnableExtraBridgeLayer>(eblDisabled));
+                own.set_key_value("internal_bridge_density", new ConfigOptionPercent(100));
+                own.set_key_value("sparse_infill_density", new ConfigOptionPercent(35));
+                own.set_key_value("min_width_top_surface", new ConfigOptionFloatOrPercent(100, true));
+                own.set_key_value("bottom_shell_layers", new ConfigOptionInt(2));
+                own.set_key_value("top_shell_layers", new ConfigOptionInt(5));
+                own.set_key_value("top_shell_thickness", new ConfigOptionFloat(0));
+                own.set_key_value("bottom_shell_thickness", new ConfigOptionFloat(0));
+                own.set_key_value("detect_thin_wall", new ConfigOptionBool(true));
+                own.set_key_value("filter_out_gap_fill", new ConfigOptionFloat(0));
+                own.set_key_value("sparse_infill_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
+                own.set_key_value("top_surface_line_width", new ConfigOptionFloatOrPercent(line, false));
+                own.set_key_value("internal_solid_infill_line_width", new ConfigOptionFloatOrPercent(line, false));
+                own.set_key_value("top_surface_pattern", new ConfigOptionEnum<InfillPattern>(pattern));
+                own.set_key_value("top_solid_infill_flow_ratio", new ConfigOptionFloatsNullable(1, 1.));
+                own.set_key_value("infill_direction", new ConfigOptionFloat(45));
+                own.set_key_value("solid_infill_direction", new ConfigOptionFloat(135));
+                own.set_key_value("center_of_surface_pattern", new ConfigOptionEnum<CenterOfSurfacePattern>(CenterOfSurfacePattern::Each_Surface));
+                own.set_key_value("separated_infills", new ConfigOptionBool(false));
+                own.set_key_value("align_infill_direction_to_model", new ConfigOptionBool(true));
+                own.set_key_value("ironing_type", new ConfigOptionEnum<IroningType>(IroningType::NoIroning));
+                own.set_key_value("internal_solid_infill_speed", new ConfigOptionFloatsNullable(1, solid_speed));
+                own.set_key_value("top_surface_speed", new ConfigOptionFloatsNullable(1, top_speed));
+                own.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
+                own.set_key_value("gap_fill_target", new ConfigOptionEnum<GapFillTarget>(GapFillTarget::gftNowhere));
+                // the order the top is drawn in, which makes the lip the test is read by
+                own.set_key_value("calib_flowrate_topinfill_special_order", new ConfigOptionBool(true));
+                own.set_key_value("top_surface_fill_order", new ConfigOptionEnum<SurfaceFillOrder>(SurfaceFillOrder::Default));
+                // each block is named after what it adds to the flow: "flowrate_m5" prints with 5 % less
+                std::string number = mo.name.size() > 9 ? mo.name.substr(9) : std::string("0");
+                if (number[0] == 'm') number[0] = '-';
+                const double modifier = strtod(number.c_str(), nullptr);
+                own.set_key_value("print_flow_ratio", new ConfigOptionFloat(linear ? (flow_ratio + modifier) / flow_ratio : 1. + modifier / 100.));
+                own.set_key_value("extruder", new ConfigOptionInt(slot));
+                // laid out as the file has them, around the middle of the plate
+                const Vec3d where = origins[i] * xy - all.center();
+                place_calib(mo, Vec2d(middle.x() + where.x(), middle.y() + where.y()));
+            }
+        };
+    } else if (test == "pa_tower" || test == "pa_line" || test == "pa_pattern") {
+        // Plater::calib_pa
+        if (p.start < 0. || p.step < 10 * EPSILON || p.end < p.start + p.step) throw range_error("a first value of 0 or more, a step of 0.001 or more, and a last value above the first.");
+        print("overhang_reverse", new ConfigOptionBool(false));
+        print("precise_z_height", new ConfigOptionBool(false));
+        print("wipe_inward", new ConfigOptionBool(false));
+        if (test == "pa_tower") {
+            // Plater::_calib_pa_tower
+            p.mode = CalibMode::Calib_PA_Tower;
+            print("enable_wrapping_detection", new ConfigOptionBool(false));
+            filament("slow_down_layer_time", new ConfigOptionFloat(1.));
+            // the walls as fast as the filament melts (update_speed_parameter)
+            double line = cfg.get_abs_value("line_width", nozzle);
+            if (line <= 0.) line = Flow::auto_extrusion_width(frPerimeter, (float)nozzle);
+            const double fastest = max_flow / Flow((float)line, (float)cfg.opt_float("layer_height"), (float)nozzle).mm3_per_mm();
+            if (fastest > 0.) {
+                print("outer_wall_speed", new ConfigOptionFloat(fastest));
+                print("inner_wall_speed", new ConfigOptionFloat(fastest));
+            }
+            print("max_volumetric_extrusion_rate_slope", new ConfigOptionFloat(0.));
+            const double height = std::ceil((p.end - p.start) / p.step) + 1.;
+            calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+                ModelObject* mo = add_calib_models(model, "pressure_advance/tower_with_seam.drc", true).front();
+                mo->name = "pressure_advance_tower";
+                ModelConfig& own = mo->config;
+                own.set_key_value("alternate_extra_wall", new ConfigOptionBool(false));
+                own.set_key_value("seam_position", new ConfigOptionEnum<SeamPosition>(spRear));
+                own.set_key_value("wall_loops", new ConfigOptionInt(2));
+                own.set_key_value("top_shell_layers", new ConfigOptionInt(0));
+                own.set_key_value("bottom_shell_layers", new ConfigOptionInt(0));
+                own.set_key_value("sparse_infill_density", new ConfigOptionPercent(0));
+                own.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btEar));
+                own.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
+                own.set_key_value("brim_ears_max_angle", new ConfigOptionFloat(135.));
+                own.set_key_value("brim_width", new ConfigOptionFloat(6.));
+                own.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
+                // one millimetre of tower for every step
+                keep_part(*mo, height, true);
+                finish(*mo, now, middle);
+            };
+        } else if (test == "pa_line") {
+            p.mode = CalibMode::Calib_PA_Line;
+            p.print_numbers = c.value("numbers", true);
+            calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+                ModelObject* mo = add_calib_models(model, "pressure_advance/pressure_advance_test.drc", true).front();
+                mo->name = "pressure_advance_lines";
+                finish(*mo, now, middle);
+            };
+        } else {
+            // Plater::_calib_pa_pattern, for one pattern
+            p.mode = CalibMode::Calib_PA_Pattern;
+            p.print_numbers = true;
+            filament("filament_retract_when_changing_layer", new ConfigOptionBool(false));
+            filament("filament_wipe", new ConfigOptionBool(false));
+            printer("wipe", new ConfigOptionBool(false));
+            printer("retract_when_changing_layer", new ConfigOptionBool(false));
+            double accel = cfg.get_abs_value_at("outer_wall_acceleration", ni);
+            if (accel == 0.) accel = cfg.get_abs_value_at("inner_wall_acceleration", ni);
+            if (accel == 0.) accel = cfg.get_abs_value_at("default_acceleration", ni);
+            print("outer_wall_acceleration", new ConfigOptionFloat(accel));
+            print("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
+            if (has_junction_deviation(cfg)) print("default_junction_deviation", new ConfigOptionFloat(0.));
+            else if (cfg.get_abs_value_at("default_jerk", ni) > 0.) {
+                double jerk = cfg.get_abs_value_at("outer_wall_jerk", ni);
+                if (jerk == 0.) jerk = cfg.get_abs_value_at("inner_wall_jerk", ni);
+                if (jerk == 0.) jerk = cfg.get_abs_value_at("default_jerk", ni);
+                for (const char* key : {"default_jerk", "outer_wall_jerk", "inner_wall_jerk", "top_surface_jerk", "infill_jerk", "travel_jerk"})
+                    print(key, new ConfigOptionFloat(jerk));
+            }
+            const SuggestedConfigCalibPAPattern suggested;
+            for (const auto& [key, values] : suggested.floats_pairs) print(key.c_str(), new ConfigOptionFloat(values[0]));
+            for (const auto& [key, ratio] : suggested.nozzle_ratio_pairs) print(key.c_str(), new ConfigOptionFloatOrPercent(nozzle * ratio / 100, false));
+            for (const auto& [key, value] : suggested.int_pairs) print(key.c_str(), new ConfigOptionInt(value));
+            print(suggested.brim_pair.first.c_str(), new ConfigOptionEnum<BrimType>(suggested.brim_pair.second));
+            print("enable_wrapping_detection", new ConfigOptionBool(false));
+            // as fast as the walls go, 100 mm/s at least, and no faster than the filament melts
+            const double speed = CalibPressureAdvance::find_optimal_PA_speed(cfg, nozzle * 1.125, cfg.opt_float("layer_height"), (int)ni, (int)fi);
+            print("outer_wall_speed", new ConfigOptionFloat(speed));
+            calib->one_filament = true;
+            calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig* one) {
+                // The pattern is drawn by a writer of its own beside a small block that is sliced the
+                // usual way, and reads the filament's values at places of its own choosing: it gets the
+                // settings with this filament as the only one.
+                const bool bbl = is_bbl(*one);
+                ModelObject* handle = model.add_object();
+                handle->name = "pa_pattern";
+                handle->add_volume(make_cube(5., 5., 1.));
+                handle->add_instance();
+                handle->config.set_key_value("extruder", new ConfigOptionInt(slot));
+                self->pattern = std::make_unique<CalibPressureAdvancePattern>(self->params, *one, bbl, *handle, Vec3d::Zero());
+                CalibPressureAdvancePattern& pattern = *self->pattern;
+                check_fits(now, Vec3d(pattern.print_size_x() + 4., pattern.print_size_y() + 4., pattern.max_layer_z()));
+                handle->clear_volumes();
+                handle->add_volume(make_cube(pattern.handle_xy_size(), pattern.handle_xy_size(), pattern.max_layer_z()));
+                const Vec3d off = pattern.handle_pos_offset();
+                place_calib(*handle, Vec2d(middle.x() + off.x(), middle.y() + off.y()));
+                model.curr_plate_index = 0;
+                model.plates_custom_gcodes[0] = pattern.generate_custom_gcodes(*one, bbl, *handle, Vec3d::Zero());
+            };
+        }
+    } else if (test == "retraction") {
+        // Plater::calib_retraction
+        if (p.start < 0. || p.step <= 0. || p.end < p.start + p.step) throw range_error("a first length of 0 or more, a step above 0, and a last length above the first.");
+        p.mode = CalibMode::Calib_Retraction_tower;
+        const double layer = nozzle <= 0.1 ? 0.05 : nozzle <= 0.2 ? 0.1 : 0.2;
+        print("enable_wrapping_detection", new ConfigOptionBool(false));
+        print("wipe_inward", new ConfigOptionBool(false));
+        print("initial_layer_print_height", new ConfigOptionFloat(layer));
+        allow_layer(layer);
+        printer("use_firmware_retraction", new ConfigOptionBool(false));
+        const double height = 1. + 0.4 + (p.end - p.start) / p.step - EPSILON;
+        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            ModelObject* mo = add_calib_models(model, "retraction/retraction_tower.drc", true).front();
+            mo->name = "retraction_tower";
+            ModelConfig& own = mo->config;
+            own.set_key_value("wall_loops", new ConfigOptionInt(2));
+            own.set_key_value("top_shell_layers", new ConfigOptionInt(0));
+            own.set_key_value("bottom_shell_layers", new ConfigOptionInt(3));
+            own.set_key_value("sparse_infill_density", new ConfigOptionPercent(0));
+            own.set_key_value("layer_height", new ConfigOptionFloat(layer));
+            own.set_key_value("alternate_extra_wall", new ConfigOptionBool(false));
+            own.set_key_value("seam_position", new ConfigOptionEnum<SeamPosition>(spAligned));
+            own.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::InnerOuter));
+            own.set_key_value("overhang_reverse", new ConfigOptionBool(false));
+            own.set_key_value("precise_z_height", new ConfigOptionBool(false));
+            own.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
+            keep_part(*mo, height, true);
+            finish(*mo, now, middle);
+        };
+    } else if (test == "max_flow") {
+        // Plater::calib_max_vol_speed
+        if (p.start <= 0. || p.step <= 0. || p.end < p.start + p.step) throw range_error("a first speed above 0, a step above 0, and a last speed above the first.");
+        p.mode = CalibMode::Calib_Vol_speed_Tower;
+        const double line = nozzle * 1.75, layer = nozzle * 0.8;
+        allow_layer(layer);
+        filament("filament_max_volumetric_speed", new ConfigOptionFloat(std::max(max_flow, 200.)));
+        filament("slow_down_layer_time", new ConfigOptionFloat(0.));
+        print("timelapse_type", new ConfigOptionEnum<TimelapseType>(tlTraditional));
+        print("spiral_mode", new ConfigOptionBool(true));
+        print("spiral_starting_flow_ratio", new ConfigOptionFloat(1.));
+        print("max_volumetric_extrusion_rate_slope", new ConfigOptionFloat(0.));
+        print("enable_wrapping_detection", new ConfigOptionBool(false));
+        const double height = (p.end - p.start + 1.) / p.step;
+        const double bed_x = plate_of(cfg).size().x();
+        // the print is told the speed of the nozzle; the test is asked for in volume
+        const double mm3_per_mm = Flow((float)line, (float)layer, (float)nozzle).mm3_per_mm() * flow_ratio;
+        p.start /= mm3_per_mm; p.end /= mm3_per_mm; p.step /= mm3_per_mm;
+        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            ModelObject* mo = add_calib_models(model, "volumetric_speed/SpeedTestStructure.drc", true).front();
+            mo->name = "max_flow_test";
+            const double room = (bed_x - 10.) / mo->raw_mesh_bounding_box().size().x();
+            if (room < 1.) mo->scale(room, 1., 1.);
+            ModelConfig& own = mo->config;
+            own.set_key_value("enable_overhang_speed", new ConfigOptionBoolsNullable(1, false));
+            own.set_key_value("wall_loops", new ConfigOptionInt(1));
+            own.set_key_value("alternate_extra_wall", new ConfigOptionBool(false));
+            own.set_key_value("top_shell_layers", new ConfigOptionInt(0));
+            own.set_key_value("bottom_shell_layers", new ConfigOptionInt(0));
+            own.set_key_value("sparse_infill_density", new ConfigOptionPercent(0));
+            own.set_key_value("outer_wall_line_width", new ConfigOptionFloatOrPercent(line, false));
+            own.set_key_value("layer_height", new ConfigOptionFloat(layer));
+            own.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterAndInner));
+            own.set_key_value("brim_width", new ConfigOptionFloat(5.));
+            own.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
+            own.set_key_value("precise_z_height", new ConfigOptionBool(false));
+            keep_part(*mo, height, true);
+            finish(*mo, now, middle);
+        };
+    } else if (test == "vfa") {
+        // Plater::calib_VFA, and the check VFA_Test_Dlg makes before it
+        if (p.start <= 10. || p.step <= 0. || p.end < p.start + p.step) throw range_error("a first speed above 10 mm/s, a step above 0, and a last speed above the first.");
+        p.mode = CalibMode::Calib_VFA_Tower;
+        const bool resize = p.nozzle_based_resize = c.value("resize", true);
+        const double layer = resize ? nozzle / 2. : cfg.opt_float("layer_height");
+        p.vfa_layer_height = resize ? layer : 0.;
+        filament("slow_down_layer_time", new ConfigOptionFloat(0.));
+        print("enable_overhang_speed", new ConfigOptionBool(false));
+        print("timelapse_type", new ConfigOptionEnum<TimelapseType>(tlTraditional));
+        print("wall_loops", new ConfigOptionInt(1));
+        print("alternate_extra_wall", new ConfigOptionBool(false));
+        print("top_shell_layers", new ConfigOptionInt(0));
+        print("bottom_shell_layers", new ConfigOptionInt(1));
+        print("sparse_infill_density", new ConfigOptionPercent(0));
+        print("detect_thin_wall", new ConfigOptionBool(false));
+        print("spiral_mode", new ConfigOptionBool(true));
+        print("enable_wrapping_detection", new ConfigOptionBool(false));
+        print("precise_z_height", new ConfigOptionBool(false));
+        if (resize) print("initial_layer_print_height", new ConfigOptionFloat(layer));
+        // steps the filament can't be melted fast enough for all print at the same, slower speed
+        double line = cfg.get_abs_value("outer_wall_line_width", nozzle);
+        if (line <= 0.) line = cfg.get_abs_value("line_width", nozzle);
+        if (line <= 0.) line = nozzle;
+        const double mm3_per_mm = Flow((float)line, (float)layer, (float)nozzle).mm3_per_mm() * flow_ratio;
+        if (max_flow > 0. && mm3_per_mm > 0. && p.end > max_flow / mm3_per_mm) {
+            char text[260];
+            snprintf(text, sizeof text, "The steps above %.0f mm/s print no faster than that: this filament's max volumetric speed (%.1f mm³/s) allows no more at this "
+                     "line width and layer height. A lower last speed, or a higher limit under Filament, makes every step count.", max_flow / mm3_per_mm, max_flow);
+            calib->notes.push_back(text);
+        }
+        const double height = vfa_base_block_height * ((p.end - p.start) / p.step + 1.) - EPSILON;
+        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            ModelObject* mo = add_calib_models(model, "vfa/vfa.drc", true).front();
+            mo->name = "vfa_tower";
+            // a block of 5 mm for every speed, cut before it is resized
+            keep_part(*mo, height, true);
+            if (resize) {
+                const double xy = nozzle / vfa_base_nozzle_diameter, z = vfa_layers_per_block * layer / vfa_base_block_height;
+                if (std::abs(xy - 1.) > EPSILON || std::abs(z - 1.) > EPSILON) mo->scale(xy, xy, z);
+                mo->config.set_key_value("layer_height", new ConfigOptionFloat(layer));
+            }
+            mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterOnly));
+            mo->config.set_key_value("brim_width", new ConfigOptionFloat(3.));
+            mo->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
+            finish(*mo, now, middle);
+        };
+    } else
+        throw Slic3r::RuntimeError("This app doesn't know the calibration test \"" + test + "\"");
+    return calib;
+}
+
+// What Print::validate() refused, with enough to let the app offer the way out.
+struct ValidationError : std::runtime_error {
+    StringExceptionType type;
+    std::string key;
+    explicit ValidationError(const StringObjectException& e) : std::runtime_error(e.string), type(e.type), key(e.opt_key) {}
+};
 
 FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
 {
@@ -278,96 +3028,741 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
     json result;
     try {
         json req = json::parse(jstr(env, jreq));
-        if (!g_bundle) throw Slic3r::RuntimeError("Pick a printer first");
-        std::string printer = req["printer"], filament = req["filament"], process = req["process"];
-        if (!g_bundle->printers.select_preset_by_name(printer, true)) throw Slic3r::RuntimeError("Unknown printer " + printer);
-        g_bundle->update_compatible(PresetSelectCompatibleType::Never);
-        if (!g_bundle->prints.select_preset_by_name(process, true)) throw Slic3r::RuntimeError("Unknown process " + process);
-        if (!g_bundle->filaments.select_preset_by_name(filament, true)) throw Slic3r::RuntimeError("Unknown filament " + filament);
-        g_bundle->filament_presets = {filament};
-
-        // Apply user edits to the edited presets so full_config() picks them up.
-        auto apply_ovr = [&](PresetCollection& c, const char* key) {
-            if (!req.contains("overrides") || !req["overrides"].contains(key)) return;
-            DynamicPrintConfig& cfg = c.get_edited_preset().config;
-            for (auto& [k, v] : req["overrides"][key].items()) {
-                try {
-                    ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::Disable);
-                    cfg.set_deserialize(k, v.get<std::string>(), ctx);
-                } catch (const std::exception& e) { LOGE("override %s: %s", k.c_str(), e.what()); }
+        // A calibration test in place of the plate: its settings go into the request first.
+        std::unique_ptr<Calibration> calib;
+        std::unique_ptr<Setup> one;
+        if (req.contains("calib") && req["calib"].is_object()) {
+            calib = plan_calibration(req);
+            if (calib->one_filament) {
+                json alone = req;
+                alone["filaments"] = json::array({req["filaments"][calib->filament]});
+                alone.erase("flushEdits");
+                one = std::make_unique<Setup>(build_config(alone));
             }
-        };
-        apply_ovr(g_bundle->printers, "printer");
-        apply_ovr(g_bundle->prints, "print");
-        apply_ovr(g_bundle->filaments, "filament");
-
-        DynamicPrintConfig config = g_bundle->full_config();
-        // Also apply filament overrides directly: full_config() rebuilds filament vectors from the filament list.
-        if (req.contains("overrides") && req["overrides"].contains("filament"))
-            for (auto& [k, v] : req["overrides"]["filament"].items()) {
-                try { ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::Disable); config.set_deserialize(k, v.get<std::string>(), ctx); } catch (...) {}
-            }
-        config.option<ConfigOptionInts>("filament_map", true)->values = {1};
-        if (!config.has("nozzle_volume_type") || config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type")->values.empty()) {
-            auto* nv = config.option<ConfigOptionEnumsGeneric>("nozzle_volume_type", true);
-            nv->values.resize(1, nvtStandard);
         }
+        Setup setup = build_config(req);
+        DynamicPrintConfig& config = setup.config;
+        const size_t n = setup.filaments;
 
         progress(1, "Loading models");
         Model model;
-        for (auto& o : req["objects"]) {
-            Model part = Model::read_from_file(o["path"].get<std::string>(), nullptr, nullptr, LoadStrategy::AddDefaultInstances);
-            for (ModelObject* src : part.objects) {
-                ModelObject* mo = model.add_object(*src);
-                if (o.contains("name")) mo->name = o["name"].get<std::string>();
-                mo->center_around_origin(false);
-                if (mo->instances.empty()) mo->add_instance();
-                ModelInstance* inst = mo->instances.front();
-                double s = o.value("scale", 1.0);
-                inst->set_scaling_factor(Vec3d(s, s, s));
-                inst->set_rotation(Vec3d(0, 0, o.value("rotZ", 0.0) * M_PI / 180.0));
-                inst->set_offset(Vec3d(o.value("x", 0.0), o.value("y", 0.0), 0));
-                mo->ensure_on_bed();
-            }
+        double calib_height = 0.;   // how tall the test stands: what a height read off the print is measured against
+        if (calib) {
+            calib->build(model, config, one ? &one->config : nullptr);
+            for (const ModelObject* mo : model.objects) calib_height = std::max(calib_height, mo->instance_bounding_box(0).max.z());
+        } else {
+            FileCache files;
+            for (auto& o : req["objects"]) add_plate_object(model, o, n, files, config.opt_float("layer_height"));
         }
         if (model.objects.empty()) throw Slic3r::RuntimeError("No printable objects");
 
         Print print;
         g_print = &print;
-        print.is_BBL_printer() = g_vendor == "BBL";
+        print.is_BBL_printer() = is_bbl(config);
         print.set_plate_origin(Vec3d::Zero());
         print.set_status_callback([&](const PrintBase::SlicingStatus& st) { progress(st.percent, st.text); });
-        Model::setExtruderParams(config, 1);
-        print.apply(model, config);
+        // The desktop's "Remove mixed temperature restriction" preference: filaments whose nozzle
+        // temperatures don't suit each other then only raise a warning.
+        print.set_check_multi_filaments_compatibility(!req.value("mixTemps", false));
+        Model::setExtruderParams(config, (int)n);
+        if (calib) print.set_calib_params(calib->params);
+        print.apply(model, setup.for_print);
+
+        // Variable layer height needs the slicing parameters of the applied print (the desktop edits
+        // the profile after an apply too), so the profiles go in with a second apply.
+        bool profiles = false;
+        for (size_t i = 0; !calib && i < model.objects.size() && i < req["objects"].size(); ++i) {
+            const json& o = req["objects"][i];
+            if (!o.contains("layers") || !o["layers"].is_object()) continue;
+            std::vector<double> profile = variable_profile(config, *model.objects[i], print.shrinkage_compensation(), o["layers"]);
+            if (profile.empty()) continue;
+            model.objects[i]->layer_height_profile.set(std::move(profile));
+            profiles = true;
+        }
+        if (profiles) print.apply(model, setup.for_print);
         Model::setPrintSpeedTable(config, print.config());
 
         std::vector<StringObjectException> warnings;
         StringObjectException verr = print.validate(&warnings);
-        if (!verr.string.empty()) throw Slic3r::RuntimeError(verr.string);
+        if (!verr.string.empty()) throw ValidationError(verr);
         if (print.empty()) throw Slic3r::RuntimeError("Nothing to slice: is the model inside the build plate?");
 
-        print.process();
-        progress(90, "Generating G-code");
         GCodeProcessorResult gres;
-        std::string path = print.export_gcode(req["output"].get<std::string>(), &gres, nullptr);
+        std::string path;
+        try {
+            print.process();
+            progress(90, "Generating G-code");
+            // the plate's picture goes into the file where the printer's profile asks for one
+            std::vector<Rgba> picture_colours;
+            for (const std::string& c : texts_of(config, "filament_colour")) picture_colours.push_back(parse_colour(c));
+            std::vector<PictureMesh> picture;
+            bool picture_ready = false;
+            ThumbnailsGeneratorCallback pictures = [&](const ThumbnailsParams& asked) {
+                if (!picture_ready) { picture = picture_meshes(model, picture_colours); picture_ready = true; }
+                ThumbnailsList list;
+                for (const Vec2d& size : asked.sizes) list.push_back(draw_picture(picture, unsigned(std::max(0., size.x())), unsigned(std::max(0., size.y()))));
+                return list;
+            };
+            path = print.export_gcode(req["output"].get<std::string>(), &gres, pictures);
+        } catch (const SlicingErrors& e) {
+            // Its own text is just "Errors": what went wrong is said per object, and models that
+            // share a name and a fault say it once.
+            std::istringstream lines(print.slicing_errors_message(e));
+            std::string detail, line;
+            std::set<std::string> said;
+            while (std::getline(lines, line))
+                if (!line.empty() && said.insert(line).second) detail += (detail.empty() ? "" : "\n") + line;
+            throw Slic3r::RuntimeError(detail.empty() ? std::string("The plate can't be sliced with these settings") : detail);
+        }
         g_print = nullptr;
 
         const PrintStatistics& ps = print.print_statistics();
         json w = json::array();
+        if (calib) for (const std::string& note : calib->notes) w.push_back(note);
         for (auto& x : warnings) w.push_back(x.string);
         char grams[32];
         snprintf(grams, sizeof grams, "%.2f", ps.total_weight);
+
+        // What each filament slot uses, in mm³ of filament: all of it, and the part that went into
+        // the prime tower and into purging.
+        json usage = json::array();
+        const auto& est = gres.print_statistics;
+        for (size_t i = 0; i < n; ++i) {
+            auto vol = [&](const std::map<size_t, double>& m) { auto it = m.find(i); return it == m.end() ? 0. : it->second; };
+            const double total   = vol(est.total_volumes_per_extruder);
+            const double density = i < gres.filament_densities.size() ? gres.filament_densities[i] : 0.;
+            const double dia     = i < gres.filament_diameters.size() ? gres.filament_diameters[i] : 1.75;
+            usage.push_back({{"mm3", total}, {"g", total * density * 0.001}, {"m", dia > 0 ? total / (PI * dia * dia / 4) / 1000. : 0.},
+                             {"tower", vol(est.wipe_tower_volumes_per_extruder)}, {"flush", vol(est.flush_per_filament)},
+                             {"support", vol(est.support_volumes_per_extruder)}});
+        }
+        json tower = nullptr;
+        if (print.has_wipe_tower()) {
+            const WipeTowerData& wt = print.wipe_tower_data();
+            if (wt.depth > 0 && !wt.tool_changes.empty())
+                tower = {{"x", print.config().wipe_tower_x.get_at(0)}, {"y", print.config().wipe_tower_y.get_at(0)},
+                         {"w", wt.width}, {"d", wt.depth}, {"brim", wt.brim_width}, {"h", wt.height}};
+        }
         result = json{{"ok", true}, {"gcode", path}, {"printTime", ps.estimated_normal_print_time}, {"filamentGrams", grams},
-                      {"filamentMm", ps.total_used_filament}, {"warnings", w}};
+                      {"filamentMm", ps.total_used_filament}, {"warnings", w}, {"filaments", usage}, {"tower", tower},
+                      {"toolChanges", ps.total_toolchanges}};
+        if (calib) result["calibHeight"] = calib_height;
         progress(100, "Done");
     } catch (const CanceledException&) {
         g_print = nullptr;
         result = err("Slicing cancelled");
+    } catch (const ValidationError& e) {
+        g_print = nullptr;
+        LOGE("slice: refused: %s", e.what());
+        result = err(e.what());
+        result["kind"] = e.type == STRING_EXCEPT_FILAMENTS_DIFFERENT_TEMP ? "mixed_temps" : "validation";
+        if (!e.key.empty()) result["key"] = e.key;
     } catch (const std::exception& e) {
         g_print = nullptr;
         LOGE("slice: %s", e.what());
         result = err(e.what());
     }
     env->DeleteGlobalRef(progress.listener);
+    // The print and its G-code records are gone by here. The allocator would keep their pages for a
+    // while; the preview is about to ask for its own, so they go back to the phone now.
+#ifdef M_PURGE
+    mallopt(M_PURGE, 0);
+#endif
     return out(env, result);
+}
+
+// What the calibration page says about the printer and the filament under test before a test is
+// made, and what a result is worked out from: the settings of a slice request plus {slot} (from 1).
+FN(calibInfo)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const json req = json::parse(jstr(env, jreq));
+        const Setup setup = build_config(req);
+        const DynamicPrintConfig& cfg = setup.config;
+        const size_t fi = (size_t)std::clamp(req.value("slot", 1), 1, (int)setup.filaments) - 1;
+        const size_t ni = std::min(fi, (size_t)setup.nozzles - 1);
+        auto real  = [&](const char* key, size_t i) { const auto* o = cfg.option<ConfigOptionFloats>(key); return o && !o->values.empty() ? o->get_at(i) : 0.; };
+        auto whole = [&](const char* key, size_t i) { const auto* o = cfg.option<ConfigOptionInts>(key); return o && !o->values.empty() ? o->get_at(i) : 0; };
+        std::string type;
+        if (const auto* o = cfg.option<ConfigOptionStrings>("filament_type"); o && !o->values.empty()) type = o->get_at(fi);
+        bool pa_on = false;
+        if (const auto* o = cfg.option<ConfigOptionBools>("enable_pressure_advance"); o && !o->values.empty()) pa_on = o->get_at(fi);
+        bool bowden = false;
+        if (const auto* o = cfg.option<ConfigOptionEnumsGeneric>("extruder_type"); o && !o->values.empty()) bowden = o->get_at(ni) == (int)etBowden;
+        // a filament may bring a retraction length of its own; the printer's holds otherwise
+        double retraction = real("retraction_length", ni);
+        if (const auto* o = cfg.option<ConfigOptionFloatsNullable>("filament_retraction_length"); o && fi < o->values.size() && !o->is_nil(fi)) retraction = o->values[fi];
+        const BoundingBoxf bed = plate_of(cfg);
+        return out(env, json{{"ok", true}, {"nozzle", real("nozzle_diameter", ni)}, {"layer", cfg.opt_float("layer_height")},
+                             {"belt", cfg.has("belt_printer") && cfg.opt_bool("belt_printer")}, {"bowden", bowden},
+                             {"bedW", bed.size().x()}, {"bedD", bed.size().y()}, {"bedH", cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.},
+                             {"type", type}, {"temp", whole("nozzle_temperature", fi)},
+                             {"tempLow", whole("nozzle_temperature_range_low", fi)}, {"tempHigh", whole("nozzle_temperature_range_high", fi)},
+                             {"flow", real("filament_flow_ratio", fi)}, {"maxFlow", real("filament_max_volumetric_speed", fi)},
+                             {"pa", real("pressure_advance", fi)}, {"paOn", pa_on}, {"retraction", retraction}});
+    } catch (const std::exception& e) {
+        LOGE("calibInfo: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
+// What the plate needs to know before slicing: is a prime tower printed and how big, and the purge
+// volumes Orca works out from the colours (before the user's own). Request: the slice request with
+// objects reduced to [{filaments:[slot…], h, config?:{}, scopes?:[{}…]}]: `config` are the settings
+// the model has of its own, `scopes` those of its parts, modifiers and height ranges, any of which
+// may send supports, a kind of line or a modifier's share of the model to another filament.
+FN(plateInfo)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        json req = json::parse(jstr(env, jreq));
+        Setup setup = build_config(req);
+        const DynamicPrintConfig& config = setup.config;
+        const size_t n = setup.filaments;
+
+        std::vector<unsigned int> used;
+        auto add = [&](int slot) { if (slot >= 1 && slot <= (int)n) used.push_back(slot - 1); };
+        double max_h = 0;
+        int objects = 0;
+        if (req.contains("objects"))
+            for (auto& o : req["objects"]) {
+                // a model can print with several: its own, those of its parts and of what is painted on it
+                if (o.contains("filaments") && o["filaments"].is_array())
+                    for (auto& f : o["filaments"]) add(std::clamp(f.get<int>(), 1, (int)n));
+                else
+                    add(std::clamp(o.value("filament", 1), 1, (int)n));
+                max_h = std::max(max_h, o.value("h", 0.));
+                ++objects;
+                // the filaments its own settings name
+                const json own = o.contains("config") && o["config"].is_object() ? o["config"] : json::object();
+                auto number = [](const json& scope, const char* key) { return scope.contains(key) && scope[key].is_string() ? atoi(scope[key].get<std::string>().c_str()) : -1; };
+                auto own_or = [&](const char* key, int otherwise) { const int v = number(own, key); return v >= 0 ? v : otherwise; };
+                if (own_or("enable_support", config.opt_bool("enable_support")) > 0 || own_or("raft_layers", config.opt_int("raft_layers")) > 0) {
+                    add(own_or("support_filament", config.opt_int("support_filament")));
+                    add(own_or("support_interface_filament", config.opt_int("support_interface_filament")));
+                }
+                std::vector<json> scopes{own};
+                if (o.contains("scopes") && o["scopes"].is_array())
+                    for (auto& scope : o["scopes"]) if (scope.is_object()) scopes.push_back(scope);
+                for (const json& scope : scopes)
+                    for (const char* key : {"extruder", "outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_filament_id",
+                                            "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id"})
+                        add(number(scope, key));
+            }
+        if (config.opt_bool("enable_support") || config.opt_int("raft_layers") > 0) {
+            add(config.opt_int("support_filament"));
+            add(config.opt_int("support_interface_filament"));
+        }
+        for (const char* key : {"outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_filament_id",
+                                "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id"})
+            if (auto* o = config.option<ConfigOptionInt>(key)) add(o->value);
+        sort_remove_duplicates(used);
+
+        json tower = {{"printed", false}};
+        if (n > 1 && objects > 0 && !config.opt_bool("spiral_mode")
+            && prime_tower_is_printed(config, config.opt_enum<PrintSequence>("print_sequence"), (int)used.size(), objects, false)) {
+            const WipeTowerFootprint fp = estimate_wipe_tower_footprint(config, resolve_wipe_tower_type(config), used,
+                                                                        config.opt_float("layer_height"), max_h);
+            if (fp.depth > 0)
+                tower = {{"printed", true}, {"w", fp.width}, {"d", fp.depth}, {"brim", fp.brim_width}, {"h", fp.height}};
+        }
+        return out(env, json{{"ok", true}, {"tower", tower}, {"flush", setup.auto_flush}, {"used", used}, {"nozzles", setup.nozzles}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// The variable layer height an object would get from a recipe, for the graph in the app.
+// Request: the slice request with one entry in `objects` carrying `layers`.
+FN(layerProfile)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        json req = json::parse(jstr(env, jreq));
+        Setup setup = build_config(req);
+        const DynamicPrintConfig& config = setup.config;
+        const json& o = req.at("objects").at(0);
+
+        Model model;
+        FileCache files;
+        ModelObject* mo = add_plate_object(model, o, setup.filaments, files, config.opt_float("layer_height"));
+        Print print;
+        print.is_BBL_printer() = is_bbl(config);
+        print.set_plate_origin(Vec3d::Zero());
+        Model::setExtruderParams(config, (int)setup.filaments);
+        print.apply(model, setup.for_print);
+
+        SlicingParameters sp;
+        std::vector<double> profile = variable_profile(config, *mo, print.shrinkage_compensation(), o.value("layers", json::object()), &sp);
+        const bool precise = config.has("precise_z_height") && config.opt_bool("precise_z_height");
+        const size_t count = generate_object_layers(sp, profile, precise).size() / 2;
+        const size_t plain = generate_object_layers(sp, layer_height_profile_from_ranges(sp, {}), precise).size() / 2;
+        return out(env, json{{"ok", true}, {"profile", profile}, {"layers", count}, {"plainLayers", plain},
+                             {"minHeight", sp.min_layer_height}, {"maxHeight", sp.max_layer_height}, {"layerHeight", sp.layer_height},
+                             {"height", sp.object_print_z_height()}});
+    } catch (const std::exception& e) {
+        LOGE("layerProfile: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
+// Cut an object with a plane square to one axis. `pos` is measured along that axis in the object's
+// own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
+// own, so the two sides keep their parts (and with them their filaments); each piece is written as
+// an STL with the transform baked in, all in one frame. Colours painted on the model don't survive.
+// Request: {path | paths[], object?, xf[9], axis 0..2, pos, out:"<path prefix>"}
+// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}]}
+FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
+{
+    std::vector<std::string> written;
+    try {
+        json req = json::parse(jstr(env, jreq));
+        Model model;
+        FileCache files;
+        ModelObject* mo = load_merged(model, sources_of(req), req.value("object", -1), files);
+        const Matrix3d xf = read_xf(req);
+        const int axis = std::clamp(req.value("axis", 2), 0, 2);
+        // A turn that brings the cut axis onto Z, where the engine cuts.
+        Matrix3d turn = Matrix3d::Identity();
+        if (axis == 0) turn << 0, 1, 0,  0, 0, 1,  1, 0, 0;
+        if (axis == 1) turn << 0, 0, 1,  1, 0, 0,  0, 1, 0;
+        const Matrix3d back = turn.transpose();
+        const float z = (float)req.at("pos").get<double>();
+        const std::string prefix = req.at("out").get<std::string>();
+
+        struct Side { json paths = json::array(), from = json::array(); BoundingBoxf3 bb; size_t triangles = 0; };
+        Side sides[2];
+        auto emit = [&](indexed_triangle_set& its, int side, int part) {
+            its_remove_degenerate_faces(its);
+            its_compactify_vertices(its);
+            if (its.indices.empty()) return;
+            TriangleMesh piece(std::move(its));
+            piece.transform(back, false);
+            const BoundingBoxf3 bb = piece.bounding_box();
+            if (bb.size().minCoeff() < 1e-3) return;
+            const std::string name = std::string(side == 0 ? "a" : "b") + std::to_string(part);
+            const std::string path = prefix + "_" + name + ".stl";
+            if (!its_write_stl_binary(path.c_str(), name.c_str(), piece.its)) throw Slic3r::RuntimeError("Couldn't write " + path);
+            written.push_back(path);
+            sides[side].paths.push_back(path);
+            sides[side].from.push_back(part);
+            sides[side].bb.merge(bb);
+            sides[side].triangles += piece.its.indices.size();
+        };
+        int part = 0;
+        for (ModelVolume* v : mo->volumes) {
+            if (!v->is_model_part()) continue;
+            TriangleMesh mesh = v->mesh();
+            mesh.transform(v->get_matrix());
+            mesh.transform(Matrix3d(turn * xf), xf.determinant() < 0);
+            indexed_triangle_set upper, lower;
+            cut_mesh(mesh.its, z, &upper, &lower, true);
+            emit(lower, 0, part);
+            emit(upper, 1, part);
+            ++part;
+        }
+        if (sides[0].paths.empty() || sides[1].paths.empty()) {
+            for (auto& path : written) fs::remove(path);
+            return out(env, err("The cut doesn't go through the model"));
+        }
+        json parts = json::array();
+        for (int i = 0; i < 2; ++i) {
+            const Vec3d c = sides[i].bb.center(), sz = sides[i].bb.size();
+            parts.push_back({{"side", i == 0 ? "a" : "b"}, {"paths", sides[i].paths}, {"from", sides[i].from},
+                             {"cx", c.x()}, {"cy", c.y()}, {"cz", c.z()}, {"sx", sz.x()}, {"sy", sz.y()}, {"sz", sz.z()},
+                             {"triangles", sides[i].triangles}});
+        }
+        return out(env, json{{"ok", true}, {"parts", parts}});
+    } catch (const std::exception& e) {
+        LOGE("cutMesh: %s", e.what());
+        boost::system::error_code ec;
+        for (auto& path : written) fs::remove(path, ec);
+        return out(env, err(e.what()));
+    }
+}
+
+// One model for the viewer and what the app needs to know about it, as two entries appended to
+// `res` at `at`: float[] triangles and String info. The triangles are a soup (9 floats each, mm,
+// centred like the slicer centres the model); info is
+// {name, parts:[{name, triangles, filament, settings:{}}], runs:[part, paint, count, …], paints:[k…], filament,
+//  origin:[x,y,z], supports, seam, fuzzy: whether any of that is painted on it,
+//  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}]}.
+// The triangles of the printable parts come first, in runs that share a part and a painted colour
+// (paint 0 = not painted, k = painted with the file's filament k); a painted part comes as the finer
+// triangles the painting was stored in. After them come those of the volumes that aren't printed
+// themselves (`extras`, in file order, `triangles` each): modifiers, negative parts, support blockers
+// and enforcers, seam shapes (`kind`, see extra_kind). `settings` are what the file gives the model,
+// a part, a modifier or a height range (mm up from the plate) of its own, as Orca writes the values.
+bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, const FileFacts& facts)
+{
+    std::vector<float> soup;
+    json parts = json::array(), runs = json::array(), extras = json::array(), ranges = json::array();
+    std::vector<bool> painted((size_t)EnforcerBlockerType::ExtruderMax + 1, false);
+    auto add = [&](const indexed_triangle_set& its, const Transform3d& t) {
+        soup.reserve(soup.size() + its.indices.size() * 9);
+        for (const auto& f : its.indices)
+            for (int k = 0; k < 3; ++k) {
+                const Vec3d p = t * its.vertices[f[k]].cast<double>();
+                soup.push_back((float)p.x()); soup.push_back((float)p.y()); soup.push_back((float)p.z());
+            }
+    };
+    auto emit = [&](const indexed_triangle_set& its, const Transform3d& t, int part, int paint) {
+        if (its.indices.empty()) return;
+        add(its, t);
+        runs.push_back(part); runs.push_back(paint); runs.push_back(its.indices.size());
+    };
+    int part = 0;
+    for (ModelVolume* v : mo->volumes) {
+        if (!v->is_model_part()) continue;
+        const Transform3d t = v->get_matrix();
+        if (v->mmu_segmentation_facets.empty()) emit(v->mesh().its, t, part, 0);
+        else {
+            std::vector<indexed_triangle_set> by_state;
+            v->mmu_segmentation_facets.get_facets(*v, by_state);
+            for (size_t st = 0; st < by_state.size(); ++st) {
+                if (by_state[st].indices.empty()) continue;
+                emit(by_state[st], t, part, (int)st);
+                if (st > 0 && st < painted.size()) painted[st] = true;
+            }
+        }
+        int filament = 0;
+        if (const ConfigOption* e = v->config.option("extruder")) filament = e->getInt();
+        parts.push_back({{"name", v->name}, {"triangles", v->mesh().its.indices.size()}, {"filament", filament},
+                         {"settings", own_settings(v->config, ssPart)}});
+        ++part;
+    }
+    for (ModelVolume* v : mo->volumes) {
+        if (v->is_model_part()) continue;
+        add(v->mesh().its, v->get_matrix());
+        extras.push_back({{"name", v->name}, {"kind", extra_kind(*v)}, {"triangles", v->mesh().its.indices.size()},
+                          {"settings", v->is_modifier() ? own_settings(v->config, ssModifier) : json::object()}});
+    }
+    for (const auto& [range, config] : mo->layer_config_ranges)
+        ranges.push_back({{"from", range.first}, {"to", range.second}, {"settings", own_settings(config, ssRange)}});
+    json paints = json::array();
+    for (size_t st = 1; st < painted.size(); ++st) if (painted[st]) paints.push_back(st);
+    // painting that doesn't show as a colour: supports, seam, fuzzy skin
+    bool marked[pkCount] = {};
+    for (const ModelVolume* v : mo->volumes)
+        if (v->is_model_part())
+            for (int kind = 0; kind < pkCount; ++kind) marked[kind] |= !annotation(*v, kind).empty();
+    const json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
+                       {"origin", {facts.origin.x(), facts.origin.y(), facts.origin.z()}},
+                       {"supports", marked[pkSupport]}, {"seam", marked[pkSeam]}, {"fuzzy", marked[pkFuzzy]},
+                       {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}};
+    jfloatArray tri = env->NewFloatArray((jsize)soup.size());
+    if (!tri) return false;
+    env->SetFloatArrayRegion(tri, 0, (jsize)soup.size(), soup.data());
+    env->SetObjectArrayElement(res, at, tri);
+    env->SetObjectArrayElement(res, at + 1, out(env, info));
+    env->DeleteLocalRef(tri);
+    return true;
+}
+
+// A layer-height profile edited by hand on the desktop is the one thing a file says about its models
+// that isn't taken up: how many of them have one.
+int hand_made_profiles(const Model& model)
+{
+    int profiles = 0;
+    for (const ModelObject* mo : model.objects) if (!mo->layer_height_profile.empty()) ++profiles;
+    return profiles;
+}
+
+// The settings a model, a part or a modifier can be given of its own (see scope_takes), for the app
+// to offer: {model:[key…], part:[key…]}. A modifier takes what a part takes, a height range too.
+FN(ownKeys)(JNIEnv* env, jobject)
+{
+    json model = json::array(), part = json::array();
+    for (const std::string& key : static_keys(false))
+        if (scope_takes(ssPart, key) && print_config_def.get(key)) { part.push_back(key); model.push_back(key); }
+    for (const std::string& key : static_keys(true))
+        if (scope_takes(ssModel, key) && !static_keys(false).count(key) && print_config_def.get(key)) model.push_back(key);
+    return out(env, json{{"model", model}, {"part", part}});
+}
+
+// The models in a set of files (`jpaths`, one per line). `pick` = -1: everything as one model, the
+// files being its parts. `pick` = k: the k-th object of the first file (with any further files as
+// added parts). `pick` = -2: every object of the first file on its own.
+// Returns [String facts, float[] triangles, String info, (triangles, info)…], one pair per model
+// (see describe_object), with facts = {objects: how many the first file holds, colours:["#RRGGBB"…]:
+// the filament colours the project was saved with, profiles: how many of its models have a
+// layer-height profile made by hand, which isn't taken up}. Null when nothing could be read.
+extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_loadModels(JNIEnv* env, jobject, jstring jpaths, jint pick)
+{
+    try {
+        const std::vector<std::string> paths = split_lines(jstr(env, jpaths));
+        const std::vector<std::string> shapes = model_files(paths);
+        FileCache files;
+        if (shapes.empty()) return nullptr;
+        const Model& first = read_file(shapes.front(), files);
+        const int count = (int)first.objects.size();
+        std::vector<std::string> colours;
+        for (const std::string& path : shapes) {
+            colours = file_colours(path);
+            if (!colours.empty()) break;
+        }
+        std::vector<int> picks;
+        if (pick == -2) for (int i = 0; i < count; ++i) picks.push_back(i);
+        else picks.push_back(pick);
+
+        jobjectArray res = env->NewObjectArray((jsize)(1 + 2 * picks.size()), env->FindClass("java/lang/Object"), nullptr);
+        env->SetObjectArrayElement(res, 0, out(env, json{{"objects", count}, {"colours", colours}, {"profiles", hand_made_profiles(first)}}));
+        jsize at = 1;
+        for (int k : picks) {
+            Model model;
+            FileFacts facts;
+            ModelObject* mo = nullptr;
+            // an empty object among several is skipped: its two entries stay null
+            try { mo = load_merged(model, paths, k, files, &facts); }
+            catch (const std::exception& e) { if (picks.size() == 1) throw; LOGE("loadModels: object %d: %s", k, e.what()); }
+            if (mo && !describe_object(env, res, at, mo, facts)) return nullptr;
+            at += 2;
+        }
+        return res;
+    } catch (const std::exception& e) {
+        LOGE("loadModels: %s", e.what());
+        return nullptr;
+    }
+}
+
+// Orca's auto-orientation. `jpaths`: the model's files, one per line, and `pick` as in loadModels;
+// `jrot` is the object's current row-major 3x3 transform (rotation and scale). Returns it with the
+// new rotation applied on top.
+// The mesh auto-orient judges. Parts of one model rest on or run into each other, and the faces between them end up
+// inside the print. Left in, the underside of a part that sits on another counts as an overhang, and a flat two-colour
+// sign gets stood on its edge to avoid it. So faces that another part covers are left out; a face only partly covered stays.
+static TriangleMesh outer_mesh(const ModelObject& mo)
+{
+    struct Part { indexed_triangle_set its; AABBTreeIndirect::Tree3f tree; BoundingBoxf3 box; };
+    std::vector<Part> parts;
+    for (const ModelVolume* v : mo.volumes) {
+        if (!v->is_model_part()) continue;
+        TriangleMesh m(v->mesh());
+        m.transform(v->get_matrix());
+        Part part;
+        part.its.vertices = m.its.vertices;
+        part.its.indices = m.its.indices;
+        if (part.its.indices.empty()) continue;
+        for (const stl_vertex& at : part.its.vertices) part.box.merge(at.cast<double>());
+        part.tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(part.its.vertices, part.its.indices);
+        parts.push_back(std::move(part));
+    }
+    if (parts.size() < 2) return mo.mesh();
+
+    // inside a closed part = a ray from the point leaves through its surface an odd number of times
+    const Vec3d ray = Vec3d(0.5377, 0.2913, 0.7911).normalized();
+    std::vector<igl::Hit<float>> hits;
+    auto inside = [&](const Part& part, const Vec3d& at) {
+        if (!part.box.contains(at)) return false;
+        hits.clear();
+        AABBTreeIndirect::intersect_ray_all_hits(part.its.vertices, part.its.indices, part.tree, at, ray, hits);
+        return hits.size() % 2 == 1;
+    };
+
+    const double step = 0.05;   // just off the face, on its outer side: closer than any gap a print would keep open
+    indexed_triangle_set outer;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const indexed_triangle_set& its = parts[i].its;
+        const int first = int(outer.vertices.size());
+        outer.vertices.insert(outer.vertices.end(), its.vertices.begin(), its.vertices.end());
+        for (const stl_triangle_vertex_indices& tri : its.indices) {
+            const Vec3d a = its.vertices[tri[0]].cast<double>(), b = its.vertices[tri[1]].cast<double>(), c = its.vertices[tri[2]].cast<double>();
+            Vec3d normal = (b - a).cross(c - a);
+            const double length = normal.norm();
+            bool covered = false;
+            if (length > 1e-9) {
+                const Vec3d off = normal * (step / length);
+                const Vec3d mid = (a + b + c) / 3.;
+                for (size_t j = 0; j < parts.size() && !covered; ++j) {
+                    if (j == i || !inside(parts[j], mid + off)) continue;
+                    covered = true;
+                    for (const Vec3d* corner : { &a, &b, &c })
+                        if (!inside(parts[j], mid + (*corner - mid) * 0.9 + off)) { covered = false; break; }
+                }
+            }
+            if (!covered) outer.indices.emplace_back(tri[0] + first, tri[1] + first, tri[2] + first);
+        }
+    }
+    if (outer.indices.empty()) return mo.mesh();
+    return TriangleMesh(std::move(outer));
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL Java_app_orcamobile_core_OrcaCore_autoOrient(JNIEnv* env, jobject, jstring jpaths, jint pick, jfloatArray jrot)
+{
+    try {
+        Model model;
+        FileCache files;
+        ModelObject* mo = load_merged(model, split_lines(jstr(env, jpaths)), pick, files);
+        jfloat r[9];
+        env->GetFloatArrayRegion(jrot, 0, 9, r);
+        Matrix3d R;
+        for (int i = 0; i < 9; ++i) R(i / 3, i % 3) = r[i];
+        Transform3d t = Transform3d::Identity();
+        t.linear() = R;
+
+        orientation::OrientMesh om;
+        om.mesh = outer_mesh(*mo);
+        om.mesh.transform(t);
+        om.name = mo->name;
+        om.overhang_angle = 30;
+        orientation::OrientMeshs items{om};
+
+        // The desktop "minimise support area" preset (OrientJob.cpp).
+        orientation::OrientParams p;
+        p.TAR_A = 0.015f; p.TAR_B = 0.177f; p.RELATIVE_F = 20; p.CONTOUR_F = 0.5f; p.BOTTOM_F = 2.5f; p.BOTTOM_HULL_F = 0.1f;
+        p.TAR_C = 0.1f; p.TAR_D = 1; p.TAR_E = 0.0115f; p.FIRST_LAY_H = 0.2f; p.VECTOR_TOL = -0.00083f; p.NEGL_FACE_SIZE = 0.01f;
+        p.ASCENT = -0.5f; p.PLAFOND_ADV = 0.0599f; p.CONTOUR_AMOUNT = 0.0182427f; p.OV_H = 2.574f; p.height_offset = 2.3728f;
+        p.height_log = 0.041375f; p.height_log_k = 1.9325457f; p.LAF_MAX = 0.999f; p.LAF_MIN = 0.97f; p.TAR_LAF = 0.001f;
+        p.TAR_PROJ_AREA = 0.1f; p.BOTTOM_MIN = 0.1f; p.BOTTOM_MAX = 2000; p.height_to_bottom_hull_ratio_MIN = 1;
+        p.BOTTOM_HULL_MAX = 2000; p.APPERANCE_FACE_SUPP = 3; p.overhang_angle = 60.f; p.use_low_angle_face = true;
+        p.min_volume = false; p.parallel = false;
+        p.progressind = [](unsigned, std::string) {};
+        p.stopcondition = [] { return false; };
+        orientation::orient(items, {}, p);
+
+        Matrix3d n = items[0].rotation_matrix * R;
+        jfloat o[9];
+        for (int i = 0; i < 9; ++i) o[i] = (jfloat)n(i / 3, i % 3);
+        jfloatArray a = env->NewFloatArray(9);
+        env->SetFloatArrayRegion(a, 0, 9, o);
+        return a;
+    } catch (const std::exception& e) {
+        LOGE("autoOrient: %s", e.what());
+        return nullptr;
+    }
+}
+
+// Starts painting on one plate object. Request: its entry of a slice request (see add_plate_object)
+// plus `filaments`, how many filament slots there are. Colours painted in its file come in as the
+// slots they print with, so from here on a colour's number is its slot's.
+FN(paintOpen)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_paint_mutex);
+        g_paint.reset();
+        const json req = json::parse(jstr(env, jreq));
+        auto s = std::make_unique<PaintSession>();
+        FileCache files;
+        const int n = std::max(1, req.value("filaments", 1));
+        s->object = add_plate_object(s->model, req, (size_t)n, files);
+        const Transform3d instance = s->object->instances.front()->get_matrix();
+        int own = 1;
+        if (const ConfigOption* e = s->object->config.option("extruder")) own = std::clamp(e->getInt(), 1, n);
+        size_t triangles = 0;
+        for (ModelVolume* v : s->object->volumes) {
+            if (!v->is_model_part()) continue;
+            PaintPart p;
+            p.volume  = v;
+            p.to_part = v->get_matrix().inverse();
+            p.place   = v->get_matrix().cast<float>();
+            p.trafo   = instance * v->get_matrix();
+            p.turn.linear() = p.trafo.linear();
+            const indexed_triangle_set& its = v->mesh().its;
+            p.tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(its.vertices, its.indices);
+            p.slot = own;
+            if (const ConfigOption* e = v->config.option("extruder")) if (e->getInt() >= 1) p.slot = std::min(e->getInt(), n);
+            triangles += its.indices.size();
+            s->parts.push_back(std::move(p));
+        }
+        json has = json::array();
+        for (int kind = 0; kind < pkCount; ++kind) has.push_back(paint_has(*s, kind));
+        const size_t parts = s->parts.size();
+        g_paint = std::move(s);
+        return out(env, json{{"ok", true}, {"parts", parts}, {"triangles", triangles}, {"has", has}});
+    } catch (const std::exception& e) {
+        LOGE("paintOpen: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
+// One step of painting, then the model as it looks after it (see paint_state).
+// `jop`: {op, kind, tool, state, radius, angle, end}
+//   op "show": nothing changes; `kind` is the paint to work on from now on (0 colour, 1 supports, 2 seam, 3 fuzzy skin)
+//   op "stroke": the finger went along `jrays` (origin + direction per point, in the model's own frame) with
+//      `tool` (0 brush of `radius` mm, 1 smart fill and 2 same-colour fill up to edges of `angle` degrees),
+//      leaving `state` (0 erases; a colour's filament slot; 1 enforce, 2 block; 1 fuzzy). `end`: the finger lifted.
+//   op "undo", "redo"; op "clear": everything of `kind` comes off; op "overhangs": faces flatter than `angle` get `state`.
+FN(paintApply)(JNIEnv* env, jobject, jstring jop, jfloatArray jrays, jobject jbuf)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_paint_mutex);
+        if (!g_paint) return out(env, err("Nothing is being painted"));
+        PaintSession& s = *g_paint;
+        const json op = json::parse(jstr(env, jop));
+        const std::string what = op.value("op", std::string("show"));
+        const int n_state = std::clamp(op.value("state", 0), 0, (int)EnforcerBlockerType::ExtruderMax);
+        const EnforcerBlockerType state = EnforcerBlockerType(n_state);
+        if (what == "undo") { if (paint_step_back(s, s.undo, s.redo)) --s.steps; }
+        else if (what == "redo") { if (paint_step_back(s, s.redo, s.undo)) ++s.steps; }
+        else {
+            paint_show(s, op.value("kind", s.kind < 0 ? 0 : s.kind));
+            if (what == "stroke") {
+                std::vector<float> rays;
+                if (jrays) {
+                    rays.resize((size_t)env->GetArrayLength(jrays));
+                    if (!rays.empty()) env->GetFloatArrayRegion(jrays, 0, (jsize)rays.size(), rays.data());
+                }
+                const int tool = op.value("tool", (int)ptBrush);
+                if (tool == ptBrush) paint_brush(s, rays, state, std::clamp(op.value("radius", 2.f), 0.05f, 50.f));
+                else paint_fill(s, rays, tool, state, std::clamp(op.value("angle", 30.f), 0.f, 90.f));
+                if (op.value("end", false) || tool != ptBrush) paint_close_step(s);
+            } else if (what == "clear") {
+                for (PaintPart& p : s.parts)
+                    if (!annotation(*p.volume, s.kind).empty()) { p.selector->reset(); p.touched = true; }
+                paint_close_step(s);
+            } else if (what == "overhangs") {
+                paint_overhangs(s, state, op.value("angle", 30.f));
+                paint_close_step(s);
+            }
+        }
+        return out(env, paint_state(env, s, jbuf));
+    } catch (const std::exception& e) {
+        LOGE("paintApply: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
+// Writes what is painted on the model to a paint file (see write_paint). Answer: {colours:[k…] the
+// filament slots painted with, supports, enforcers, seam, fuzzy: whether any of that is painted}.
+FN(paintSave)(JNIEnv* env, jobject, jstring jpath)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_paint_mutex);
+        if (!g_paint) return out(env, err("Nothing is being painted"));
+        PaintSession& s = *g_paint;
+        paint_close_step(s);
+        const std::string path = jstr(env, jpath);
+        if (!write_paint(*s.object, path)) {
+            boost::system::error_code ec;
+            fs::remove(path, ec);
+            return out(env, err("Couldn't save what was painted"));
+        }
+        std::vector<bool> used((size_t)EnforcerBlockerType::ExtruderMax + 1, false);
+        for (const PaintPart& p : s.parts) {
+            const FacetsAnnotation& a = p.volume->mmu_segmentation_facets;
+            if (a.empty()) continue;
+            const std::vector<bool>& states = a.get_data().used_states;
+            for (size_t k = 1; k < states.size() && k < used.size(); ++k) if (states[k]) used[k] = true;
+        }
+        json colours = json::array();
+        for (size_t k = 1; k < used.size(); ++k) if (used[k]) colours.push_back(k);
+        // supports painted on (not only kept off) somewhere: those need supports switched on to print
+        bool enforcers = false;
+        for (const PaintPart& p : s.parts) {
+            const FacetsAnnotation& a = p.volume->supported_facets;
+            enforcers |= !a.empty() && a.get_data().used_states.size() > 1 && a.get_data().used_states[(size_t)EnforcerBlockerType::ENFORCER];
+        }
+        return out(env, json{{"ok", true}, {"colours", colours}, {"supports", paint_has(s, pkSupport)}, {"enforcers", enforcers},
+                             {"seam", paint_has(s, pkSeam)}, {"fuzzy", paint_has(s, pkFuzzy)}});
+    } catch (const std::exception& e) {
+        LOGE("paintSave: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_app_orcamobile_core_OrcaCore_paintClose(JNIEnv*, jobject)
+{
+    std::lock_guard<std::mutex> lk(g_paint_mutex);
+    g_paint.reset();
 }

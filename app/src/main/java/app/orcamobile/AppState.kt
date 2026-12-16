@@ -1,44 +1,206 @@
 package app.orcamobile
 
+import android.app.ActivityManager
 import android.app.Application
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.os.Build
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.orcamobile.core.OrcaCore
 import app.orcamobile.model.Gcode
 import app.orcamobile.model.GcodeStats
+import app.orcamobile.model.HeightRange
+import app.orcamobile.model.LayerRecipe
+import app.orcamobile.model.Mat3
 import app.orcamobile.model.Mesh
+import app.orcamobile.model.MadeShape
+import app.orcamobile.model.ModelExtra
+import app.orcamobile.model.ModelPart
+import app.orcamobile.model.NO_TRIANGLES
 import app.orcamobile.model.PlacedObject
+import app.orcamobile.net.FilamentBox
 import app.orcamobile.net.HostConfig
+import app.orcamobile.net.HostType
+import app.orcamobile.net.Moonraker
 import app.orcamobile.net.PrintHost
+import app.orcamobile.net.Spool
+import app.orcamobile.viewer.Camera
+import app.orcamobile.viewer.LiveMesh
 import app.orcamobile.viewer.Toolpaths
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Executors
 import kotlin.math.max
-import kotlin.math.sqrt
 
 data class PrinterModel(val vendor: String, val model: String, val name: String, val nozzles: List<String>, val presets: List<String>)
 data class Bed(val w: Float, val d: Float, val h: Float, val originX: Float = 0f, val originY: Float = 0f)
 
-enum class Screen { Plate, Preview }
-enum class Sheet { None, Printer, Filament, Process, Object, Connection, Setup }
+/** One filament loaded on the printer: an Orca preset, the colour of the spool, and the user's edits to the preset. */
+class FilamentSlot(preset: String, color: Int, edits: Map<String, String> = emptyMap()) {
+    var preset by mutableStateOf(preset)
+    /** Opaque ARGB. */
+    var color by mutableStateOf(color)
+    val overrides = mutableStateMapOf<String, String>().apply { putAll(edits) }
+}
+
+/** The prime tower of a multi-filament plate: [x],[y] is its front-left corner in bed coordinates, the brim goes around it. */
+data class Tower(val x: Float, val y: Float, val w: Float, val d: Float, val brim: Float, val h: Float) {
+    /** minX, minY, maxX, maxY including the brim. */
+    fun footprint() = floatArrayOf(x - brim, y - brim, x + w + brim, y + d + brim)
+}
+
+/** What one filament slot uses in a sliced plate: all of it, and the volume that went into the prime tower and into purging. */
+data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val mm3: Double, val towerMm3: Double, val flushMm3: Double) {
+    val used get() = grams > 0.0 || meters > 0.0
+    /** Grams that don't end up in the models. */
+    val wasteGrams get() = if (mm3 > 0.0) grams * ((towerMm3 + flushMm3) / mm3).coerceIn(0.0, 1.0) else 0.0
+}
+
+enum class Screen { Plate, Preview, Device }
+enum class Sheet { None, Printer, Filament, Process, Object, ModelSettings, Shape, Connection, Setup, Calibration }
+/** A refusal from Orca's checks before slicing. [kind] "mixed_temps" is the one the app can lift on request. */
+/** [title] where the dialog should not say that Orca refused the plate: a job that was cut short, for one. */
+class SliceProblem(val message: String, val kind: String, val title: String? = null)
+
+/**
+ * What taking the printer's spools would do to one filament of the plate. [place] is the printer's place and the
+ * plate's slot alike. [kind]: "kept" (the slot's preset is that material already), "picked" ([preset] is another
+ * one), "none" (nothing prints that material here) or "empty" (no spool there). [have] is the slot's own material.
+ */
+class SpoolPlan(val place: Int, val spool: Spool?, val preset: String, val kind: String, val have: String)
+
+/** The spools a printer holds and what using them on the plate would come to, until the user has decided. */
+class SpoolOffer(val box: FilamentBox, val plan: List<SpoolPlan>)
+
+/** A printer preset of the user's own. [vendor] is whose profiles it is built on, empty for one made from scratch. */
+data class UserPrinter(val name: String, val parent: String, val vendor: String)
+/** A preset that came in from a file; [vendor] is whose presets it is built on (empty: any printer's). */
+data class ImportedPreset(val type: String, val name: String, val vendor: String)
+/** What an import of preset files did: what came in, and what didn't with the reason for each. */
+class ImportReport(val imported: List<ImportedPreset>, val skipped: List<Pair<String, String>>)
+
+/**
+ * What the models of a file bring along besides their shapes: [settings] of them have settings of their own (theirs
+ * or their parts'), there are [modifiers] modifiers and [others] other volumes that aren't printed (negative parts,
+ * support blockers and enforcers, seam shapes), and [ranges] of them have height ranges. All of that comes with the
+ * models. [profiles] of them have layer heights drawn by hand on the desktop, the one thing that is not taken up.
+ */
+data class FileOwn(val settings: Int = 0, val modifiers: Int = 0, val others: Int = 0, val ranges: Int = 0, val profiles: Int = 0) {
+    val any: Boolean get() = settings + modifiers + others + ranges > 0
+
+    /** What came along, in words: "settings of its own, 2 modifiers and a height range". [models]: how many models the file put on the plate. */
+    fun words(models: Int): String {
+        fun n(count: Int, one: String, many: String) = if (count == 1) one else "$count $many"
+        val list = listOfNotNull(
+            if (settings == 0) null else if (models == 1) "settings of its own" else if (settings == 1) "settings of its own on 1 model" else "settings of their own on $settings models",
+            if (modifiers > 0) n(modifiers, "a modifier", "modifiers") else null,
+            if (others > 0) n(others, "a cut-out or support shape", "cut-outs or support shapes") else null,
+            if (ranges == 0) null else if (models == 1) "height ranges" else n(ranges, "height ranges on 1 model", "models with height ranges"))
+        return if (list.size < 2) list.joinToString("") else list.dropLast(1).joinToString(", ") + " and " + list.last()
+    }
+}
+
+/** Where settings of a model's own sit: on the model itself, on one of its parts, modifiers or height ranges (by their place in its lists). */
+sealed interface OwnTarget {
+    data object Model : OwnTarget
+    data class Part(val index: Int) : OwnTarget
+    data class Extra(val index: Int) : OwnTarget
+    data class Range(val index: Int) : OwnTarget
+}
+
+/**
+ * One preset a 3MF project was saved with and what stands in for it on the printer in use: [name] is the project's,
+ * [preset] the one here, [kind] how near that comes ("same": the project's own or the one it was built on, "kin": its
+ * namesake for this printer, "near": the closest there is, "none": nothing nearer than what is in use), [edits] what
+ * the project's author had changed, to go on top of [preset].
+ */
+class ProjectPart(val name: String, val preset: String, val kind: String, val edits: Map<String, String>)
+/** A filament of a project: [slot] is where it sits on this plate, [type] and [color] what the project printed it with. */
+class ProjectFilament(val slot: Int, val type: String, val color: Int, val part: ProjectPart) {
+    /** Said when the project prints it in a material this printer has no preset for: nothing can stand in then. */
+    val noPreset get() = if (part.kind == "none" && type.isNotBlank()) "Filament ${slot + 1} is $type in the project. No $type preset suits this printer, so its material stays as it is." else null
+}
+/**
+ * The settings a 3MF project was saved with, worked out for the printer in use (see projectPlan in orcacore.cpp).
+ * [colours]: the file comes in several colours, so the slots take the project's. [bedType]: the build plate it asks
+ * for, when that is another than the one in use and the printer is of the same model. What stays behind:
+ * [leftGcode] custom G-code the author changed, [leftUnknown] settings this Orca doesn't have, [leftPrinter] settings
+ * of the printer. [own] is what its models brought along of their own, over [models] models.
+ */
+class ProjectOffer(
+    val file: String, val madeFor: String, val sameModel: Boolean, val nozzle: Double, val ownNozzle: Double,
+    val process: ProjectPart, val filaments: List<ProjectFilament>, val colours: Boolean, val bedType: String?,
+    val leftGcode: Int, val leftUnknown: Int, val leftPrinter: Int, val own: FileOwn, val models: Int,
+)
+
+enum class ObjectTab(val label: String) { Move("Move"), Rotate("Rotate"), Scale("Scale"), Cut("Cut"), Layers("Layers"), Filament("Filament") }
+
+/** What is set on a shape made in the app, in the order it is made: what it is, how big, where, and which way it is turned. */
+enum class ShapeTab(val label: String) { Form("Form"), Size("Size"), Place("Place"), Turn("Turn") }
+
+/** A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object. */
+data class CutPlan(val axis: Int, val pos: Float)
+
+/** What can be painted on a model, in the engine's order. */
+enum class PaintKind(val label: String) { Colour("Colour"), Supports("Supports"), Seam("Seam"), Fuzzy("Fuzzy skin") }
+enum class PaintTool(val label: String) { Brush("Brush"), Fill("Fill") }
+
+/** A model being painted, as the paint screen shows it. The paint itself is in the engine until it is saved. */
+class PaintSession(val objectId: Long, kind: PaintKind, colour: Int) {
+    var kind by mutableStateOf(kind)
+    var tool by mutableStateOf(PaintTool.Brush)
+    /**
+     * What the finger leaves, for each kind: 0 rubs out. For colours it is a filament slot + 1; for supports and
+     * the seam 1 puts them there and 2 keeps them away; for fuzzy skin it is 1.
+     */
+    val marks = mutableStateListOf(colour, 1, 1, 1)
+    val mark: Int get() = marks[kind.ordinal]
+    /** Brush radius in mm on the model. */
+    var radius by mutableStateOf(2f)
+    /** How sharp an edge stops a fill, in degrees; 90 = none does. */
+    var angle by mutableStateOf(30f)
+    /** One finger turns the view even when it lands on the model. */
+    var moveView by mutableStateOf(false)
+    var undo by mutableStateOf(0)
+    var redo by mutableStateOf(0)
+    /** Something was painted or rubbed out since the model was opened. */
+    var changed by mutableStateOf(false)
+    /** Which kinds have something painted, by [PaintKind.ordinal]. */
+    var has by mutableStateOf(List(PaintKind.entries.size) { false })
+    var triangles by mutableStateOf(0)
+    /** The model as the engine last drew it; null until the first picture is in. */
+    var mesh by mutableStateOf<LiveMesh?>(null)
+    /** Goes up with every new picture, so the view redraws even when it is drawn into the same buffer. */
+    var frame by mutableStateOf(0)
+}
 
 class AppState(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("orca", Context.MODE_PRIVATE)
     private val dataDir = File(app.filesDir, "orca").apply { mkdirs() }
     private val modelsDir = File(app.filesDir, "models").apply { mkdirs() }
     private val outDir = File(app.cacheDir, "gcode").apply { mkdirs() }
+
+    /**
+     * Every call into libslic3r runs on this one thread. Desktop Orca slices on a 4 MB-stack thread; coroutine
+     * pool threads only get ~1 MB, which deep geometry recursion can overflow.
+     */
+    private val engine = Executors.newSingleThreadExecutor { r -> Thread(null, r, "orca-engine", 32L * 1024 * 1024) }.asCoroutineDispatcher()
 
     var coreStatus by mutableStateOf("Loading the Orca engine…")
     var coreReady by mutableStateOf(false)
@@ -50,60 +212,287 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var vendors = mutableStateListOf<String>()
     var printerVendor by mutableStateOf(prefs.getString("vendor", "") ?: "")
     var printerPreset by mutableStateOf(prefs.getString("printer", "") ?: "")
-    var filamentPreset by mutableStateOf(prefs.getString("filament", "") ?: "")
     var processPreset by mutableStateOf(prefs.getString("process", "") ?: "")
     var filaments = mutableStateListOf<String>()
     var processes = mutableStateListOf<String>()
+    /** The presets among [filaments] and [processes] that are the user's own: saved here, or brought in from the desktop. */
+    var ownFilaments by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var ownProcesses by mutableStateOf<Set<String>>(emptySet())
+        private set
+    /** The printer preset in use is one of the user's own, built on [printerParent]. */
+    var printerOwn by mutableStateOf(false)
+        private set
+    var printerParent by mutableStateOf("")
+        private set
+    /** Goes up whenever what a preset holds may have changed under the same name, so open editors read it again. */
+    var presetRev by mutableStateOf(0)
+        private set
+    /** What the last import of preset files did, until it has been read. */
+    var importReport by mutableStateOf<ImportReport?>(null)
+    /** The settings of the project just opened, until the user has said whether to use them. */
+    var projectOffer by mutableStateOf<ProjectOffer?>(null)
+
+    /** The filaments loaded on the printer, in slot order. Never empty. Objects point at a slot by index. */
+    val slots = mutableStateListOf<FilamentSlot>()
+    /** The slot the filament sheet is showing and editing. */
+    var activeSlot by mutableStateOf(0)
+    val filamentPreset: String get() = slots.getOrNull(activeSlot)?.preset ?: ""
+
+    /** The build volume in use: the printer profile's, unless the user edited the bed size. */
     var bed by mutableStateOf(Bed(220f, 220f, 250f))
-    /** User edits on top of the selected presets, by preset type. Persisted. */
-    val overrides = mapOf(
-        "printer" to mutableStateMapOf<String, String>(),
-        "filament" to mutableStateMapOf<String, String>(),
-        "print" to mutableStateMapOf<String, String>(),
-    )
+    private var presetBed = Bed(220f, 220f, 250f)
+
+    /** User edits on top of the selected presets, by preset type. "filament" is the slot being edited. Persisted. */
+    inner class Overrides {
+        val fixed = mapOf(
+            "printer" to mutableStateMapOf<String, String>(),
+            "print" to mutableStateMapOf<String, String>(),
+            "project" to mutableStateMapOf<String, String>(),
+        )
+        operator fun get(type: String): SnapshotStateMap<String, String>? = if (type == "filament") slots.getOrNull(activeSlot)?.overrides else fixed[type]
+    }
+    val overrides = Overrides()
+
+    /** Build plate the printer profile defaults to (Orca's `curr_bed_type` names, e.g. "Textured PEI Plate"). */
+    var defaultBedType by mutableStateOf("High Temp Plate")
+    /** True when the printer has per-plate bed temperatures worth choosing between. */
+    var multiBed by mutableStateOf(false)
+    var isBbl by mutableStateOf(false)
+    /** Nozzles (tools) of the printer profile, and whether several filaments share one of them. */
+    var nozzles by mutableStateOf(1)
+    var sharedNozzle by mutableStateOf(true)
+    /** What the Orca profile says the printer talks (`host_type`) and its firmware flavour. */
+    var profileHostType by mutableStateOf("")
+    var gcodeFlavor by mutableStateOf("")
+    val bedType: String get() = overrides["project"]!!["curr_bed_type"] ?: defaultBedType
 
     // plate
     val objects = mutableStateListOf<PlacedObject>()
     var selectedId by mutableStateOf<Long?>(null)
+    var objectTab by mutableStateOf(ObjectTab.Move)
+    /** When on, the next tap on the selected model lays the tapped face on the bed. */
+    var layFlatMode by mutableStateOf(false)
+    /** The cut plane to show on the selected object while the cut tool is open. */
+    var cutPlan by mutableStateOf<CutPlan?>(null)
+    /** Where the sheet of the selected model's own settings opens: on the model, or straight at one of its parts, modifiers or ranges. */
+    var ownStart by mutableStateOf<OwnTarget>(OwnTarget.Model)
+        private set
+    /** The shape made in the app that is being sized and placed while its sheet is open: its place among the selected model's extras. */
+    var shapeIndex by mutableStateOf(-1)
+        private set
+    var shapeTab by mutableStateOf(ShapeTab.Size)
+    /** What the filament tool is pointing at on the selected model, lit up in the 3D view: a part, or a painted colour. */
+    var focusPart by mutableStateOf<Int?>(null)
+    var focusPaint by mutableStateOf<Int?>(null)
+    /** The model being painted on, while the paint screen is open. */
+    var paint by mutableStateOf<PaintSession?>(null)
+        private set
+    /** Several files picked at once, waiting for the answer to "separate models, or the parts of one?". */
+    var pendingFiles by mutableStateOf<List<Uri>>(emptyList())
+    /** Where the prime tower goes, or null when this plate prints none. */
+    var tower by mutableStateOf<Tower?>(null)
+    /** The prime tower was tapped: the plate toolbar is about it until something else is. */
+    var towerSelected by mutableStateOf(false)
+    /** Purge volume in mm³ for every filament pair (row = from, column = to), as Orca works it out from the colours. */
+    var flush by mutableStateOf<List<Float>>(emptyList())
+    /** Slots something prints with according to Orca: the models' own, and those the settings give to supports or to a kind of line. */
+    var settingSlots by mutableStateOf<Set<Int>>(emptySet())
+    /** Purge volumes the user typed over Orca's own, by [flushKey]. */
+    val flushEdits = mutableStateMapOf<Int, Float>()
+    /** Which page of the process sheet to open on ("supports", "fuzzy", "multi"), or null for its front page. */
+    var processPage by mutableStateOf<String?>(null)
+    var busy by mutableStateOf<String?>(null)
     private var nextId = 1L
+    private var infoJob: Job? = null
+
+    /** Android was asked whether notifications may be shown (the progress and the end of a slice); it is asked once. */
+    var askedNotifications: Boolean
+        get() = prefs.getBoolean("asked_notifications", false)
+        set(v) { prefs.edit().putBoolean("asked_notifications", v).apply() }
 
     // slicing
     var slicing by mutableStateOf(false)
     var sliceProgress by mutableStateOf(0)
+    /** Stop was asked for; the engine lets go once the step it is in has finished. */
+    var sliceStopping by mutableStateOf(false)
+    /** While the engine works a slice can be stopped; once the G-code is written there is nothing left to stop. */
+    var sliceStoppable by mutableStateOf(true)
     var sliceMessage by mutableStateOf("")
     var gcodeFile by mutableStateOf<File?>(null)
     var toolpaths by mutableStateOf<Toolpaths?>(null)
+    /** The 3D view point, kept here so the plate and the preview look at the scene from the same place. */
+    val camera = Camera()
     var stats by mutableStateOf<GcodeStats?>(null)
+    /** Per-slot use of the last slice (empty for a G-code file opened from elsewhere). */
+    var usage by mutableStateOf<List<FilamentUse>>(emptyList())
+    var toolChanges by mutableStateOf(0)
+    /** Preview colours: by line type, or by the filament that printed each line. */
+    var colorByFilament by mutableStateOf(false)
     var sliceWarnings = mutableStateListOf<String>()
     var dirtySinceSlice by mutableStateOf(true)
+    /** Something Orca's own checks refused to slice, shown until dismissed. */
+    var sliceProblem by mutableStateOf<SliceProblem?>(null)
+    /**
+     * The desktop's "Remove mixed temperature restriction" preference: filaments whose nozzle temperatures don't
+     * suit each other may print together, and Orca only warns.
+     */
+    var mixTemps by mutableStateOf(prefs.getBoolean("mix_temps", false))
+        private set
+    fun allowMixedTemps(on: Boolean) { mixTemps = on; prefs.edit().putBoolean("mix_temps", on).apply(); markDirty() }
+
+    // calibration tests
+    /** The test whose page the calibration sheet shows ([CalibTest.id]), or null for the list of them. */
+    var calibPage by mutableStateOf<String?>(null)
+    /** The filament slot the tests are for. */
+    var calibSlot by mutableStateOf(0)
+    /** The values on each test's page while the app runs, by test (and material, where the range is the material's). */
+    val calibForms = mutableStateMapOf<String, CalibValues>()
+    /** Each test as it was last sliced, by [CalibTest.id]: what its result is worked out from. Persisted. */
+    val calibRecords = mutableStateMapOf<String, Calib.Record>()
+    /** The test the G-code in the preview is, or null when that is the plate's or a file's. */
+    var calibSliced by mutableStateOf<String?>(null)
+        private set
 
     // network
     var host by mutableStateOf(HostConfig.fromJson(prefs.getString("host", null)?.let { JSONObject(it) }))
     var uploading by mutableStateOf(false)
     var uploadProgress by mutableStateOf(0f)
+    /** What happened to the current G-code file, e.g. "Sent to http://… · printing". Cleared by a new slice. */
+    var sendStatus by mutableStateOf<String?>(null)
+    /** The printer in use is one the app can watch and ask about its spools: a Klipper printer. */
+    val canWatch: Boolean get() = host.configured && host.type == HostType.Moonraker
+    /** The screen the printer page was opened from, which Back leads to. */
+    private var deviceBack = Screen.Plate
+    /** The printer's spools, shown with what taking them would change until the user has said yes or no. */
+    var spoolOffer by mutableStateOf<SpoolOffer?>(null)
+    /** True while the printer is being asked what it holds. */
+    var spoolAsking by mutableStateOf(false)
+        private set
+    /** The filament preset the user last chose for each material ("PLA" to its name). */
+    private val materialPresets = HashMap<String, String>().apply {
+        prefs.getString("material_presets", null)?.let { saved -> runCatching { val o = JSONObject(saved); o.keys().forEach { put(it, o.getString(it)) } } }
+    }
+
+    /** Start-up: profiles unpacked, engine ready, printer selected and the saved plate back in place. */
+    private val boot: Job
 
     init {
-        for ((k, m) in overrides) prefs.getString("ovr_$k", null)?.let { s ->
+        for ((k, m) in overrides.fixed) prefs.getString("ovr_$k", null)?.let { s ->
             val o = JSONObject(s); o.keys().forEach { key -> m[key] = o.getString(key) }
         }
-        viewModelScope.launch { bootCore() }
+        restoreSlots()
+        prefs.getString("flush_edits", null)?.let { saved ->
+            runCatching { val a = JSONArray(saved); for (i in 0 until a.length()) a.getJSONArray(i).let { e -> flushEdits[flushKey(e.getInt(0), e.getInt(1))] = e.getDouble(2).toFloat() } }
+        }
+        for (t in CalibTest.entries) prefs.getString("calib_${t.id}", null)?.let { saved -> runCatching { calibRecords[t.id] = Calib.Record.fromJson(JSONObject(saved)) } }
+        // nothing refers to the G-code of an earlier run: it only fills the cache, more so when it was left half-written
+        outDir.listFiles()?.forEach { it.deleteRecursively() }
+        lastJob()
+        boot = viewModelScope.launch { bootCore() }
+    }
+
+    /**
+     * A slice or an upload under way is noted on disk, so that the next start can tell when the app died in the
+     * middle of one: Android closes an app that needs more memory than the phone has, without a word.
+     */
+    private fun noteJob(kind: String, name: String) {
+        prefs.edit().putString("job", JSONObject().put("kind", kind).put("name", name).put("pid", android.os.Process.myPid())
+            .put("at", System.currentTimeMillis()).toString()).commit()
+    }
+
+    private fun jobOver() { prefs.edit().remove("job").commit() }
+
+    /** Says what became of a job the last run never finished, where Android knows why that run ended. */
+    private fun lastJob() {
+        val job = prefs.getString("job", null)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+        // this very run's: the app was swiped away and opened again while its upload goes on
+        if (job.optInt("pid") == android.os.Process.myPid()) return
+        jobOver()
+        val name = job.optString("name")
+        val slice = job.optString("kind") == "slice"
+        var memory = false; var crashed = false
+        if (Build.VERSION.SDK_INT >= 30) {
+            val end = runCatching {
+                getApplication<Application>().getSystemService(ActivityManager::class.java)
+                    .getHistoricalProcessExitReasons(null, job.optInt("pid"), 1).firstOrNull { it.timestamp >= job.optLong("at") }
+            }.getOrNull()
+            when (end?.reason) {
+                // closed by the user, or replaced by an update: they know
+                ApplicationExitInfo.REASON_USER_REQUESTED, ApplicationExitInfo.REASON_USER_STOPPED, ApplicationExitInfo.REASON_PACKAGE_UPDATED -> return
+                ApplicationExitInfo.REASON_LOW_MEMORY -> memory = true
+                // phones that can't report the reason above end the app with this signal when memory runs out
+                ApplicationExitInfo.REASON_SIGNALED -> {
+                    if (end.status != 9) crashed = true
+                    else if (!ActivityManager.isLowMemoryKillReportSupported()) memory = true
+                }
+                ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE -> crashed = true
+                else -> {}
+            }
+        }
+        val what = if (slice) "while it was slicing $name" else "while $name was on its way to the printer"
+        val why = when {
+            memory -> "Android closed Orca Mobile $what: the phone ran out of memory."
+            crashed -> "Orca Mobile stopped working $what."
+            else -> "Orca Mobile was closed $what."
+        }
+        val next = when {
+            !slice -> "Look on the printer whether the whole file arrived before you print it. Sending it again is the safe way."
+            memory -> "A big plate with thin layers needs a lot of it. Fewer objects at a time or thicker layers need less, and so does closing other apps before you slice."
+            crashed -> "Slicing again may go through. If it stops at the same place every time, this model or one of its settings sets off a fault in the app."
+            else -> "There is no G-code from it. Slice again to make it."
+        }
+        sliceProblem = SliceProblem("$why\n\n$next", "interrupted", if (slice) "The last slice didn't finish" else "The last upload didn't finish")
+    }
+
+    private fun restoreSlots() {
+        val saved = prefs.getString("slots", null)
+        if (saved != null) runCatching {
+            val a = JSONArray(saved)
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i); val e = o.optJSONObject("ovr")
+                slots.add(FilamentSlot(o.getString("preset"), o.optInt("color", SLOT_COLORS[i % SLOT_COLORS.size]),
+                    e?.keys()?.asSequence()?.associateWith { e.getString(it) } ?: emptyMap()))
+            }
+        }
+        if (slots.isEmpty()) {
+            // a plate saved before filament slots existed: one filament and its edits
+            val e = prefs.getString("ovr_filament", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            slots.add(FilamentSlot(prefs.getString("filament", "") ?: "", SLOT_COLORS[0], e?.keys()?.asSequence()?.associateWith { e.getString(it) } ?: emptyMap()))
+        }
     }
 
     private suspend fun bootCore() {
         if (!OrcaCore.loaded) { coreStatus = "Engine failed to load: ${OrcaCore.loadError}"; return }
         val res = withContext(Dispatchers.IO) { Assets.ensureProfiles(getApplication()) { coreStatus = it } }
-        val info = withContext(Dispatchers.IO) { JSONObject(OrcaCore.init(res.absolutePath, dataDir.absolutePath)) }
+        val info = withContext(engine) { JSONObject(OrcaCore.init(res.absolutePath, dataDir.absolutePath)) }
         if (!info.optBoolean("ok", true)) { coreStatus = info.optString("error"); return }
-        val v = withContext(Dispatchers.IO) { JSONArray(OrcaCore.vendors()) }
+        val v = withContext(engine) { JSONArray(OrcaCore.vendors()) }
         vendors.clear(); for (i in 0 until v.length()) vendors.add(v.getString(i))
         coreReady = true
         coreStatus = "OrcaSlicer ${info.optString("version")}"
-        if (printerPreset.isNotEmpty()) selectPrinter(printerVendor, printerPreset, keepChoices = true)
-        else sheet = Sheet.Setup
+        // the bed has to be known before anything is put on the plate
+        if (printerPreset.isNotEmpty()) {
+            selectPrinter(printerVendor, printerPreset, keepChoices = true).join()
+            // The printer the plate was left with is gone (a preset of the user's that was removed, or one Orca
+            // doesn't ship any more): nothing can be sliced until another is chosen, so that comes first.
+            if (filaments.isEmpty()) {
+                toast = "The printer “$printerPreset” isn't among the presets any more. Choose a printer again."
+                printerPreset = ""; printerOwn = false; printerParent = ""
+            }
+        }
+        if (printerPreset.isEmpty()) sheet = Sheet.Setup
         restorePlate()
+        refreshPlateInfo()
     }
 
-    suspend fun printerModels(vendor: String): List<PrinterModel> = withContext(Dispatchers.IO) {
+    /**
+     * The printer picker was closed. The engine loads a brand that is looked at there beside the one in use (never in
+     * its place: slicing and the settings pages need the chosen printer's presets); this lets it go.
+     */
+    fun doneBrowsing() { viewModelScope.launch { withContext(engine) { runCatching { OrcaCore.printerModels("") } } } }
+
+    suspend fun printerModels(vendor: String): List<PrinterModel> = withContext(engine) {
         val a = JSONArray(OrcaCore.printerModels(vendor))
         (0 until a.length()).map { i ->
             val o = a.getJSONObject(i)
@@ -113,32 +502,283 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectPrinter(vendor: String, preset: String, keepChoices: Boolean = false) = viewModelScope.launch {
-        val r = withContext(Dispatchers.IO) { JSONObject(OrcaCore.selectPrinter(vendor, preset)) }
+        // What each filament is made of, asked while the presets of the printer being left are still loaded: another
+        // brand's presets don't know them, and the material is what is kept when the preset can't be.
+        val had = slots.map { it.preset }
+        val materials = withContext(engine) {
+            had.map { name -> runCatching { JSONObject(OrcaCore.presetOptions("filament", name)).optString("filament_type") }.getOrDefault("") }
+        }
+        val r = withContext(engine) { JSONObject(OrcaCore.selectPrinter(vendor, preset)) }
         if (!r.optBoolean("ok")) { toast = r.optString("error", "Couldn't load that printer"); return@launch }
-        if (!keepChoices) overrides["printer"]!!.clear()
-        printerVendor = vendor; printerPreset = preset
+        if (!keepChoices) { overrides["printer"]!!.clear(); overrides["project"]!!.clear() }
+        printerVendor = vendor; printerPreset = r.optString("name", preset)
+        printerOwn = r.optBoolean("own"); printerParent = r.optString("parent")
+        ownFilaments = r.optJSONArray("ownFilaments").strings().toSet(); ownProcesses = r.optJSONArray("ownProcesses").strings().toSet()
+        presetRev++
+        defaultBedType = r.optString("bedType", "High Temp Plate")
+        multiBed = r.optBoolean("multiBed"); isBbl = r.optBoolean("bbl")
+        nozzles = r.optInt("nozzles", 1); sharedNozzle = r.optBoolean("sharedNozzle", true)
+        profileHostType = r.optString("hostType")
+        gcodeFlavor = runCatching { presetOptions("printer").optString("gcode_flavor") }.getOrDefault("")
         val b = r.getJSONObject("bed")
-        bed = Bed(b.getDouble("w").toFloat(), b.getDouble("d").toFloat(), b.getDouble("h").toFloat(), b.optDouble("x0", 0.0).toFloat(), b.optDouble("y0", 0.0).toFloat())
+        val oldBed = bed
+        presetBed = Bed(b.getDouble("w").toFloat(), b.getDouble("d").toFloat(), b.getDouble("h").toFloat(), b.optDouble("x0", 0.0).toFloat(), b.optDouble("y0", 0.0).toFloat())
+        recomputeBed()
         filaments.clear(); filaments.addAll(r.getJSONArray("filaments").strings())
         processes.clear(); processes.addAll(r.getJSONArray("processes").strings())
-        if (!keepChoices || filamentPreset !in filaments) filamentPreset = r.optString("defaultFilament", filaments.firstOrNull() ?: "")
-        if (!keepChoices || processPreset !in processes) processPreset = r.optString("defaultProcess", processes.firstOrNull() ?: "")
+        // A filament or process that suits the new printer too stays, as on the desktop: going from Orca's preset of
+        // a printer to one's own copy of it must not undo the filaments. What doesn't suit it makes way for the
+        // printer's default, and its edits go with it: they belong to the preset they were made on.
+        val defaultFilament = r.optString("defaultFilament", filaments.firstOrNull() ?: "")
+        if (slots.any { it.preset !in filaments }) {
+            // the same material as before where this printer has a preset for it (the desktop does the same), else its default
+            val stale = slots.map { it.preset !in filaments }
+            val ask = JSONObject().put("types", JSONArray(slots.mapIndexed { i, f -> if (stale[i] && had.getOrNull(i) == f.preset) materials[i] else "" }))
+                .put("like", JSONArray(slots.mapIndexed { i, f -> if (stale[i]) f.preset else "" }))
+                .put("current", JSONArray(slots.mapIndexed { i, f -> if (stale[i]) "" else f.preset })).put("prefer", JSONObject(materialPresets as Map<*, *>))
+                .put("usual", defaultFilament)
+            val same = withContext(engine) { runCatching { JSONObject(OrcaCore.matchFilaments(ask.toString())).optJSONArray("slots") }.getOrNull() }
+            slots.forEachIndexed { i, f ->
+                if (!stale[i]) return@forEachIndexed
+                val pick = same?.optJSONObject(i)?.takeIf { it.optString("kind") == "picked" }?.optString("preset")
+                f.preset = pick?.takeIf { it in filaments } ?: defaultFilament
+                f.overrides.clear()
+            }
+        }
+        if (processPreset !in processes) { processPreset = r.optString("defaultProcess", processes.firstOrNull() ?: ""); overrides["print"]!!.clear() }
+        if (!keepChoices) refitPlate(oldBed)
         save()
         markDirty()
     }
 
-    fun selectFilament(name: String) { filamentPreset = name; overrides["filament"]!!.clear(); save(); markDirty() }
-    fun selectProcess(name: String) { processPreset = name; overrides["print"]!!.clear(); save(); markDirty() }
+    /** Another preset for the slot being edited. Edits made on the old one are dropped unless they are to come along. */
+    fun selectFilament(name: String, keepEdits: Boolean = false) {
+        val f = slots.getOrNull(activeSlot) ?: return
+        f.preset = name; if (!keepEdits) f.overrides.clear(); save(); markDirty()
+        // remembered as the user's preset for its material: a spool of it found in the printer gets this one
+        viewModelScope.launch {
+            val material = runCatching { withContext(engine) { JSONObject(OrcaCore.presetOptions("filament", name)).optString("filament_type") } }.getOrDefault("").trim().uppercase()
+            if (material.isEmpty() || materialPresets[material] == name) return@launch
+            materialPresets[material] = name
+            prefs.edit().putString("material_presets", JSONObject(materialPresets as Map<*, *>).toString()).apply()
+        }
+    }
+    fun selectProcess(name: String, keepEdits: Boolean = false) { processPreset = name; if (!keepEdits) overrides["print"]!!.clear(); save(); markDirty() }
 
     fun presetName(type: String) = when (type) { "printer" -> printerPreset; "filament" -> filamentPreset; else -> processPreset }
 
-    suspend fun presetOptions(type: String): JSONObject = withContext(Dispatchers.IO) { JSONObject(OrcaCore.presetOptions(type, presetName(type))) }
-    suspend fun optionDefs(keys: List<String>): JSONObject = withContext(Dispatchers.IO) { JSONObject(OrcaCore.optionDefs(JSONArray(keys).toString())) }
+    // ---------------- the user's own presets ----------------
+    fun isOwn(type: String, name: String) = when (type) { "printer" -> printerOwn && name == printerPreset; "filament" -> name in ownFilaments; else -> name in ownProcesses }
+
+    /** The lists of presets again, with the choices made kept where they still exist. */
+    private suspend fun reloadPresets() {
+        if (printerPreset.isNotEmpty()) selectPrinter(printerVendor, printerPreset, keepChoices = true).join()
+    }
+
+    /**
+     * Keeps the edits made on a preset as a preset of the user's own called [name]: a new one, or the preset in use
+     * itself when that is theirs and bears the name. The edits become part of it and it is the one in use from then on.
+     * Returns what went wrong, or null.
+     */
+    suspend fun savePreset(type: String, name: String): String? {
+        val edits = overrides[type] ?: return "Nothing to save."
+        val req = JSONObject().put("type", type).put("base", presetName(type)).put("name", name.trim()).put("overrides", JSONObject(edits.toMap() as Map<*, *>))
+        val r = withContext(engine) { JSONObject(OrcaCore.savePreset(req.toString())) }
+        if (!r.optBoolean("ok")) return r.optString("error", "The preset couldn't be saved.")
+        val saved = r.getString("name")
+        when (type) {
+            "printer" -> printerPreset = saved
+            "filament" -> slots.getOrNull(activeSlot)?.preset = saved
+            else -> processPreset = saved
+        }
+        edits.clear()
+        save()
+        reloadPresets()
+        return null
+    }
+
+    /** Deletes one of the user's presets. What used it goes back to the preset it was built on. */
+    fun deletePreset(type: String, name: String) = viewModelScope.launch {
+        val r = withContext(engine) { JSONObject(OrcaCore.deletePreset(type, name)) }
+        if (!r.optBoolean("ok")) { toast = r.optString("error", "The preset couldn't be deleted."); return@launch }
+        val parent = r.optString("parent")
+        when (type) {
+            "printer" -> if (printerPreset == name) { printerPreset = parent; overrides["printer"]!!.clear() }
+            "filament" -> for (f in slots) if (f.preset == name) { f.preset = parent; f.overrides.clear() }
+            else -> if (processPreset == name) { processPreset = parent; overrides["print"]!!.clear() }
+        }
+        save()
+        // a printer made from scratch is built on nothing: with it gone, another has to be chosen
+        if (printerPreset.isEmpty()) sheet = Sheet.Setup else reloadPresets()
+    }
+
+    suspend fun userPrinters(): List<UserPrinter> = withContext(engine) {
+        val a = JSONArray(OrcaCore.userPrinters())
+        (0 until a.length()).map { a.getJSONObject(it) }.map { UserPrinter(it.getString("name"), it.optString("parent"), it.optString("vendor")) }.sortedBy { it.name.lowercase() }
+    }
+
+    /** A user's printer is loaded with the profiles of the vendor it is built on; one made from scratch with any. */
+    fun selectUserPrinter(name: String, vendor: String) = selectPrinter(vendor.ifEmpty { printerVendor.ifEmpty { "Custom" } }, name)
+
+    private fun isPresetFile(name: String) = PRESET_FILE_TYPES.any { name.endsWith(it, true) }
+
+    /** Presets exported from desktop OrcaSlicer: single JSON files, or its bundles and zips of them. */
+    fun importPresets(uris: List<Uri>) = viewModelScope.launch {
+        if (uris.isEmpty()) return@launch
+        boot.join()
+        if (!coreReady) return@launch
+        val ctx = getApplication<Application>()
+        val dir = File(ctx.cacheDir, "preset-import").apply { deleteRecursively(); mkdirs() }
+        busy = "Reading presets"
+        try {
+            // each file in a folder of its own, under its own name: the name is how Orca tells what kind of file it is
+            val files = withContext(Dispatchers.IO) {
+                uris.mapIndexed { i, uri ->
+                    File(File(dir, "$i").apply { mkdirs() }, displayName(uri).replace('/', '_').replace('\\', '_')).also { dst ->
+                        ctx.contentResolver.openInputStream(uri)!!.use { src -> dst.outputStream().use { src.copyTo(it) } }
+                    }
+                }
+            }
+            val r = withContext(engine) { JSONObject(OrcaCore.importPresets(JSONObject().put("files", JSONArray(files.map { it.absolutePath })).toString())) }
+            if (!r.optBoolean("ok")) { toast = r.optString("error", "Couldn't read those files"); return@launch }
+            val got = r.getJSONArray("imported"); val not = r.getJSONArray("skipped")
+            importReport = ImportReport(
+                (0 until got.length()).map { got.getJSONObject(it) }.map { ImportedPreset(it.getString("type"), it.getString("name"), it.optString("vendor")) },
+                (0 until not.length()).map { not.getJSONObject(it) }.map { it.getString("label") to it.getString("reason") })
+            reloadPresets()
+        } catch (e: Exception) {
+            toast = "Couldn't read those files"
+        } finally {
+            busy = null
+            withContext(Dispatchers.IO) { dir.deleteRecursively() }
+        }
+    }
+
+    /** One of the user's presets as a file the desktop takes with File, Import, Import configs. */
+    suspend fun exportPreset(type: String, name: String): File? {
+        val dir = File(getApplication<Application>().cacheDir, "presets").apply { mkdirs() }
+        val out = File(dir, name.replace(Regex("[^A-Za-z0-9._ @()+-]"), "_") + ".json")
+        val r = withContext(engine) { JSONObject(OrcaCore.exportPreset(type, name, out.absolutePath)) }
+        if (!r.optBoolean("ok")) { toast = r.optString("error", "Couldn't write the preset file"); return null }
+        return out
+    }
+
+    // ---------------- filament slots ----------------
+    /** One more filament, a copy of the slot being edited in the first colour no other slot has. */
+    fun addSlot() {
+        if (slots.size >= MAX_SLOTS) { toast = "Orca handles up to $MAX_SLOTS filaments"; return }
+        val from = slots[activeSlot]
+        val color = SLOT_COLORS.firstOrNull { c -> slots.none { it.color == c } } ?: SLOT_COLORS[slots.size % SLOT_COLORS.size]
+        slots.add(FilamentSlot(from.preset, color, from.overrides.toMap()))
+        activeSlot = slots.size - 1
+        save(); markDirty()
+    }
+
+    /** Takes a filament off the printer. Objects that used it go back to the first one; later slots move up. */
+    fun removeSlot(i: Int) {
+        if (slots.size <= 1 || i !in slots.indices) return
+        slots.removeAt(i)
+        activeSlot = activeSlot.let { if (it > i) it - 1 else it }.coerceIn(0, slots.size - 1)
+        // a model that used it goes back to the first filament; a part or a painted colour that did, to what its model prints with
+        fun moved(slot: Int, orphan: Int) = if (slot == i) orphan else if (slot > i) slot - 1 else slot
+        // settings that name a filament by number follow it: one that named the slot that went is dropped
+        fun renumbered(m: Map<String, String>): Map<String, String> {
+            if (OWN_SLOT_KEYS.none { it in m }) return m
+            val out = LinkedHashMap(m)
+            for (key in OWN_SLOT_KEYS) {
+                val v = out[key]?.toIntOrNull() ?: continue
+                if (v == i + 1) out.remove(key) else if (v > i + 1) out[key] = (v - 1).toString()
+            }
+            return out
+        }
+        for (k in objects.indices) objects[k].let { o ->
+            objects[k] = o.copy(filament = moved(o.filament, 0), partSlots = o.partSlots.map { if (it < 0) it else moved(it, -1) }, paintSlots = o.paintSlots.map { if (it < 0) it else moved(it, -1) },
+                settings = renumbered(o.settings), partSettings = o.partSettings.map { renumbered(it) }, extras = o.extras.map { it.copy(settings = renumbered(it.settings)) },
+                ranges = o.ranges.map { it.copy(settings = renumbered(it.settings)) })
+        }
+        val print = overrides["print"]!!
+        for (key in SLOT_KEYS) {
+            val v = print[key]?.toIntOrNull() ?: continue
+            if (v == i + 1) print.remove(key) else if (v > i + 1) print[key] = (v - 1).toString()
+        }
+        // and so do the purge volumes typed for a pair of filaments
+        val edits = flushEdits.toMap(); flushEdits.clear()
+        for ((k, v) in edits) {
+            val from = k / MAX_SLOTS; val to = k % MAX_SLOTS
+            if (from == i || to == i) continue
+            flushEdits[flushKey(if (from > i) from - 1 else from, if (to > i) to - 1 else to)] = v
+        }
+        persistPlate(); save(); markDirty()
+    }
+
+    /** How many objects on the plate print something with slot [i]: all of the model, one of its parts or a painted colour. */
+    fun slotUsers(i: Int) = objects.count { i in it.usedSlots() }
+
+    fun flushKey(from: Int, to: Int) = from * MAX_SLOTS + to
+
+    /** Orca's own purge volume for a change from one slot to another, or null while it isn't known yet. */
+    fun autoFlush(from: Int, to: Int): Float? = flush.takeIf { it.size == slots.size * slots.size }?.get(from * slots.size + to)
+
+    /** Sets the purge volume (mm³) for a change from one slot to another; null goes back to Orca's own. */
+    fun setFlush(from: Int, to: Int, mm3: Float?) {
+        if (mm3 == null) flushEdits.remove(flushKey(from, to)) else flushEdits[flushKey(from, to)] = mm3.coerceIn(0f, 20000f)
+        save(); markDirty()
+    }
+
+    fun setSlotColor(i: Int, color: Int) { slots.getOrNull(i)?.color = color or 0xFF000000.toInt(); save(); markDirty() }
+
+    /** Orca keeps one bed temperature pair per plate type; these are the two that apply to the current plate. */
+    fun bedTempKeys(): List<String> {
+        val base = when (bedType) {
+            "Cool Plate" -> "cool_plate_temp"
+            "Textured Cool Plate" -> "textured_cool_plate_temp"
+            "Engineering Plate" -> "eng_plate_temp"
+            "Textured PEI Plate" -> "textured_plate_temp"
+            "Supertack Plate" -> "supertack_plate_temp"
+            else -> "hot_plate_temp"
+        }
+        return listOf("${base}_initial_layer", base)
+    }
+
+    /** Best guess of how to reach this printer over the network, from its Orca profile. */
+    fun suggestedHostType(): HostType = when (profileHostType) {
+        "prusalink", "prusaconnect" -> HostType.PrusaLink
+        "duet" -> HostType.Duet
+        "moonraker" -> HostType.Moonraker
+        else -> if (gcodeFlavor == "klipper") HostType.Moonraker else if (gcodeFlavor == "reprapfirmware") HostType.Duet else HostType.OctoPrint
+    }
+
+    suspend fun presetOptions(type: String): JSONObject = withContext(engine) { JSONObject(OrcaCore.presetOptions(type, presetName(type))) }
+    suspend fun optionDefs(keys: List<String>): JSONObject = withContext(engine) { JSONObject(OrcaCore.optionDefs(JSONArray(keys).toString())) }
 
     fun setOverride(type: String, key: String, value: String?) {
-        val m = overrides[type]!!
+        val m = overrides[type] ?: return
         if (value == null) m.remove(key) else m[key] = value
+        if (type == "printer") { val old = bed; recomputeBed(); refitPlate(old) }
         save(); markDirty()
+    }
+
+    private fun recomputeBed() {
+        val o = overrides["printer"]!!
+        var b = presetBed
+        // printable_area is Orca's polygon of "XxY" corners
+        o["printable_area"]?.let { area ->
+            val pts = area.split(',').mapNotNull { p -> p.trim().split('x').mapNotNull { it.toFloatOrNull() }.takeIf { it.size == 2 } }
+            if (pts.size >= 3) {
+                val x0 = pts.minOf { it[0] }; val y0 = pts.minOf { it[1] }
+                b = b.copy(w = pts.maxOf { it[0] } - x0, d = pts.maxOf { it[1] } - y0, originX = x0, originY = y0)
+            }
+        }
+        o["printable_height"]?.toFloatOrNull()?.let { if (it > 0f) b = b.copy(h = it) }
+        bed = b
+    }
+
+    /** Rectangular bed of the given size with the origin at the front-left corner (what nearly every printer uses). */
+    fun setBedSize(w: Float, d: Float) {
+        if (w < 10f || d < 10f) return
+        val same = w == presetBed.w && d == presetBed.d && presetBed.originX == 0f && presetBed.originY == 0f
+        fun n(v: Float) = if (v == v.toInt().toFloat()) v.toInt().toString() else v.toString()
+        setOverride("printer", "printable_area", if (same) null else "0x0,${n(w)}x0,${n(w)}x${n(d)},0x${n(d)}")
     }
 
     fun saveHost(h: HostConfig) { host = h; save() }
@@ -146,44 +786,402 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private fun save() {
         prefs.edit().apply {
             putString("vendor", printerVendor); putString("printer", printerPreset)
-            putString("filament", filamentPreset); putString("process", processPreset)
+            putString("process", processPreset)
             putString("host", host.toJson().toString())
-            for ((k, m) in overrides) putString("ovr_$k", JSONObject(m.toMap()).toString())
+            for ((k, m) in overrides.fixed) putString("ovr_$k", JSONObject(m.toMap()).toString())
+            putString("slots", JSONArray().apply {
+                for (f in slots) put(JSONObject().put("preset", f.preset).put("color", f.color).put("ovr", JSONObject(f.overrides.toMap())))
+            }.toString())
+            putString("flush_edits", flushEditsJson().toString())
+            // what versions before filament slots read
+            putString("filament", slots.firstOrNull()?.preset ?: "")
         }.apply()
     }
 
-    private fun markDirty() { dirtySinceSlice = true; if (screen == Screen.Preview) screen = Screen.Plate }
+    private fun markDirty() {
+        dirtySinceSlice = true
+        leavePreview()
+        refreshPlateInfo()
+    }
+
+    /** Where the view stood before it was pointed at the preview of a calibration test, to go back to with the plate. */
+    private var cameraBeforeTest: FloatArray? = null
+
+    /** A test stands alone in the middle of an empty plate: its preview looks at the test rather than at the whole plate. */
+    private fun frameTest() {
+        val b = toolpaths?.bounds ?: return
+        if (cameraBeforeTest == null) cameraBeforeTest = camera.save()
+        camera.frame(floatArrayOf(b[0] - bed.originX, b[1] - bed.originY, 0f, b[3] - bed.originX, b[4] - bed.originY, b[5]), 1.5f)
+    }
+
+    /** Opens the preview of the G-code at hand. */
+    fun showPreview() { if (calibSliced != null) frameTest(); screen = Screen.Preview }
+
+    /** From the preview back to the plate, seen from where it was seen before. */
+    fun leavePreview() {
+        if (screen != Screen.Preview) return
+        cameraBeforeTest?.let { camera.restore(it) }; cameraBeforeTest = null
+        screen = Screen.Plate
+    }
 
     // ---------------- plate ----------------
+    private fun displayName(uri: Uri): String = getApplication<Application>().contentResolver
+        .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        ?: uri.lastPathSegment?.substringAfterLast('/') ?: "model.stl"
+
+    private fun isGcode(name: String) = name.endsWith(".gcode", true) || name.endsWith(".gco", true) || name.endsWith(".g", true)
+
+    /** A private copy of a picked file: the plate keeps working when the original moves or its app goes away. */
+    private suspend fun copyIn(uri: Uri, name: String): File {
+        val dst = File(modelsDir, "${System.currentTimeMillis()}_${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
+        withContext(Dispatchers.IO) { getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i -> dst.outputStream().use { i.copyTo(it) } } }
+        return dst
+    }
+
+    private fun unreadable(name: String) =
+        if (name.endsWith(".step", true) || name.endsWith(".stp", true)) "STEP files can't be opened yet. Export the model as STL or 3MF and add that."
+        else "Couldn't read $name. Supported: STL, 3MF, OBJ, AMF and G-code."
+
+    /** Files from the picker: one is simply added; several may be the parts of one model, which only the user knows. */
+    fun importPicked(uris: List<Uri>) {
+        val (presets, models) = uris.partition { isPresetFile(displayName(it)) }
+        importPresets(presets)
+        if (models.size > 1 && models.none { isGcode(displayName(it)) }) pendingFiles = models
+        else models.forEach { importUri(it) }
+    }
+
     fun importUri(uri: Uri) = viewModelScope.launch {
         val ctx = getApplication<Application>()
+        // A file opened from another app can arrive before the saved plate is back; adding it first would save a
+        // plate with only that file and lose the rest.
+        boot.join()
         try {
-            val name = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "model.stl"
-            val dst = File(modelsDir, "${System.currentTimeMillis()}_${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
-            withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(uri)!!.use { i -> dst.outputStream().use { i.copyTo(it) } } }
-            addModelFile(dst, name.substringBeforeLast('.'))
-        } catch (e: Exception) { toast = "Couldn't open that file: ${e.message}" }
+            val name = displayName(uri)
+            if (isPresetFile(name)) { importPresets(listOf(uri)); return@launch }
+            if (isGcode(name)) {
+                val g = File(outDir, name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+                withContext(Dispatchers.IO) { ctx.contentResolver.openInputStream(uri)!!.use { i -> g.outputStream().use { i.copyTo(it) } } }
+                sliceMessage = "Loading preview"
+                val (tp, st) = withContext(Dispatchers.Default) { Gcode.parse(g) }
+                gcodeFile = g; toolpaths = tp; stats = st; sliceWarnings.clear(); sendStatus = null
+                usage = emptyList(); toolChanges = 0; colorByFilament = tp.tools > 1
+                dirtySinceSlice = false; calibSliced = null; screen = Screen.Preview
+                return@launch
+            }
+            val dst = copyIn(uri, name)
+            val added = try { addModelFiles(listOf(dst), name.substringBeforeLast('.')) }
+            catch (e: Exception) { dst.delete(); toast = unreadable(name); return@launch }
+            if (name.endsWith(".3mf", true)) offerProject(dst, name.substringBeforeLast('.'), added)
+            // The dialog about the project's settings says what its models brought along; without one, a note does.
+            if (projectOffer == null && toast == null && added.own.any)
+                toast = "${if (added.models == 1) "This model" else "These models"} came with ${added.own.words(added.models)}. Select ${if (added.models == 1) "it" else "one"} and tap the sliders to see them."
+        } catch (e: Exception) { toast = "Couldn't open that file" }
     }
 
-    suspend fun addModelFile(file: File, name: String) {
-        val mesh = withContext(Dispatchers.Default) { normalize(Mesh.loadStl(file)) }
-        val o = PlacedObject(nextId++, name, file.absolutePath, mesh, bed.w / 2 + bed.originX, bed.d / 2 + bed.originY)
-        objects.add(o)
-        selectedId = o.id
-        if (objects.size > 1) arrange()
-        persistPlate(); markDirty()
+    // ---------------- the settings a 3MF project was saved with ----------------
+    /**
+     * A project of OrcaSlicer or Bambu Studio carries the settings it was saved with. The printer in use stays; what
+     * the project's author changed on the process and on the filaments is worked out for it and offered, when taking
+     * it would change something. [added] says which slots the models of the file print with.
+     */
+    private suspend fun offerProject(file: File, name: String, added: Added) {
+        if (!OrcaCore.loaded || printerPreset.isEmpty()) return
+        val used = added.slots.filterKeys { it in slots.indices }.toSortedMap()
+        val req = JSONObject().put("path", file.absolutePath).put("printer", printerPreset).put("process", processPreset)
+            .put("filaments", JSONArray().apply { for ((slot, k) in used) put(JSONObject().put("file", k).put("preset", slots[slot].preset)) })
+        val r = withContext(engine) { runCatching { JSONObject(OrcaCore.projectPlan(req.toString())) }.getOrNull() } ?: return
+        if (!r.optBoolean("ok") || !r.optBoolean("has")) return
+        fun part(o: JSONObject) = ProjectPart(o.optString("name"), o.optString("preset"), o.optString("kind"),
+            o.optJSONObject("edits")?.let { e -> e.keys().asSequence().associateWith { e.getString(it) } } ?: emptyMap())
+        val byFile = r.optJSONArray("filaments")?.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }?.associateBy { it.optInt("file") } ?: emptyMap()
+        val sameModel = r.optBoolean("sameModel")
+        val left = r.optJSONObject("left")
+        val offer = ProjectOffer(
+            name, r.optString("model").ifBlank { r.optString("printer") }, sameModel, r.optDouble("nozzle", 0.0), r.optDouble("ownNozzle", 0.0),
+            part(r.getJSONObject("process")),
+            used.mapNotNull { (slot, k) -> byFile[k]?.let { ProjectFilament(slot, it.optString("type"), argb(it.optString("colour")), part(it)) } },
+            added.numbered,
+            // the plate on the printer is the user's to say; only a project for this very model may ask for another
+            r.optString("bedType").takeIf { sameModel && multiBed && it.isNotEmpty() && it != bedType },
+            left?.optInt("gcode") ?: 0, left?.optInt("unknown") ?: 0, left?.optInt("printer") ?: 0, added.own, added.models)
+        if (projectChangesProcess(offer) || offer.filaments.any { projectChangesFilament(it) }) projectOffer = offer
+        // nothing to take, yet the plate would print in another material than the project's: that much is said
+        else offer.filaments.firstNotNullOfOrNull { it.noPreset }?.let { toast = it }
     }
 
-    /** Centre the mesh on its XY centre with min Z = 0 so the plate transform is simple. */
-    private fun normalize(m: Mesh): Mesh {
-        val b = m.bounds()
-        val cx = (b[0] + b[3]) / 2; val cy = (b[1] + b[4]) / 2; val z0 = b[2]
-        val t = m.triangles.copyOf()
-        var i = 0
-        while (i < t.size) { t[i] -= cx; t[i + 1] -= cy; t[i + 2] -= z0; i += 3 }
-        return Mesh(t)
+    /**
+     * Whether [part] of a project says something about a choice that is [preset] now. It doesn't when it comes to the
+     * same preset and brings no changes of its author's: the edits made here then stay as they are.
+     */
+    private fun projectSays(part: ProjectPart, preset: String) = part.preset != preset || part.edits.isNotEmpty()
+
+    /** Whether taking the process of [o] would change what the plate prints with. */
+    fun projectChangesProcess(o: ProjectOffer) =
+        (projectSays(o.process, processPreset) && (o.process.preset != processPreset || o.process.edits != overrides["print"]!!.toMap())) || o.bedType != null
+
+    /** The unsaved changes to the process that taking the process of [o] would drop. */
+    fun projectDropsEdits(o: ProjectOffer) = overrides["print"]!!.let { mine -> if (projectSays(o.process, processPreset) && mine.toMap() != o.process.edits) mine.size else 0 }
+
+    /** Whether taking filament [f] of a project would change what its slot prints with. A colour alone is no reason to ask. */
+    fun projectChangesFilament(f: ProjectFilament): Boolean {
+        val slot = slots.getOrNull(f.slot) ?: return false
+        return projectSays(f.part, slot.preset) && (f.part.preset != slot.preset || f.part.edits != slot.overrides.toMap())
+    }
+
+    /**
+     * Takes the settings of a project: its process with the author's changes as edits on top, and its filaments. The
+     * edits show as unsaved changes like any others, so they can be looked at, undone one by one or saved as a preset.
+     */
+    fun applyProject(o: ProjectOffer, process: Boolean, filaments: Boolean) {
+        if (process) {
+            if (projectSays(o.process, processPreset) && o.process.preset in processes) {
+                processPreset = o.process.preset
+                overrides["print"]!!.apply { clear(); putAll(o.process.edits) }
+            }
+            o.bedType?.let { overrides["project"]!!["curr_bed_type"] = it }
+        }
+        if (filaments) for (f in o.filaments) {
+            val slot = slots.getOrNull(f.slot) ?: continue
+            if (projectSays(f.part, slot.preset) && f.part.preset in this.filaments) {
+                slot.preset = f.part.preset
+                slot.overrides.clear(); slot.overrides.putAll(f.part.edits)
+            }
+            if (o.colours && f.color != 0) slot.color = f.color
+        }
+        projectOffer = null
+        presetRev++
+        save(); markDirty()
+        toast = "The project's settings are in use. They show as changes under ${if (process && filaments) "Process and Filament" else if (process) "Process" else "Filament"}."
+    }
+
+    /**
+     * Several files as one model: each file is a part of it, placed where the file itself puts it, the way files
+     * exported together from one design fit. Every part can then print with its own filament.
+     */
+    fun importJoined(uris: List<Uri>) = viewModelScope.launch {
+        boot.join()
+        val copies = ArrayList<File>()
+        try {
+            val names = uris.map { displayName(it) }
+            for ((i, uri) in uris.withIndex()) copies.add(copyIn(uri, names[i]))
+            addModelFiles(copies, names.first().substringBeforeLast('.'), names.map { it.substringBeforeLast('.') })
+        } catch (e: Exception) {
+            copies.forEach { it.delete() }
+            toast = "Couldn't read those files as one model. Supported: STL, 3MF, OBJ and AMF."
+        }
+    }
+
+    /** One more file for the selected model: it becomes a part of it, where the file itself puts it. */
+    fun importPart(uri: Uri) = viewModelScope.launch {
+        val o = selected ?: return@launch
+        val name = displayName(uri)
+        var dst: File? = null
+        busy = "Adding ${name.substringBeforeLast('.')}"
+        try {
+            dst = copyIn(uri, name)
+            val m = withContext(engine) { loadModel(o.sources.map { File(it) } + dst, o.pick) }
+            val had = o.parts.size
+            if (m.parts.size <= had) throw IllegalArgumentException("nothing printable in $name")
+            // the parts the model already had keep their names and filaments; one new part takes the file's name
+            val parts = m.parts.mapIndexed { i, p -> if (i < had) o.parts[i] else if (m.parts.size == had + 1) p.copy(name = name.substringBeforeLast('.')) else p }
+            // The centre of the model moves with what was added: shift it back so the parts it had stay where they
+            // are on the plate. The two meshes start with the same triangle, each measured from its own centre.
+            val d = if (o.mesh.triangles.size >= 3 && m.mesh.triangles.size >= 3)
+                Mat3.apply(o.xf, o.mesh.triangles[0] - m.mesh.triangles[0], o.mesh.triangles[1] - m.mesh.triangles[1], o.mesh.triangles[2] - m.mesh.triangles[2])
+            else floatArrayOf(0f, 0f, 0f)
+            // likewise what the model had of its own; what the added file gives its own parts and modifiers comes with them
+            val n = o.copy(sources = o.sources + dst.absolutePath, mesh = m.mesh, x = o.x + d[0], y = o.y + d[1], parts = parts,
+                partSlots = List(parts.size) { o.partSlot(it) }, paints = m.paints,
+                paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, rb = m.mesh.rotatedBounds(o.xf), marks = m.marks,
+                partSettings = List(parts.size) { if (it < had) o.settingsOf(it) else m.partSettings.getOrElse(it) { emptyMap() } },
+                // the shapes made in the app are measured from the centre too: they move back by as much as it moved
+                extras = m.extras.mapIndexed { k, e -> o.extras.getOrNull(k)?.takeIf { !it.made && it.kind == e.kind && it.triangles == e.triangles } ?: e } +
+                    o.extras.filter { it.made }.map { e ->
+                        if (o.mesh.triangles.size < 3 || m.mesh.triangles.size < 3) e
+                        else e.copy(shape = e.shape!!.shifted(m.mesh.triangles[0] - o.mesh.triangles[0], m.mesh.triangles[1] - o.mesh.triangles[1], m.mesh.triangles[2] - o.mesh.triangles[2]))
+                    },
+                extraMesh = m.extraMesh)
+            update(o.id) { n }
+            focusPart = parts.size - 1
+            commitPlate()
+        } catch (e: Exception) {
+            dst?.delete()
+            toast = if (isGcode(name)) "That is a sliced file, not a model" else "Couldn't read $name as a part. Supported: STL, 3MF, OBJ and AMF."
+        } finally { busy = null }
+    }
+
+    /**
+     * Puts what is in [files] on the plate. One file can hold several models (a project saved with a few objects):
+     * each becomes a model of its own. Several files are one model, each file a part of it ([partNames]).
+     */
+    suspend fun addModelFiles(files: List<File>, name: String, partNames: List<String>? = null): Added {
+        busy = "Opening $name"
+        try {
+            val joined = files.size > 1
+            val read = withContext(engine) { if (joined) loadModels(files, -1) else loadModels(files, -2) }
+            val all = read.models
+            val models = all.withIndex().filter { it.value != null && it.value!!.mesh.triangleCount > 0 }
+            if (models.isEmpty()) throw IllegalArgumentException("no triangles in $name")
+            val numbered = ensureSlots(models.map { it.value!! }, read.colours)
+            val paths = files.map { it.absolutePath }
+            val made = models.map { (k, loaded) ->
+                val m = loaded!!
+                // files joined by hand are named by the user's files, whatever is written inside them
+                val parts = if (partNames != null && partNames.size == m.parts.size) m.parts.mapIndexed { i, p -> p.copy(name = partNames[i]) } else m.parts
+                val (own, partSlots, paintSlots) = slotsFor(m, numbered)
+                // what the file gives the model of its own comes with it: its settings, modifiers and height ranges
+                PlacedObject(nextId++, if (models.size == 1) name else m.name.ifBlank { "$name ${k + 1}" }, paths, if (joined || all.size == 1) -1 else k, m.mesh,
+                    bed.w / 2 + bed.originX, bed.d / 2 + bed.originY, filament = own, parts = parts, partSlots = partSlots, paints = m.paints, paintSlots = paintSlots, marks = m.marks,
+                    settings = m.settings, partSettings = m.partSettings, extras = m.extras, extraMesh = m.extraMesh, ranges = m.ranges)
+            }
+            if (made.size == 1 || !placeAsLaidOut(made, models.map { it.value!!.origin })) made.forEach { place(it) }
+            selectedId = if (made.size == 1) objects.last().id else null
+            if (made.size > 1 && toast == null) toast = "${made.size} models in $name: each is on the plate as a model of its own."
+            persistPlate(); markDirty()
+            // which of the file's filaments each slot now stands for
+            val numbers = models.flatMap { (_, m) -> m!!.numbers }.distinct()
+            val stands = if (!numbered) mapOf(0 to (numbers.firstOrNull() ?: 1))
+                else numbers.filter { it - 1 in slots.indices }.associateBy { it - 1 } + (if (models.any { it.value!!.filament !in 1..slots.size } && 1 !in numbers) mapOf(0 to 1) else emptyMap())
+            val own = FileOwn(
+                made.count { o -> o.settings.isNotEmpty() || o.partSettings.any { it.isNotEmpty() } }, made.sumOf { o -> o.extras.count { it.isModifier } },
+                made.sumOf { o -> o.extras.count { !it.isModifier } }, made.count { it.ranges.isNotEmpty() }, read.profiles)
+            return Added(stands, numbered, own, made.size)
+        } finally { busy = null }
+    }
+
+    /**
+     * What [addModelFiles] put on the plate: the file filament (from 1) each slot it uses stands for, whether the file
+     * numbers its colours, what its [models] models brought along of their own.
+     */
+    class Added(val slots: Map<Int, Int>, val numbered: Boolean, val own: FileOwn, val models: Int)
+
+    /**
+     * Models that came out of one file, set down the way the file lays them out, as a group in the middle of the plate.
+     * False (and nothing placed) when that doesn't fit the bed or lands on something already there.
+     */
+    private fun placeAsLaidOut(made: List<PlacedObject>, origins: List<FloatArray>): Boolean {
+        val at = made.mapIndexed { i, o -> o.copy(x = origins[i][0], y = origins[i][1]) }
+        val x0 = at.minOf { it.footprint()[0] }; val y0 = at.minOf { it.footprint()[1] }; val x1 = at.maxOf { it.footprint()[2] }; val y1 = at.maxOf { it.footprint()[3] }
+        if (x1 - x0 > bed.w || y1 - y0 > bed.d) return false
+        val dx = bed.originX + bed.w / 2 - (x0 + x1) / 2; val dy = bed.originY + bed.d / 2 - (y0 + y1) / 2
+        val moved = at.map { it.copy(x = it.x + dx, y = it.y + dy) }
+        val taken = objects.map { it.footprint() } + listOfNotNull(tower?.footprint())
+        val gap = 2f
+        fun clash(a: FloatArray, b: FloatArray) = a[0] < b[2] + gap && a[2] > b[0] - gap && a[1] < b[3] + gap && a[3] > b[1] - gap
+        if (moved.any { m -> taken.any { clash(m.footprint(), it) } }) return false
+        // a project spread over several plates puts its models far apart: those sit on top of each other once centred
+        for (i in moved.indices) for (j in 0 until i) if (clash(moved[i].footprint(), moved[j].footprint())) return false
+        objects.addAll(moved)
+        return true
+    }
+
+    /**
+     * What the engine read of one model. [origin] is where its centre sits in the file's own coordinates. What its file
+     * gives it of its own: [settings], those of its parts, its modifiers and other unprinted volumes ([extras], their
+     * triangles in [extraMesh]) and its height ranges.
+     */
+    private class Loaded(
+        val name: String, val mesh: Mesh, val parts: List<ModelPart>, val paints: List<Int>, val filament: Int, val origin: FloatArray, val marks: Int = 0,
+        val settings: Map<String, String> = emptyMap(), val partSettings: List<Map<String, String>> = emptyList(), val extras: List<ModelExtra> = emptyList(),
+        val extraMesh: FloatArray = NO_TRIANGLES, val ranges: List<HeightRange> = emptyList(),
+    ) {
+        /** Every filament number the file names for it: its own, its parts', its painted colours, and those its settings send something to. */
+        val numbers: List<Int> get() = (parts.map { it.fileSlot } + paints + filament +
+            (listOf(settings) + partSettings + extras.map { it.settings } + ranges.map { it.settings }).flatMap { m -> OWN_SLOT_KEYS.mapNotNull { m[it]?.toIntOrNull() } }).filter { it > 0 }
+    }
+
+    /**
+     * The models in [files] as the engine reads them ([pick] as in [OrcaCore.loadModels]; an entry is null for an object
+     * with nothing printable), and the filament colours the file was saved with (ARGB, 0 where unknown). The meshes
+     * shown are the ones libslic3r will slice: same loader, same parts, centred on their bounding box like
+     * ModelObject::center_around_origin. The Kotlin STL reader is only a fallback when the engine is missing.
+     * Runs on the engine thread: painted models are unpacked with deep recursion.
+     */
+    private fun loadModels(files: List<File>, pick: Int): FileRead {
+        val r = if (OrcaCore.loaded) OrcaCore.loadModels(files.joinToString("\n") { it.absolutePath }, pick) else null
+        if (r != null && r.size >= 3) {
+            val facts = JSONObject(r[0] as String)
+            val colours = facts.optJSONArray("colours").strings().map { argb(it) }
+            val models = (1 until r.size step 2).map { i ->
+                val tri = r[i] as? FloatArray ?: return@map null
+                val info = JSONObject(r[i + 1] as String)
+                val runs = info.getJSONArray("runs").let { a -> IntArray(a.length()) { a.getInt(it) } }
+                val named = info.getJSONArray("parts").let { a -> List(a.length()) { a.getJSONObject(it).let { p -> ModelPart(p.optString("name").ifBlank { "Part ${it + 1}" }, p.optInt("triangles"), p.optInt("filament")) } } }
+                // files often give every part the same name (that of the file they were once imported from): number those
+                val twice = named.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
+                val seen = HashMap<String, Int>()
+                val parts = named.map { p -> if (p.name in twice) p.copy(name = "${p.name} ${seen.merge(p.name, 1, Int::plus)}") else p }
+                val paints = info.optJSONArray("paints")?.let { a -> List(a.length()) { a.getInt(it) } } ?: emptyList()
+                val origin = info.optJSONArray("origin")?.let { a -> FloatArray(3) { a.optDouble(it, 0.0).toFloat() } } ?: FloatArray(3)
+                val marks = (if (info.optBoolean("supports")) 1 else 0) or (if (info.optBoolean("seam")) 2 else 0) or (if (info.optBoolean("fuzzy")) 4 else 0)
+                // the printable parts come first; what follows them are the volumes that aren't printed themselves
+                val printed = (2 until runs.size step 3).sumOf { runs[it] } * 9
+                val whole = Mesh(if (tri.size > printed) tri.copyOf(printed) else tri, runs)
+                val mesh = whole.centered()
+                val rest = if (tri.size > printed) tri.copyOfRange(printed, tri.size) else NO_TRIANGLES
+                fun map(o: JSONObject?): Map<String, String> = o?.let { j -> j.keys().asSequence().associateWith { j.optString(it) } } ?: emptyMap()
+                val partSettings = info.getJSONArray("parts").let { a -> List(a.length()) { map(a.getJSONObject(it).optJSONObject("settings")) } }
+                val extras = info.optJSONArray("extras")?.let { a -> List(a.length()) { a.getJSONObject(it).let { e -> ModelExtra(e.optString("name"), e.optString("kind"), e.optInt("triangles"), true, map(e.optJSONObject("settings"))) } } } ?: emptyList()
+                val ranges = info.optJSONArray("ranges")?.let { a -> List(a.length()) { a.getJSONObject(it).let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("settings"))) } } } ?: emptyList()
+                Loaded(info.optString("name"), mesh, parts, paints, info.optInt("filament"), origin, marks, map(info.optJSONObject("settings")), partSettings, extras,
+                    // in the frame of the parts: moved along with them when those were centred here
+                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from })
+            }
+            return FileRead(models, colours, facts.optInt("profiles"))
+        }
+        val f = files.singleOrNull()?.takeIf { it.name.endsWith(".stl", true) } ?: throw IllegalArgumentException("Orca couldn't read ${files.first().name}")
+        val mesh = Mesh.loadStl(f).centered()
+        return FileRead(listOf(Loaded(f.nameWithoutExtension, mesh, listOf(ModelPart(f.nameWithoutExtension, mesh.triangleCount)), emptyList(), 0, FloatArray(3))), emptyList(), 0)
+    }
+
+    /** What the engine read of a set of files: the models, the filament colours they were saved with, and how many models have layer heights drawn by hand. */
+    private class FileRead(val models: List<Loaded?>, val colours: List<Int>, val profiles: Int)
+
+    /** "#RRGGBB" or "#RRGGBBAA" as opaque ARGB; 0 for anything else. */
+    private fun argb(c: String) = c.removePrefix("#").take(6).takeIf { it.length == 6 }?.toIntOrNull(16)?.let { it or 0xFF000000.toInt() } ?: 0
+
+    /** One model: everything in [files], or the object [pick] of the first of them. */
+    private fun loadModel(files: List<File>, pick: Int = -1): Loaded =
+        loadModels(files, pick).models.firstOrNull() ?: throw IllegalArgumentException("nothing printable in ${files.first().name}")
+
+    /**
+     * A file that comes in several colours (painted, or part by part) names them by filament number. Returns whether
+     * [models] do, after adding the slots they need beyond the loaded ones, in the file's own colours where it gives
+     * them: the models then show and print as designed once those slots have their material.
+     */
+    private fun ensureSlots(models: List<Loaded>, colours: List<Int>): Boolean {
+        val numbers = models.flatMap { it.numbers }.distinct()
+        if (numbers.size < 2 && models.all { it.paints.isEmpty() }) return false
+        val wanted = numbers.max().coerceAtMost(MAX_SLOTS)
+        val before = slots.size
+        while (slots.size < wanted) {
+            val i = slots.size
+            val color = colours.getOrNull(i)?.takeIf { it != 0 } ?: SLOT_COLORS.firstOrNull { c -> slots.none { it.color == c } } ?: SLOT_COLORS[i % SLOT_COLORS.size]
+            slots.add(FilamentSlot(slots[0].preset, color, slots[0].overrides.toMap()))
+        }
+        if (slots.size > before) {
+            save()
+            toast = (if (slots.size - before == 1) "This file comes in ${numbers.size} colours: filament ${slots.size} was added for it."
+                     else "This file comes in ${numbers.size} colours: filaments ${before + 1} to ${slots.size} were added for it.") + " Give them their material under Filament."
+        }
+        return true
+    }
+
+    /**
+     * The filaments a freshly loaded model starts with: its own slot, one per part (-1 = the model's) and one per
+     * painted colour. With [numbered] the file's filament numbers are followed; otherwise it is all the first slot.
+     */
+    private fun slotsFor(m: Loaded, numbered: Boolean): Triple<Int, List<Int>, List<Int>> {
+        if (!numbered) return Triple(0, emptyList(), emptyList())
+        val own = (m.filament - 1).takeIf { it in slots.indices } ?: 0
+        val partSlots = m.parts.map { p -> (p.fileSlot - 1).takeIf { it in slots.indices && it != own } ?: -1 }
+        val paintSlots = m.paints.map { k -> (k - 1).takeIf { it in slots.indices } ?: -1 }
+        return Triple(own, partSlots, paintSlots)
+    }
+
+    fun isOutside(o: PlacedObject): Boolean {
+        val f = o.footprint(); val e = 0.01f
+        return f[0] < bed.originX - e || f[1] < bed.originY - e || f[2] > bed.originX + bed.w + e || f[3] > bed.originY + bed.d + e || o.size()[2] > bed.h + e
     }
 
     fun update(id: Long, f: (PlacedObject) -> PlacedObject) {
@@ -191,26 +1189,88 @@ class AppState(app: Application) : AndroidViewModel(app) {
         objects[i] = f(objects[i]); markDirty()
     }
 
-    fun commitPlate() = persistPlate()
+    /** A move or an edit is finished: save it, and get the prime tower out of the way if something now sits on it. */
+    fun commitPlate() { settleTower(); persistPlate() }
 
-    fun delete(id: Long) { objects.removeAll { it.id == id }; if (selectedId == id) selectedId = null; persistPlate(); markDirty() }
+    fun delete(id: Long) {
+        val gone = objects.filter { it.id == id }.flatMap { it.sources }
+        objects.removeAll { it.id == id }
+        if (selectedId == id) { selectedId = null; layFlatMode = false; cutPlan = null }
+        persistPlate(); markDirty(); dropUnused(gone)
+    }
+
+    /**
+     * Every model on the plate is a private copy of the file the user picked. Once nothing on the plate uses a copy
+     * (copies of an object share one), it is only wasted space. The user's own file is never touched.
+     */
+    private fun dropUnused(paths: Collection<String>) {
+        val used = objects.flatMapTo(HashSet()) { it.sources }
+        for (path in paths) if (path !in used) File(path).let { if (it.parentFile == modelsDir) it.delete() }
+    }
 
     fun duplicate(id: Long) {
         val o = objects.firstOrNull { it.id == id } ?: return
-        objects.add(o.copy(id = nextId++)); arrange(); persistPlate(); markDirty()
+        place(o.copy(id = nextId++), near = o); selectedId = objects.last().id; persistPlate(); markDirty()
     }
 
-    fun clearPlate() { objects.clear(); selectedId = null; persistPlate(); markDirty() }
+    /**
+     * Adds an object at the free spot nearest to the middle of the plate (or to [near]), leaving everything else where
+     * the user put it. Only when there's no room left does the whole plate get re-arranged.
+     */
+    private fun place(o: PlacedObject, near: PlacedObject? = null) {
+        val gap = 6f
+        val s = o.size(); val hw = s[0] / 2; val hd = s[1] / 2
+        // footprint box centre relative to the object's position (differs once it is rotated)
+        val cx = (o.rb[0] + o.rb[3]) / 2; val cy = (o.rb[1] + o.rb[4]) / 2
+        val others = objects.map { it.footprint() } + listOfNotNull(tower?.footprint())
+        fun free(x: Float, y: Float): Boolean {
+            if (x - hw < bed.originX || y - hd < bed.originY || x + hw > bed.originX + bed.w || y + hd > bed.originY + bed.d) return false
+            return others.none { f -> x - hw < f[2] + gap && x + hw > f[0] - gap && y - hd < f[3] + gap && y + hd > f[1] - gap }
+        }
+        val nf = near?.footprint()
+        val mx = if (nf != null) (nf[0] + nf[2]) / 2 else bed.originX + bed.w / 2
+        val my = if (nf != null) (nf[1] + nf[3]) / 2 else bed.originY + bed.d / 2
+        var best: Pair<Float, Float>? = null; var bestD = Float.MAX_VALUE
+        val step = 4f
+        var y = bed.originY + hd
+        while (y <= bed.originY + bed.d - hd + 0.01f) {
+            var x = bed.originX + hw
+            while (x <= bed.originX + bed.w - hw + 0.01f) {
+                val d = (x - mx) * (x - mx) + (y - my) * (y - my)
+                if (d < bestD && free(x, y)) { bestD = d; best = x to y }
+                x += step
+            }
+            y += step
+        }
+        if (best == null && free(mx, my)) best = mx to my
+        val spot = best
+        if (spot != null) objects.add(o.copy(x = spot.first - cx, y = spot.second - cy))
+        else { objects.add(o); arrange() }
+    }
 
-    /** Simple shelf packing by footprint radius, centred on the bed. */
+    fun clearPlate() {
+        val gone = objects.flatMap { it.sources }
+        objects.clear(); selectedId = null; cutPlan = null; persistPlate(); markDirty(); dropUnused(gone)
+    }
+
+    /** After the bed changed: keep the layout, centred on the new bed; re-arrange only if something no longer fits. */
+    private fun refitPlate(old: Bed) {
+        if (objects.isEmpty() || old == bed) return
+        val dx = (bed.originX + bed.w / 2) - (old.originX + old.w / 2); val dy = (bed.originY + bed.d / 2) - (old.originY + old.d / 2)
+        for (i in objects.indices) objects[i] = objects[i].copy(x = objects[i].x + dx, y = objects[i].y + dy)
+        tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }
+        if (objects.any { isOutside(it) }) arrange() else { settleTower(); persistPlate() }
+    }
+
+    /** Shelf packing of the bounding-box footprints, biggest first, centred on the bed. */
     fun arrange() {
         if (objects.isEmpty()) return
         val gap = 6f
-        val items = objects.map { it to it.size().let { s -> sqrt(s[0] * s[0] + s[1] * s[1]) } }.sortedByDescending { it.second }
-        val placed = ArrayList<Triple<PlacedObject, Float, Float>>()
+        val items = objects.sortedByDescending { it.size().let { s -> s[0] * s[1] } }
+        val placed = ArrayList<Triple<PlacedObject, Float, Float>>() // object + centre of its footprint box
         var x = 0f; var y = 0f; var rowH = 0f; var maxW = 0f
-        for ((o, diag) in items) {
-            val s = o.size(); val w = max(s[0], diag * 0.75f); val d = max(s[1], diag * 0.75f)
+        for (o in items) {
+            val s = o.size(); val w = s[0]; val d = s[1]
             if (x > 0 && x + w > bed.w) { x = 0f; y += rowH + gap; rowH = 0f }
             placed.add(Triple(o, x + w / 2, y + d / 2))
             x += w + gap; rowH = max(rowH, d); maxW = max(maxW, x - gap)
@@ -219,80 +1279,868 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val ox = bed.originX + (bed.w - maxW) / 2; val oy = bed.originY + (bed.d - totalH) / 2
         for ((o, px, py) in placed) {
             val i = objects.indexOfFirst { it.id == o.id }
-            objects[i] = objects[i].copy(x = ox + px, y = oy + py)
+            // the footprint box centre is offset from the mesh centre once the object is rotated
+            val cx = (o.rb[0] + o.rb[3]) / 2; val cy = (o.rb[1] + o.rb[4]) / 2
+            objects[i] = objects[i].copy(x = ox + px - cx, y = oy + py - cy)
         }
-        persistPlate(); markDirty()
+        settleTower(); persistPlate(); markDirty()
     }
+
+    // ---------------- prime tower ----------------
+    private fun towerFits(t: Tower): Boolean {
+        val f = t.footprint(); val gap = 4f
+        if (f[0] < bed.originX || f[1] < bed.originY || f[2] > bed.originX + bed.w || f[3] > bed.originY + bed.d) return false
+        return objects.none { o -> val b = o.footprint(); f[0] < b[2] + gap && f[2] > b[0] - gap && f[1] < b[3] + gap && f[3] > b[1] - gap }
+    }
+
+    /** The tower where it is if nothing is in its way there, otherwise at the nearest spot that is clear. */
+    private fun cleared(t: Tower): Tower {
+        if (towerFits(t)) return t
+        var best: Tower? = null; var bestD = Float.MAX_VALUE
+        val step = 4f
+        var y = bed.originY + t.brim
+        while (y <= bed.originY + bed.d - t.d - t.brim + 0.01f) {
+            var x = bed.originX + t.brim
+            while (x <= bed.originX + bed.w - t.w - t.brim + 0.01f) {
+                val d = (x - t.x) * (x - t.x) + (y - t.y) * (y - t.y)
+                if (d < bestD) { val c = t.copy(x = x, y = y); if (towerFits(c)) { bestD = d; best = c } }
+                x += step
+            }
+            y += step
+        }
+        return best ?: t
+    }
+
+    private fun settleTower() {
+        val t = tower ?: return
+        val c = cleared(t)
+        if (c != t) { tower = c; saveTower() }
+    }
+
+    fun moveTower(dx: Float, dy: Float) { tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }; dirtySinceSlice = true }
+
+    private fun saveTower() { tower?.let { prefs.edit().putString("tower", "${it.x},${it.y}").apply() } }
+
+    /**
+     * Asks Orca what this plate needs besides the models: whether a prime tower is printed and how big, and the purge
+     * volumes between the filaments. Runs a moment after the last change, so dragging doesn't queue up requests.
+     */
+    private fun refreshPlateInfo() {
+        infoJob?.cancel()
+        if (slots.size < 2 || !coreReady || printerPreset.isEmpty()) { tower = null; flush = emptyList(); settingSlots = emptySet(); return }
+        infoJob = viewModelScope.launch {
+            delay(250)
+            val req = configJson().put("objects", JSONArray().apply {
+                for (o in objects) put(JSONObject().put("filaments", JSONArray(o.usedSlots().map { it.coerceIn(0, slots.size - 1) + 1 })).put("h", o.size()[2].toDouble()).apply {
+                    // settings of its own may send supports, a kind of line or a modifier's share of it to another filament
+                    if (o.settings.isNotEmpty()) put("config", JSONObject(o.settings))
+                    val scopes = o.ownScopes().drop(1).filter { it.isNotEmpty() }
+                    if (scopes.isNotEmpty()) put("scopes", JSONArray().apply { for (m in scopes) put(JSONObject(m)) })
+                })
+            })
+            val r = withContext(engine) { JSONObject(OrcaCore.plateInfo(req.toString())) }
+            if (!r.optBoolean("ok")) { tower = null; return@launch }
+            flush = r.optJSONArray("flush")?.let { a -> List(a.length()) { a.getDouble(it).toFloat() } } ?: emptyList()
+            settingSlots = r.optJSONArray("used")?.let { a -> (0 until a.length()).mapTo(HashSet()) { a.getInt(it) } } ?: emptySet()
+            val t = r.optJSONObject("tower")
+            if (t == null || !t.optBoolean("printed")) { tower = null; return@launch }
+            val w = t.getDouble("w").toFloat(); val d = t.getDouble("d").toFloat()
+            val brim = t.optDouble("brim", 0.0).toFloat().coerceAtLeast(0f); val h = t.optDouble("h", 0.0).toFloat()
+            val old = tower
+            if (old != null) {
+                // only the size follows the settings; the tower moves when it is dragged or something lands on it
+                tower = old.copy(w = w, d = d, brim = brim, h = h)
+            } else {
+                // first time: where it was last left, else the back-right corner; whichever it is, clear of the models
+                val saved = prefs.getString("tower", null)?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 2 }
+                val x = saved?.get(0) ?: (bed.originX + bed.w - w - brim - 10f)
+                val y = saved?.get(1) ?: (bed.originY + bed.d - d - brim - 10f)
+                tower = cleared(Tower(x, y, w, d, brim, h))
+            }
+        }
+    }
+
+    // ---------------- editing the selected object ----------------
+    private val selected: PlacedObject? get() = objects.firstOrNull { it.id == selectedId }
+
+    /** A new transform for an object, keeping its footprint centred where it was. */
+    private fun PlacedObject.retransformed(m: FloatArray): PlacedObject {
+        val n = withXf(m)
+        return n.copy(x = x + (rb[0] + rb[3]) / 2 - (n.rb[0] + n.rb[3]) / 2, y = y + (rb[1] + rb[4]) / 2 - (n.rb[1] + n.rb[4]) / 2)
+    }
+
+    /** Replaces the selected object's transform (used while a slider is being dragged). */
+    fun setTransform(id: Long, m: FloatArray) = update(id) { it.retransformed(m) }
+
+    /** Applies a transform in plate axes on top of what the selected object already has. */
+    fun transformSelected(world: FloatArray) { val id = selectedId ?: return; update(id) { it.retransformed(Mat3.mulRaw(world, it.xf)) }; commitPlate() }
+
+    fun rotateSelected(axis: Char, deg: Float) = transformSelected(axisRotation(axis, deg))
+
+    fun axisRotation(axis: Char, deg: Float) = when (axis) { 'x' -> Mat3.axisAngle(1f, 0f, 0f, deg); 'y' -> Mat3.axisAngle(0f, 1f, 0f, deg); else -> Mat3.axisAngle(0f, 0f, 1f, deg) }
+
+    fun resetRotation() { val id = selectedId ?: return; update(id) { it.retransformed(it.withoutRotation().xf) }; commitPlate() }
+    fun resetScale() { val id = selectedId ?: return; update(id) { it.retransformed(it.withoutScale().xf) }; commitPlate() }
+
+    /** Orca's auto-orientation (least support / best bed contact) for the selected object. */
+    fun autoOrient() = viewModelScope.launch {
+        val o = selected ?: return@launch
+        busy = "Finding the best orientation"
+        val r = withContext(engine) { OrcaCore.autoOrient(o.sources.joinToString("\n"), o.pick, o.xf) }
+        busy = null
+        if (r == null || r.size != 9) { toast = "Auto-orient didn't work for this model"; return@launch }
+        update(o.id) { it.retransformed(r) }; commitPlate()
+    }
+
+    fun setFilament(id: Long, slot: Int) { update(id) { it.copy(filament = slot.coerceIn(0, slots.size - 1)) }; persistPlate() }
+
+    /** The filament of one part of a model; -1 lets it print with the model's own again. */
+    fun setPartSlot(id: Long, part: Int, slot: Int) {
+        update(id) { o -> o.copy(partSlots = List(o.parts.size) { if (it == part) slot.coerceIn(-1, slots.size - 1) else o.partSlot(it) }) }
+        persistPlate()
+    }
+
+    /** The filament of one of the colours painted on a model ([index] into its paints); -1 prints those areas like the rest of their part. */
+    fun setPaintSlot(id: Long, index: Int, slot: Int) {
+        update(id) { o -> o.copy(paintSlots = List(o.paints.size) { if (it == index) slot.coerceIn(-1, slots.size - 1) else o.paintSlot(it) }) }
+        persistPlate()
+    }
+
+    fun setLayers(id: Long, recipe: LayerRecipe?) { update(id) { it.copy(layers = recipe) }; persistPlate() }
+
+    /** The layer heights Orca would give [o] with [recipe]: {profile:[z,h,…], layers, plainLayers, minHeight, maxHeight, layerHeight, height}. */
+    suspend fun layerProfile(o: PlacedObject, recipe: LayerRecipe): JSONObject = withContext(engine) {
+        JSONObject(OrcaCore.layerProfile(configJson().put("objects", JSONArray().put(objectJson(o.copy(layers = recipe)))).toString()))
+    }
+
+    /**
+     * Cuts the selected object with a plane square to [axis] (0 = X, 1 = Y, 2 = Z), [pos] mm up from its low side.
+     * The low part stays where it is; the other one is put down beside it, on its cut face when [flip] is on.
+     */
+    fun cutSelected(axis: Int, pos: Float, keepLow: Boolean, keepHigh: Boolean, flip: Boolean) = viewModelScope.launch {
+        val o = selected ?: return@launch
+        if (!keepLow && !keepHigh) { toast = "Keep at least one of the two parts"; return@launch }
+        busy = "Cutting ${o.name}"
+        try {
+            val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
+            val req = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick).put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } })
+                .put("axis", axis).put("pos", (o.rb[axis] + pos).toDouble()).put("out", prefix)
+            val r = withContext(engine) { JSONObject(OrcaCore.cutMesh(req.toString())) }
+            if (!r.optBoolean("ok")) { toast = r.optString("error", "The cut didn't work"); return@launch }
+            val sides = r.getJSONArray("parts")
+            val names = when (axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
+            val made = ArrayList<PlacedObject>()
+            for (i in 0 until sides.length()) {
+                val p = sides.getJSONObject(i); val low = p.getString("side") == "a"
+                val files = p.getJSONArray("paths").strings().map { File(it) }
+                if (if (low) !keepLow else !keepHigh) { files.forEach { it.delete() }; continue }
+                // every part of the model was cut on its own: each side keeps the parts it got a piece of, with their filaments
+                val from = p.getJSONArray("from").let { a -> List(a.length()) { a.getInt(it) } }
+                val m = withContext(engine) { loadModel(files) }
+                val name = if (keepLow && keepHigh) "${o.name} ${if (low) names.first else names.second}" else o.name
+                val parts = m.parts.mapIndexed { k, part -> part.copy(name = o.parts.getOrNull(from.getOrElse(k) { -1 })?.name ?: part.name) }
+                // The pieces keep the settings of the model and of its parts. Modifiers, cut-outs and height ranges
+                // have their place in the whole model, which neither piece is any more: those don't come along.
+                var n = PlacedObject(nextId++, name, files.map { it.absolutePath }, -1, m.mesh, o.x + p.getDouble("cx").toFloat(), o.y + p.getDouble("cy").toFloat(),
+                    filament = o.filament, layers = o.layers, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
+                    partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
+                    settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) })
+                // the upper part of a level cut has nothing flat under it until it is turned over
+                if (!low && axis == 2 && flip) n = n.withXf(Mat3.axisAngle(1f, 0f, 0f, 180f))
+                made.add(n)
+            }
+            if (made.isEmpty()) { toast = "The cut didn't leave anything to keep"; return@launch }
+            objects.removeAll { it.id == o.id }
+            // the first part stays in place; a second one would sit on or against it, so it goes to the nearest free spot
+            objects.add(made[0])
+            if (made.size > 1) place(made[1], near = made[0])
+            // the sheet steps aside so the parts can be seen; the first one stays selected for whatever comes next
+            selectedId = made[0].id; cutPlan = null; if (sheet == Sheet.Object) sheet = Sheet.None
+            settleTower(); persistPlate(); markDirty(); dropUnused(o.sources)
+        } catch (e: Exception) {
+            toast = "The cut didn't work"
+        } finally { busy = null }
+    }
+
+    // ---------------- what a model has of its own ----------------
+    private var ownKeyLists: Pair<List<String>, List<String>>? = null
+
+    /** The settings a model can be given of its own, or ([part]) one of its parts, modifiers and height ranges. */
+    suspend fun ownKeys(part: Boolean): List<String> {
+        val lists = ownKeyLists ?: withContext(engine) { JSONObject(OrcaCore.ownKeys()).let { it.optJSONArray("model").strings() to it.optJSONArray("part").strings() } }.also { ownKeyLists = it }
+        return if (part) lists.second else lists.first
+    }
+
+    /** The settings [o] has at [t], or null when it has no such part, modifier or range (any more). */
+    fun ownSettings(o: PlacedObject, t: OwnTarget): Map<String, String>? = when (t) {
+        OwnTarget.Model -> o.settings
+        is OwnTarget.Part -> if (t.index in o.parts.indices) o.settingsOf(t.index) else null
+        is OwnTarget.Extra -> o.extras.getOrNull(t.index)?.takeIf { it.isModifier }?.settings
+        is OwnTarget.Range -> o.ranges.getOrNull(t.index)?.settings
+    }
+
+    private fun PlacedObject.withOwn(t: OwnTarget, f: (Map<String, String>) -> Map<String, String>): PlacedObject = when (t) {
+        OwnTarget.Model -> copy(settings = f(settings))
+        is OwnTarget.Part -> if (t.index !in parts.indices) this else copy(partSettings = List(parts.size) { if (it == t.index) f(settingsOf(it)) else settingsOf(it) })
+        is OwnTarget.Extra -> copy(extras = extras.mapIndexed { i, e -> if (i == t.index && e.isModifier) e.copy(settings = f(e.settings)) else e })
+        is OwnTarget.Range -> copy(ranges = ranges.mapIndexed { i, r -> if (i == t.index) r.copy(settings = f(r.settings)) else r })
+    }
+
+    /** Gives a model, or one of its parts, modifiers or height ranges, a setting of its own; null takes it away again. */
+    fun setOwn(id: Long, t: OwnTarget, key: String, value: String?) {
+        update(id) { o -> o.withOwn(t) { m -> if (value == null) m - key else m + (key to value) } }
+        persistPlate()
+    }
+
+    /** Takes away every setting a model has at [t]: it prints there like the rest again. */
+    fun clearOwn(id: Long, t: OwnTarget) { update(id) { o -> o.withOwn(t) { emptyMap() } }; persistPlate() }
+
+    /** Whether a modifier, a cut-out or a support shape of a model is used. */
+    fun setExtraOn(id: Long, index: Int, on: Boolean) {
+        update(id) { o -> o.copy(extras = o.extras.mapIndexed { i, e -> if (i == index) e.copy(on = on) else e }) }
+        persistPlate()
+    }
+
+    /**
+     * One more height range for a model, above the ones it has, as far up as it goes or [HeightRange]s of 5 mm. Returns
+     * its place in the list, or -1 when the model is covered to its top.
+     */
+    fun addRange(id: Long): Int {
+        val o = objects.firstOrNull { it.id == id } ?: return -1
+        val top = o.size()[2]
+        val from = o.ranges.maxOfOrNull { it.to }?.coerceAtLeast(0f) ?: 0f
+        if (from >= top - 0.05f) return -1
+        val to = if (top - from <= 7.5f) top else from + 5f
+        update(id) { it.copy(ranges = (it.ranges + HeightRange(from, to)).sortedBy { r -> r.from }) }
+        persistPlate()
+        return objects.firstOrNull { it.id == id }?.ranges?.indexOfFirst { it.from == from && it.to == to } ?: -1
+    }
+
+    /** Moves the ends of a height range. Returns where it sits in the list afterwards: the ranges stay in order, bottom up. */
+    fun setRange(id: Long, index: Int, from: Float, to: Float): Int {
+        val o = objects.firstOrNull { it.id == id } ?: return index
+        val r = o.ranges.getOrNull(index) ?: return index
+        val lo = from.coerceAtLeast(0f); val hi = to.coerceAtLeast(lo + 0.05f)
+        val moved = r.copy(from = lo, to = hi)
+        update(id) { it.copy(ranges = (it.ranges.filterIndexed { i, _ -> i != index } + moved).sortedBy { x -> x.from }) }
+        persistPlate()
+        // by what it is, not by which object it is: a move that changes nothing leaves the list as it was
+        return objects.firstOrNull { it.id == id }?.ranges?.indexOfFirst { it == moved }?.takeIf { it >= 0 } ?: index
+    }
+
+    fun removeRange(id: Long, index: Int) { update(id) { it.copy(ranges = it.ranges.filterIndexed { i, _ -> i != index }) }; persistPlate() }
+
+    /** Opens the sheet of the selected model's own settings, at [at]. */
+    fun openModelSettings(at: OwnTarget = OwnTarget.Model) { ownStart = at; sheet = Sheet.ModelSettings }
+
+    // ---------------- shapes made in the app ----------------
+    /**
+     * Adds a "box", a "cylinder" or a "sphere" ([form]) to a model as a "modifier", a "negative" part (a cut-out), a
+     * support "blocker" or "enforcer" ([kind]). It starts in the middle of the model, square to the plate: half as
+     * wide as the model and as tall as it, or for a sphere half its smallest side. Returns its place among the
+     * model's extras, or -1.
+     */
+    fun addShape(id: Long, kind: String, form: String): Int {
+        val o = objects.firstOrNull { it.id == id } ?: return -1
+        val what = when (kind) { "modifier" -> "Modifier"; "negative" -> "Cut-out"; "blocker" -> "Support blocker"; else -> "Support enforcer" }
+        val taken = o.extras.mapTo(HashSet()) { it.name }
+        val name = generateSequence(1) { it + 1 }.map { if (it == 1) what else "$what $it" }.first { it !in taken }
+        val shape = MadeShape.squareToPlate(form, o.xf, MadeShape.startSize(form, o.size()), floatArrayOf((o.rb[0] + o.rb[3]) / 2, (o.rb[1] + o.rb[4]) / 2, (o.rb[2] + o.rb[5]) / 2))
+        update(id) { it.copy(extras = it.extras + ModelExtra(name, kind, 0, shape = shape)) }
+        persistPlate()
+        return o.extras.size
+    }
+
+    /** The made shape at [index] of a model's extras, or null when that is none (any more). */
+    fun shapeOf(o: PlacedObject, index: Int): MadeShape? = o.extras.getOrNull(index)?.shape
+
+    /** Gives the made shape at [index] another size, place or form. Not saved until [commitPlate]: a slider calls this as it moves. */
+    fun setShape(id: Long, index: Int, shape: MadeShape) = update(id) { o -> o.copy(extras = o.extras.mapIndexed { i, e -> if (i == index && e.made) e.copy(shape = shape) else e }) }
+
+    /** Takes a made shape away from its model, with the settings it had as a modifier. */
+    fun removeShape(id: Long, index: Int) {
+        update(id) { o -> if (o.extras.getOrNull(index)?.made == true) o.copy(extras = o.extras.filterIndexed { i, _ -> i != index }) else o }
+        persistPlate()
+    }
+
+    /** Opens the sheet that sizes and places the made shape at [index] of the selected model's extras, on [tab]. */
+    fun openShape(index: Int, tab: ShapeTab = ShapeTab.Size) { shapeIndex = index; shapeTab = tab; sheet = Sheet.Shape }
+
+    private var cameraBefore: FloatArray? = null
+
+    /**
+     * Where the camera stands while a shape is worked on: close on its model ([box], in the viewer's coordinates),
+     * with room for the sheet that covers half the view. Null says that is over: it goes back to where it stood.
+     */
+    fun shapeCamera(box: FloatArray?) {
+        if (box == null) cameraBefore?.let { camera.restore(it); cameraBefore = null }
+        else if (cameraBefore == null) { cameraBefore = camera.save(); camera.frame(box, 1.7f) }
+    }
+
+    // ---------------- painting on the selected object ----------------
+    /** The two buffers the engine draws the painted model into by turns, and which of them is on screen. Engine thread only. */
+    private var paintBuffers = arrayOfNulls<LiveMesh>(2)
+    private var paintFront = 0
+    /** One request to the engine. Points of a brush stroke ([stroke]) that pile up while it is busy are sent in one piece. */
+    private class PaintBatch(val op: JSONObject, var rays: FloatArray?, val stroke: Boolean, var end: Boolean)
+    private val paintQueue = ArrayDeque<PaintBatch>()
+    private var paintJob: Job? = null
+    private var paintCamera: FloatArray? = null
+    private var lastPaintKind: PaintKind? = null
+    /** The brush and the fill stay as they were set from one model to the next: brush radius (mm) and fill angle. */
+    private var lastPaintTool = floatArrayOf(2f, 30f)
+
+    /** Opens the paint screen on a model, on [kind] or on the kind painted last. */
+    fun startPaint(id: Long, kind: PaintKind? = null) = viewModelScope.launch {
+        val o = objects.firstOrNull { it.id == id } ?: return@launch
+        if (paint != null || busy != null) return@launch
+        if (!coreReady) { toast = coreStatus; return@launch }
+        if (o.mesh.triangleCount > PAINT_MAX_TRIANGLES) {
+            toast = "%,d triangles are more than a phone can paint on. Simplify the model first.".format(o.mesh.triangleCount); return@launch
+        }
+        busy = "Getting ${o.name} ready to paint"
+        try {
+            val r = withContext(engine) { JSONObject(OrcaCore.paintOpen(objectJson(o).put("filaments", slots.size).toString())) }
+            if (!r.optBoolean("ok")) { toast = r.optString("error").ifEmpty { "This model can't be painted" }; return@launch }
+            // a colour to start with that shows: the first filament the model doesn't already print with
+            val colour = (slots.indices.firstOrNull { it != o.filament } ?: 0) + 1
+            val p = PaintSession(id, kind ?: lastPaintKind ?: if (slots.size > 1) PaintKind.Colour else PaintKind.Supports, colour)
+            p.radius = lastPaintTool[0]; p.angle = lastPaintTool[1]
+            sheet = Sheet.None; layFlatMode = false; cutPlan = null; towerSelected = false; selectedId = id
+            paintBuffers = arrayOfNulls(2); paintFront = 0; paintQueue.clear()
+            paintCamera = camera.save()
+            val f = o.footprint()
+            camera.frame(floatArrayOf(f[0] - bed.originX, f[1] - bed.originY, 0f, f[2] - bed.originX, f[3] - bed.originY, o.size()[2]))
+            paint = p
+            paintEdit("show")
+        } finally { busy = null }
+    }
+
+    private fun paintOp(p: PaintSession, op: String) = JSONObject().put("op", op).put("kind", p.kind.ordinal)
+        // filling a colour stops where another colour begins; the other kinds fill by the shape alone
+        .put("tool", when { p.tool == PaintTool.Brush -> 0; p.kind == PaintKind.Colour -> 2; else -> 1 })
+        .put("state", p.mark).put("radius", p.radius.toDouble()).put("angle", p.angle.toDouble())
+
+    /** On the engine thread: one step of painting, with the result drawn into the buffer that isn't on screen. */
+    private fun paintCall(op: JSONObject, rays: FloatArray?): Pair<JSONObject, LiveMesh?> {
+        val i = 1 - paintFront
+        var target = paintBuffers[i] ?: LiveMesh(1 shl 20).also { paintBuffers[i] = it }
+        fun run(request: String, points: FloatArray?): JSONObject = synchronized(target) {
+            JSONObject(OrcaCore.paintApply(request, points, target.data)).also { if (it.has("floats")) { target.floats = it.getInt("floats"); target.version++ } }
+        }
+        var r = run(op.toString(), rays)
+        val need = r.optLong("need", 0L)
+        if (r.optBoolean("ok") && need > 0L) {
+            // the painted model has outgrown the buffer: a roomier one, and the same picture again
+            if (need > 400L * 1024 * 1024) return JSONObject().put("ok", false).put("error", "This model has become too detailed to paint on further") to null
+            target = LiveMesh((need + need / 2).toInt()); paintBuffers[i] = target
+            r = run(JSONObject().put("op", "show").put("kind", r.optInt("kind")).toString(), null)
+        }
+        if (!r.has("floats")) return r to null
+        paintFront = i
+        return r to target
+    }
+
+    private fun paintSend(b: PaintBatch) {
+        val p = paint ?: return
+        val last = paintQueue.lastOrNull()
+        if (b.stroke && last != null && last.stroke && !last.end) { last.rays = (last.rays ?: FloatArray(0)) + (b.rays ?: FloatArray(0)); last.end = b.end }
+        else paintQueue.addLast(b)
+        if (paintJob?.isActive == true) return
+        paintJob = viewModelScope.launch {
+            while (paint === p) {
+                val next = paintQueue.removeFirstOrNull() ?: break
+                if (next.stroke) next.op.put("end", next.end)
+                val (r, mesh) = withContext(engine) { paintCall(next.op, next.rays) }
+                if (paint !== p) break
+                if (!r.optBoolean("ok")) { toast = r.optString("error").ifEmpty { "Painting didn't work" }; continue }
+                p.undo = r.optInt("undo"); p.redo = r.optInt("redo"); p.changed = r.optBoolean("changed"); p.triangles = r.optInt("triangles")
+                r.optJSONArray("has")?.let { a -> p.has = List(PaintKind.entries.size) { a.optBoolean(it) } }
+                // going back a step can land in another kind of paint: the screen follows it there
+                if (next.op.optString("op").let { it == "undo" || it == "redo" }) PaintKind.entries.getOrNull(r.optInt("kind", -1))?.let { p.kind = it }
+                if (mesh != null) { p.mesh = mesh; p.frame++ }
+            }
+        }
+    }
+
+    /** The brush went along [rays] (origin and direction per point, in the coordinates of the model's mesh); [end]: the finger lifted. */
+    fun paintStroke(rays: FloatArray, end: Boolean) { val p = paint ?: return; paintSend(PaintBatch(paintOp(p, "stroke"), rays, true, end)) }
+
+    /** A tap with the fill tool, [ray] as in [paintStroke]. */
+    fun paintFill(ray: FloatArray) { val p = paint ?: return; paintSend(PaintBatch(paintOp(p, "stroke"), ray, false, true)) }
+
+    /** "undo", "redo", "clear" (everything of the kind on screen comes off) or "show" (only redraws). */
+    fun paintEdit(op: String) { val p = paint ?: return; paintSend(PaintBatch(paintOp(p, op), null, false, true)) }
+
+    /** Every face that hangs over at less than [angle] degrees from level gets what the brush leaves. */
+    fun paintOverhangs(angle: Float) { val p = paint ?: return; paintSend(PaintBatch(paintOp(p, "overhangs").put("angle", angle.toDouble()), null, false, true)) }
+
+    fun setPaintKind(kind: PaintKind) {
+        val p = paint ?: return
+        if (p.kind == kind) return
+        p.kind = kind; lastPaintKind = kind
+        paintEdit("show")
+    }
+
+    /**
+     * Leaves the paint screen. With [save], what was painted goes into a paint file of the model's own and the plate
+     * shows the model with it; the files the model came from are never changed.
+     */
+    fun finishPaint(save: Boolean) = viewModelScope.launch {
+        val p = paint ?: return@launch
+        // a second tap on Done while the first is still saving must not save twice
+        if (paintLeaving) return@launch
+        paintLeaving = true
+        try { leavePaint(p, save) } finally { paintLeaving = false }
+    }
+
+    private var paintLeaving = false
+
+    private suspend fun leavePaint(p: PaintSession, save: Boolean) {
+        paintJob?.join()
+        val o = objects.firstOrNull { it.id == p.objectId }
+        lastPaintKind = p.kind; lastPaintTool = floatArrayOf(p.radius, p.angle)
+        if (save && p.changed && o != null) {
+            busy = "Saving what you painted"
+            try {
+                val file = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}$PAINT_EXT")
+                val r = withContext(engine) { JSONObject(OrcaCore.paintSave(file.absolutePath)) }
+                if (!r.optBoolean("ok")) { toast = r.optString("error").ifEmpty { "Couldn't save what was painted" }; return }
+                val before = o.sources.filter { it.endsWith(PAINT_EXT) }
+                val sources = o.sources.filterNot { it.endsWith(PAINT_EXT) } + file.absolutePath
+                val m = withContext(engine) { loadModel(sources.map { File(it) }, o.pick) }
+                // in a paint file a colour's number is the slot it was painted with
+                update(o.id) {
+                    it.copy(sources = sources, mesh = m.mesh, paints = m.paints, paintSlots = m.paints.map { k -> (k - 1).takeIf { slot -> slot in slots.indices } ?: -1 },
+                        marks = m.marks, rb = m.mesh.rotatedBounds(it.xf))
+                }
+                persistPlate(); dropUnused(before)
+                paintFollowUp(r)
+            } catch (e: Exception) {
+                toast = "Couldn't save what was painted"; return
+            } finally { busy = null }
+        }
+        paint = null; paintQueue.clear()
+        paintCamera?.let { camera.restore(it) }; paintCamera = null
+        withContext(engine) { paintBuffers = arrayOfNulls(2); OrcaCore.paintClose() }
+    }
+
+    /** Paint only prints when the setting it belongs to lets it: that is switched on here, and said. */
+    private suspend fun paintFollowUp(saved: JSONObject) {
+        val preset = runCatching { presetOptions("print") }.getOrNull() ?: return
+        val edits = overrides["print"]!!
+        fun value(key: String) = edits[key] ?: preset.optString(key)
+        val notes = ArrayList<String>()
+        if (saved.optBoolean("enforcers") && value("enable_support") != "1") {
+            setOverride("print", "support_type", if (value("support_type").startsWith("tree")) "tree(manual)" else "normal(manual)")
+            setOverride("print", "enable_support", "1")
+            notes += "Supports are now on, only where you painted them."
+        }
+        if (saved.optBoolean("fuzzy") && value("fuzzy_skin").let { it == "disabled_fuzzy" || it.isEmpty() }) {
+            setOverride("print", "fuzzy_skin", "none")
+            notes += "Fuzzy skin is now on for the painted areas."
+        }
+        if (notes.isNotEmpty()) toast = notes.joinToString(" ") + " Process has the settings."
+    }
+
+    // ---------------- engine requests ----------------
+    /** Printer, process, filament slots and every edit: the part of a request that decides the settings. */
+    private fun configJson(): JSONObject = JSONObject()
+        .put("printer", printerPreset).put("process", processPreset)
+        .put("filaments", JSONArray().apply {
+            for (f in slots) put(JSONObject().put("preset", f.preset).put("color", colorHex(f.color)).put("overrides", JSONObject(f.overrides.toMap())))
+        })
+        .put("overrides", JSONObject().apply { for ((k, m) in overrides.fixed) put(k, JSONObject(m.toMap())) })
+        .put("flushEdits", flushEditsJson())
+
+    /** [[from, to, mm³], …] for the pairs of slots that exist. */
+    private fun flushEditsJson() = JSONArray().apply {
+        for ((k, v) in flushEdits) {
+            val from = k / MAX_SLOTS; val to = k % MAX_SLOTS
+            if (from < slots.size && to < slots.size) put(JSONArray().put(from).put(to).put(v.toDouble()))
+        }
+    }
+
+    /**
+     * One object as the engine takes it, which is also how the plate is saved. Slots go out 1-based, 0 standing for
+     * "the model's own filament" (a part) or "not painted" (a painted colour); `names` is only read back by the app.
+     */
+    private fun objectJson(o: PlacedObject) = JSONObject().put("name", o.name).put("path", o.sources.first())
+        .put("x", o.x.toDouble()).put("y", o.y.toDouble())
+        .put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } })
+        .put("filament", o.filament.coerceIn(0, slots.size - 1) + 1)
+        .apply {
+            fun out(slot: Int) = if (slot in slots.indices) slot + 1 else 0
+            if (o.sources.size > 1) put("paths", JSONArray(o.sources))
+            if (o.pick >= 0) put("object", o.pick)
+            if (o.parts.size > 1) {
+                put("parts", JSONArray().apply { for (i in o.parts.indices) put(out(o.partSlot(i))) })
+                put("names", JSONArray(o.parts.map { it.name }))
+            }
+            // indexed by the file's filament number, so a colour the file doesn't use is a 0 in between
+            if (o.paints.isNotEmpty()) put("paint", JSONArray().apply { for (k in 1..o.paints.max()) put(out(o.paintSlot(o.paints.indexOf(k)))) })
+            o.layers?.let { put("layers", JSONObject().put("quality", it.quality.toDouble()).put("smooth", it.smooth).put("radius", it.radius).put("keepMin", it.keepMin)) }
+            // what the model has of its own
+            if (o.settings.isNotEmpty()) put("config", JSONObject(o.settings))
+            if (o.partSettings.any { it.isNotEmpty() }) put("partConfig", JSONArray().apply { for (i in o.parts.indices) put(JSONObject(o.settingsOf(i))) })
+            // the volumes its files bring are told apart by their place in the files; the shapes made here are sent whole
+            if (o.extras.any { !it.made }) put("extras", JSONArray().apply { for (e in o.extras) if (!e.made) put(JSONObject().put("use", e.on).put("config", JSONObject(e.settings))) })
+            if (o.extras.any { it.made }) put("shapes", JSONArray().apply {
+                for (e in o.extras) e.shape?.let { sh ->
+                    put(JSONObject().put("kind", e.kind).put("form", sh.form).put("name", e.name).put("use", e.on)
+                        .put("m", JSONArray().apply { sh.m.forEach { put(it.toDouble()) } })
+                        .put("at", JSONArray().put(sh.x.toDouble()).put(sh.y.toDouble()).put(sh.z.toDouble()))
+                        .put("config", JSONObject(e.settings)))
+                }
+            })
+            if (o.ranges.isNotEmpty()) put("ranges", JSONArray().apply { for (r in o.ranges) put(JSONObject().put("from", r.from.toDouble()).put("to", r.to.toDouble()).put("config", JSONObject(r.settings))) })
+        }
 
     private fun persistPlate() {
         val a = JSONArray()
-        for (o in objects) a.put(JSONObject().put("name", o.name).put("path", o.sourcePath).put("x", o.x).put("y", o.y).put("rotZ", o.rotZ).put("scale", o.scale))
+        for (o in objects) a.put(objectJson(o))
         prefs.edit().putString("plate", a.toString()).apply()
+        saveTower()
     }
 
     private suspend fun restorePlate() {
         val a = JSONArray(prefs.getString("plate", "[]"))
+        val whole = HashMap<String, List<Loaded?>>()
         for (i in 0 until a.length()) {
-            val o = a.getJSONObject(i); val f = File(o.getString("path"))
-            if (!f.exists()) continue
-            val mesh = withContext(Dispatchers.Default) { normalize(Mesh.loadStl(f)) }
-            objects.add(PlacedObject(nextId++, o.getString("name"), f.absolutePath, mesh, o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), o.getDouble("rotZ").toFloat(), o.getDouble("scale").toFloat()))
+            val o = a.getJSONObject(i)
+            // a model whose paint file went missing still comes back, unpainted
+            val files = (o.optJSONArray("paths")?.strings()?.takeIf { it.isNotEmpty() } ?: listOf(o.getString("path"))).map { File(it) }
+                .filter { it.exists() || !it.name.endsWith(PAINT_EXT) }
+            if (files.isEmpty() || files.any { !it.exists() }) continue
+            val pick = o.optInt("object", -1)
+            val m = try {
+                // several models out of one file: the file is read once for all of them
+                if (pick >= 0 && files.size == 1) whole.getOrPut(files[0].absolutePath) { withContext(engine) { loadModels(files, -2).models } }.getOrNull(pick) ?: continue
+                else withContext(engine) { loadModel(files, pick) }
+            } catch (e: Exception) { continue }
+            fun matrix(key: String) = o.optJSONArray(key)?.let { r -> if (r.length() == 9) FloatArray(9) { r.getDouble(it).toFloat() } else null }
+            // plates saved before objects could be stretched kept a rotation and one scale factor
+            val xf = matrix("xf") ?: matrix("rot")?.let { r -> Mat3.mulRaw(r, o.optDouble("scale", 1.0).toFloat().let { k -> Mat3.scale(k, k, k) }) } ?: Mat3.IDENTITY
+            val layers = o.optJSONObject("layers")?.let { LayerRecipe(it.optDouble("quality", 0.5).toFloat(), it.optBoolean("smooth", true), it.optInt("radius", 5), it.optBoolean("keepMin", false)) }
+            fun slot(saved: Int) = (saved - 1).takeIf { it in slots.indices } ?: -1
+            val names = o.optJSONArray("names").strings()
+            val parts = if (names.size == m.parts.size) m.parts.mapIndexed { k, p -> p.copy(name = names[k]) } else m.parts
+            val partSlots = o.optJSONArray("parts")?.let { p -> List(parts.size) { k -> slot(p.optInt(k, 0)) } } ?: emptyList()
+            val paintSlots = o.optJSONArray("paint")?.let { p -> m.paints.map { k -> slot(p.optInt(k - 1, 0)) } } ?: emptyList()
+            // What the model has of its own is what the plate was saved with, not what its file says. The volumes that
+            // aren't printed are the file's; which of them are used is the plate's. A plate saved before the app knew
+            // of them printed without the modifiers and with the others: it comes back like that, each modifier
+            // switched off with the settings its file gives it, ready to be switched on.
+            fun map(j: JSONObject?): Map<String, String> = j?.let { c -> c.keys().asSequence().associateWith { c.optString(it) } } ?: emptyMap()
+            val savedExtras = o.optJSONArray("extras")
+            val extras = m.extras.mapIndexed { k, e ->
+                val saved = savedExtras?.optJSONObject(k)
+                if (saved == null) e.copy(on = !e.isModifier) else e.copy(on = saved.optBoolean("use"), settings = map(saved.optJSONObject("config")))
+            }
+            val shapes = o.optJSONArray("shapes")?.let { a ->
+                (0 until a.length()).mapNotNull { k ->
+                    val sh = a.optJSONObject(k) ?: return@mapNotNull null
+                    val to = sh.optJSONArray("m")?.takeIf { it.length() == 9 } ?: return@mapNotNull null
+                    val at = sh.optJSONArray("at")?.takeIf { it.length() == 3 } ?: return@mapNotNull null
+                    ModelExtra(sh.optString("name"), sh.optString("kind", "modifier"), 0, sh.optBoolean("use", true), map(sh.optJSONObject("config")),
+                        MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat()))
+                }
+            } ?: emptyList()
+            val partSettings = o.optJSONArray("partConfig")?.let { a -> List(parts.size) { k -> map(a.optJSONObject(k)) } } ?: emptyList()
+            val ranges = o.optJSONArray("ranges")?.let { a -> (0 until a.length()).mapNotNull { k -> a.optJSONObject(k)?.let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("config"))) } } } ?: emptyList()
+            objects.add(PlacedObject(nextId++, o.getString("name"), files.map { it.absolutePath }, pick, m.mesh, o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), xf,
+                (o.optInt("filament", 1) - 1).coerceIn(0, slots.size - 1), layers, parts, partSlots, m.paints, paintSlots, marks = m.marks,
+                settings = map(o.optJSONObject("config")), partSettings = partSettings, extras = extras + shapes, extraMesh = m.extraMesh, ranges = ranges))
         }
+        // copies left behind by objects that are no longer on the plate (imports wait for this, so none is in flight)
+        dropUnused(modelsDir.listFiles()?.map { it.absolutePath } ?: emptyList())
     }
 
     // ---------------- slicing ----------------
     fun slice() = viewModelScope.launch {
         if (objects.isEmpty()) { toast = "Add a model first"; return@launch }
         if (!coreReady) { toast = coreStatus; return@launch }
-        slicing = true; sliceProgress = 0; sliceMessage = "Preparing"; sliceWarnings.clear()
-        val base = objects.first().name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)
-        val out = File(outDir, "$base.gcode")
-        val req = JSONObject()
-            .put("printer", printerPreset).put("filament", filamentPreset).put("process", processPreset)
-            .put("overrides", JSONObject().apply { for ((k, m) in overrides) put(k, JSONObject(m.toMap())) })
-            .put("output", out.absolutePath)
-            .put("objects", JSONArray().apply {
-                for (o in objects) put(JSONObject().put("path", o.sourcePath).put("name", o.name).put("x", o.x).put("y", o.y).put("rotZ", o.rotZ).put("scale", o.scale))
-            })
-        val res = withContext(Dispatchers.IO) {
+        if (busyElsewhere()) return@launch
+        infoJob?.join()
+        settleTower()
+        // Printers take plain file names. A model named in another script would come out as underscores only: the
+        // file it was opened from names the G-code then.
+        fun plain(s: String) = s.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40).takeIf { n -> n.any { it.isLetterOrDigit() } }
+        val first = objects.first()
+        val base = plain(first.name) ?: first.sources.firstOrNull()?.let { plain(File(it).nameWithoutExtension.substringAfter('_')) } ?: "plate"
+        val req = configJson().put("mixTemps", mixTemps).put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) })
+        tower?.let { req.put("tower", JSONObject().put("x", it.x.toDouble()).put("y", it.y.toDouble())) }
+        runSlice(req, if (objects.size == 1) "$base.gcode" else "${base}_and_${objects.size - 1}_more.gcode", null)
+    }
+
+    /** A calibration test being sliced: enough to note down what its result will be worked out from. */
+    private class CalibJob(val test: CalibTest, val values: CalibValues, val slot: Int, val facts: CalibFacts)
+
+    /**
+     * Slices a calibration test for the filament in [slot]. The plate is left as it is: the test is a print of its own,
+     * made from the settings in use plus what the test changes for itself.
+     */
+    fun sliceCalibration(test: CalibTest, v: CalibValues, slot: Int, facts: CalibFacts) = viewModelScope.launch {
+        if (!coreReady) { toast = coreStatus; return@launch }
+        if (slot !in slots.indices || Calib.problem(test, v) != null) return@launch
+        if (busyElsewhere()) return@launch
+        infoJob?.join()
+        // the progress is shown on the screen under the sheet
+        sheet = Sheet.None
+        val req = configJson().put("mixTemps", mixTemps).put("calib", Calib.request(test, v, slot))
+        runSlice(req, Calib.fileName(test, v), CalibJob(test, v, slot, facts))
+    }
+
+    /** One slice from the request to the preview: the plate's, or that of a calibration test ([calib]). */
+    private suspend fun runSlice(req: JSONObject, name: String, calib: CalibJob?) {
+        slicing = true; sliceProgress = 0; sliceMessage = "Preparing"
+        sliceStopping = false; sliceStoppable = true
+        // The G-code is made beside the one in use and takes its place once it is whole: a slice that fails or is
+        // stopped leaves the last result as it was, still there to preview and to print.
+        val fresh = File(outDir, "new").apply { deleteRecursively(); mkdirs() }
+        val made = File(fresh, name)
+        val out = File(outDir, name)
+        req.put("output", made.absolutePath)
+        val colors = slots.map { it.color }
+        // the slice goes on with the screen off or another app in front, and says so in the notifications
+        val app = getApplication<Application>()
+        noteJob("slice", out.name)
+        Work.begin(app, "Slicing ${out.name}", "Preparing") { sliceStopping = true; OrcaCore.cancel() }
+        val res = withContext(engine) {
             JSONObject(OrcaCore.slice(req.toString(), object : OrcaCore.Progress {
                 override fun onProgress(percent: Int, message: String) {
+                    Work.update(message, percent / 100f)
                     viewModelScope.launch(Dispatchers.Main) { sliceProgress = percent; sliceMessage = message }
                 }
             }))
         }
         if (!res.optBoolean("ok")) {
             slicing = false
-            toast = res.optString("error", "Slicing failed")
-            return@launch
+            jobOver()
+            fresh.deleteRecursively()
+            val message = res.optString("error", "Slicing failed")
+            val kind = res.optString("kind")
+            if (kind.isEmpty() && message == "Slicing cancelled") Work.end(app)
+            else Work.end(app, "Orca couldn't slice ${out.name}", message.lineSequence().firstOrNull().orEmpty())
+            // Why Orca wouldn't slice comes with an explanation, and often a way out: that gets a dialog, and where
+            // the app has the way out (the desktop names a Preferences entry instead) the dialog offers it. Only
+            // a slice the user stopped needs no more than a word.
+            if (kind.isEmpty() && message == "Slicing cancelled") toast = message
+            // a test that can't be made is a matter of its values: back to the page that has them
+            else if (calib != null) { sliceProblem = SliceProblem(message, "failed", "Orca can't make this test"); calibPage = calib.test.id; sheet = Sheet.Calibration }
+            else sliceProblem = SliceProblem(message.substringBefore("If you still want to print, you can enable the option in Preferences").trim(), kind.ifEmpty { "failed" })
+            return
         }
+        sliceMessage = "Loading preview"; sliceStoppable = false
+        Work.update("Loading the preview", null, stoppable = false)
+        val (tp, st) = try { withContext(Dispatchers.Default) { Gcode.parse(made, palette = colors) } }
+            catch (e: Throwable) { Work.end(app); jobOver(); slicing = false; fresh.deleteRecursively(); throw e }
+        // one result at a time: the one before only wastes cache space from here on
+        outDir.listFiles()?.forEach { if (it != fresh) it.deleteRecursively() }
+        if (!made.renameTo(out)) { made.copyTo(out, overwrite = true); made.delete() }
+        fresh.deleteRecursively()
+        sliceWarnings.clear(); sendStatus = null
         res.optJSONArray("warnings")?.strings()?.let { sliceWarnings.addAll(it) }
-        sliceMessage = "Loading preview"
-        val (tp, st) = withContext(Dispatchers.Default) { Gcode.parse(out) }
         gcodeFile = out; toolpaths = tp
         stats = st.copy(
             printTime = res.optString("printTime").ifEmpty { st.printTime },
             filamentGrams = res.optString("filamentGrams").ifEmpty { st.filamentGrams },
         )
-        slicing = false; dirtySinceSlice = false
-        screen = Screen.Preview
+        usage = res.optJSONArray("filaments")?.let { a ->
+            (0 until a.length()).map { i -> a.getJSONObject(i).let { u -> FilamentUse(i, u.optDouble("g", 0.0), u.optDouble("m", 0.0), u.optDouble("mm3", 0.0), u.optDouble("tower", 0.0), u.optDouble("flush", 0.0)) } }
+        } ?: emptyList()
+        toolChanges = res.optInt("toolChanges", 0)
+        colorByFilament = usage.count { it.used } > 1
+        // the tower as it was really built, so the plate shows what the print will look like
+        if (calib == null) res.optJSONObject("tower")?.let { t ->
+            tower = tower?.copy(w = t.optDouble("w").toFloat(), d = t.optDouble("d").toFloat(), brim = t.optDouble("brim", 0.0).toFloat().coerceAtLeast(0f))
+        }
+        calib?.let { job ->
+            val rec = Calib.Record(job.values, job.slot, slots.getOrNull(job.slot)?.preset.orEmpty(), job.facts.type, job.facts.flow,
+                res.optDouble("calibHeight", 0.0).takeIf { it > 0 } ?: Calib.height(job.test, job.values, job.facts), if (job.test == CalibTest.Pa) job.facts.layer else 0.0)
+            calibRecords[job.test.id] = rec
+            prefs.edit().putString("calib_${job.test.id}", rec.toJson().toString()).apply()
+        }
+        slicing = false; dirtySinceSlice = false; calibSliced = calib?.test?.id
+        showPreview()
+        jobOver()
+        Work.end(app, "${out.name} is sliced",
+            listOfNotNull(stats?.printTime?.takeIf { it.isNotBlank() }, stats?.filamentGrams?.takeIf { it.isNotBlank() }?.let { "$it g" }).joinToString(" · ").ifEmpty { "Ready to print" })
     }
 
-    fun cancelSlice() { OrcaCore.cancel() }
+    // ---------------- calibration ----------------
+    /** Opens the calibration tests, for the filament the filament sheet was last on. */
+    fun openCalibration() { calibPage = null; calibSlot = activeSlot.coerceIn(0, slots.size - 1); sheet = Sheet.Calibration }
 
-    fun send(startPrint: Boolean) = viewModelScope.launch {
+    /** What a test for the filament in [slot] would start from, or null when the engine can't say. */
+    suspend fun calibFacts(slot: Int): CalibFacts? {
+        if (!coreReady) return null
+        val req = configJson().put("slot", slot + 1).toString()
+        val r = withContext(engine) { runCatching { JSONObject(OrcaCore.calibInfo(req)) }.getOrNull() }
+        return r?.takeIf { it.optBoolean("ok") }?.let { CalibFacts(it) }
+    }
+
+    /** Puts the result of a test on the filament in [slot], as edits on its preset: there to print with, to change, or to save as a preset. */
+    fun applyCalib(slot: Int, result: Calib.Result) {
+        val f = slots.getOrNull(slot) ?: return
+        f.overrides.putAll(result.edits)
+        save(); markDirty()
+        toast = result.said
+    }
+
+    /** An upload started before the app was swiped away may still be running when it is opened again. */
+    private fun busyElsewhere(): Boolean {
+        val w = Work.now.value ?: return false
+        toast = "${w.title} is still under way"
+        return true
+    }
+
+    /** Stops the slice under way; the notification's Stop comes through here too. */
+    fun cancelSlice() { Work.stop() }
+
+    // Not in the screen's own scope: an upload goes on when the app is swiped away, or the printer would be left with
+    // half a file and a print that never starts.
+    fun send(startPrint: Boolean) = Work.scope.launch {
         val f = gcodeFile ?: return@launch
         if (!host.configured) { sheet = Sheet.Connection; return@launch }
+        if (uploading || busyElsewhere()) return@launch
         uploading = true; uploadProgress = 0f
+        val app = getApplication<Application>()
+        val where = host.url.removePrefix("http://").removePrefix("https://").trimEnd('/')
+        noteJob("send", f.name)
+        Work.begin(app, "Sending ${f.name}", "To $where")
         try {
-            withContext(Dispatchers.IO) { PrintHost(host).upload(f, f.name, startPrint) { p -> uploadProgress = p } }
-            toast = if (startPrint) "Sent · printing ${f.name}" else "Uploaded ${f.name}"
+            val sent = withContext(Dispatchers.IO) {
+                // all of it sent is not yet all of it received: the printer still has to take it in and answer
+                PrintHost(host).upload(f, f.name, startPrint) { p -> uploadProgress = p; if (p < 1f) Work.update("To $where", p) else Work.update("Waiting for the printer's answer", null) }
+            }
+            sendStatus = when (sent) {
+                PrintHost.Sent.Started -> "Sent to $where · print started"
+                PrintHost.Sent.Queued -> "Sent to $where · added to the print queue"
+                PrintHost.Sent.Uploaded, PrintHost.Sent.NotStarted -> "Uploaded to $where"
+            }
+            val late = "The file is on the printer, but the print didn't start. Check that the printer is ready, then start it from there."
+            if (sent == PrintHost.Sent.NotStarted) toast = late
+            Work.end(app, "${f.name} is on the printer", if (sent == PrintHost.Sent.NotStarted) late else sendStatus.orEmpty())
         } catch (e: Exception) {
+            sendStatus = null
             toast = e.message ?: "Upload failed"
-        } finally { uploading = false }
+            Work.end(app, "${f.name} didn't reach the printer", e.message ?: "Upload failed")
+        } finally { uploading = false; jobOver(); if (Work.now.value != null) Work.end(app) }
+    }
+
+    // ---------------- the printer itself ----------------
+    /** The page that shows what the printer is doing; a printer that can't be asked gets its connection settings. */
+    fun openDevice() {
+        if (!canWatch) { sheet = Sheet.Connection; return }
+        if (screen != Screen.Device) deviceBack = screen
+        screen = Screen.Device
+    }
+    fun closeDevice() { if (screen == Screen.Device) screen = deviceBack }
+
+    /** The spools the printer holds, or null when it has no box for them, isn't a Klipper printer or doesn't answer. */
+    suspend fun printerSpools(): FilamentBox? =
+        if (!canWatch) null else withContext(Dispatchers.IO) { runCatching { Moonraker(host).filaments() }.getOrNull() }
+
+    /** Which preset each of the printer's spools would print with on this plate, place by place. */
+    suspend fun spoolPlan(box: FilamentBox): List<SpoolPlan> {
+        val places = minOf(box.places, MAX_SLOTS)
+        val req = JSONObject().put("types", JSONArray((0 until places).map { box.at(it)?.material ?: "" }))
+            .put("current", JSONArray((0 until places).map { slots.getOrNull(it)?.preset ?: "" })).put("prefer", JSONObject(materialPresets as Map<*, *>))
+        val r = withContext(engine) { JSONObject(OrcaCore.matchFilaments(req.toString())) }
+        val a = r.optJSONArray("slots") ?: return emptyList()
+        return (0 until a.length()).map { i -> a.getJSONObject(i).let { o -> SpoolPlan(i, box.at(i), o.optString("preset"), o.optString("kind"), o.optString("have")) } }
+    }
+
+    /** Asks the printer what it holds and puts the answer up for a decision. */
+    fun offerSpools(known: FilamentBox? = null) = viewModelScope.launch {
+        if (spoolAsking) return@launch
+        spoolAsking = true
+        try {
+            val box = known ?: printerSpools()
+            when {
+                box == null -> toast = "The printer reports no filament box, or didn't answer"
+                box.spools.isEmpty() -> toast = "${box.kind}: nothing is loaded"
+                !coreReady -> toast = coreStatus
+                else -> spoolOffer = SpoolOffer(box, spoolPlan(box))
+            }
+        } finally { spoolAsking = false }
+    }
+
+    /** Makes the plate's filaments those of the printer: slot 1 is its first place, and so on. */
+    fun useSpools(offer: SpoolOffer) {
+        val top = offer.plan.filter { it.spool != null }.maxOfOrNull { it.place } ?: return
+        // an empty place before a loaded one keeps its number: the slot that stands for it gets the first filament's preset
+        while (slots.size <= top && slots.size < MAX_SLOTS) slots.add(FilamentSlot(slots[0].preset, SLOT_COLORS[slots.size % SLOT_COLORS.size]))
+        for (p in offer.plan) {
+            val slot = slots.getOrNull(p.place) ?: continue
+            val spool = p.spool ?: continue
+            // edits belong to the preset they were made on
+            if (p.kind == "picked" && p.preset.isNotEmpty() && p.preset != slot.preset) { slot.preset = p.preset; slot.overrides.clear() }
+            spool.color?.let { slot.color = it }
+        }
+        save(); markDirty()
+        toast = "The plate's filaments are the printer's now"
+    }
+
+    /**
+     * Where the filaments the sliced plate prints with differ from the spools in the printer's box, in words: empty
+     * when they agree, when the printer has no box or when it doesn't say.
+     */
+    suspend fun spoolNotes(): List<String> {
+        val box = printerSpools()?.takeIf { it.places > 0 } ?: return emptyList()
+        val plan = runCatching { spoolPlan(box) }.getOrNull() ?: return emptyList()
+        val used = (if (usage.any { it.used }) usage.filter { it.used }.map { it.slot } else objects.flatMap { it.usedSlots() }).toSortedSet()
+        return used.mapNotNull { i ->
+            val p = plan.getOrNull(i)
+            val spool = p?.spool
+            when {
+                p == null -> "Filament ${i + 1} has no place in the printer's ${box.kind}."
+                spool == null -> "Filament ${i + 1}: nothing is loaded in ${box.label(i)}."
+                p.kind != "kept" -> "Filament ${i + 1} is ${p.have.ifEmpty { "another material" }} here, and ${box.label(i)} holds ${spool.material}."
+                else -> null
+            }
+        }
+    }
+
+    override fun onCleared() {
+        // The screen is gone for good (the app was swiped away): a slice has nowhere left to show its result.
+        if (slicing) { OrcaCore.cancel(); jobOver(); Work.end(getApplication()) }
+        engine.close()
     }
 
     suspend fun testHost(h: HostConfig): Result<String> = withContext(Dispatchers.IO) { runCatching { PrintHost(h).test() } }
+
+    companion object {
+        const val MAX_SLOTS = 16
+        /** What was painted on a model in the app is kept in a file of this kind, among the model's own files. */
+        const val PAINT_EXT = ".orcapaint"
+        /** Past this many triangles a model is more than a phone can paint on smoothly. */
+        const val PAINT_MAX_TRIANGLES = 500_000
+
+        /** Colours new filament slots start with: easy to tell apart on the plate, and none of them the app's own teal. */
+        val SLOT_COLORS = listOf(
+            0xFFDCE0E4.toInt(), 0xFFF2994A.toInt(), 0xFF2F6FDE.toInt(), 0xFF2E9E4F.toInt(), 0xFFE5484D.toInt(), 0xFFF2C94C.toInt(),
+            0xFF8E4EC6.toInt(), 0xFF2B2D31.toInt(), 0xFFE86CA8.toInt(), 0xFF7A5A44.toInt(), 0xFF6FCBEB.toInt(), 0xFF9AA3AD.toInt(),
+        )
+
+        /** Process settings whose value is a filament slot number (0 = the object's own filament). */
+        val SLOT_KEYS = listOf(
+            "support_filament", "support_interface_filament", "wipe_tower_filament", "outer_wall_filament_id", "inner_wall_filament_id",
+            "sparse_infill_filament_id", "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id",
+        )
+
+        /** The settings a model, a part, a modifier or a height range can name a filament with: a modifier's own filament is "extruder". */
+        val OWN_SLOT_KEYS = SLOT_KEYS - "wipe_tower_filament" + "extruder"
+
+        fun colorHex(c: Int) = "#%06X".format(c and 0xFFFFFF)
+
+        /** A filament preset name without the printer it was tuned for: "Generic PLA @Creality K1 Max" → "Generic PLA". */
+        fun shortName(preset: String) = preset.substringBefore(" @").trim().ifEmpty { preset }
+
+        /** Files the desktop exports presets as. */
+        val PRESET_FILE_TYPES = listOf(".json", ".orca_printer", ".orca_filament", ".orca_bundle", ".zip")
+    }
 }
 
 fun JSONArray?.strings(): List<String> = if (this == null) emptyList() else (0 until length()).map { getString(it) }

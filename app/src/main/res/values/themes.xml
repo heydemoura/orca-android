@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Orca" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0F1214</item>
+    <!-- What shows before the first frame; the dark twin is in values-night. Both match the app's background. -->
+    <style name="Theme.Orca" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F3F5F6</item>
         <item name="android:statusBarColor">#00000000</item>
         <item name="android:navigationBarColor">#00000000</item>
     </style>

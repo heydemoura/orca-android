@@ -1,11 +1,14 @@
 package app.orcamobile.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -18,36 +21,56 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import app.orcamobile.AppState
 import app.orcamobile.PrinterModel
+import app.orcamobile.UserPrinter
 import app.orcamobile.Sheet
+import app.orcamobile.strings
 import app.orcamobile.net.HostConfig
 import app.orcamobile.net.HostType
+import app.orcamobile.net.PrinterDiscovery
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun Sheets(s: AppState) {
+fun Sheets(s: AppState, messages: SnackbarHostState) {
     if (s.sheet == Sheet.None) return
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = s.sheet != Sheet.Object)
+    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
-        onDismissRequest = { if (s.sheet == Sheet.Object) s.commitPlate(); s.sheet = Sheet.None },
+        onDismissRequest = { if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) s.commitPlate(); s.sheet = Sheet.None; s.processPage = null },
         sheetState = state,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        // the model stays fully visible while it is being edited, or a shape that belongs to it
+        scrimColor = if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) androidx.compose.ui.graphics.Color.Transparent else BottomSheetDefaults.ScrimColor,
     ) {
-        when (s.sheet) {
-            Sheet.Setup -> PrinterPicker(s)
-            Sheet.Printer -> PresetSheet(s, "printer")
-            Sheet.Filament -> PresetSheet(s, "filament")
-            Sheet.Process -> PresetSheet(s, "print")
-            Sheet.Connection -> ConnectionSheet(s)
-            Sheet.Object -> ObjectSheet(s)
-            Sheet.None -> {}
+        Box {
+            when (s.sheet) {
+                Sheet.Setup -> PrinterPicker(s)
+                Sheet.Printer -> PresetSheet(s, "printer")
+                Sheet.Filament -> PresetSheet(s, "filament")
+                Sheet.Process -> PresetSheet(s, "print")
+                Sheet.Connection -> ConnectionSheet(s)
+                Sheet.Object -> ObjectSheet(s)
+                Sheet.ModelSettings -> ModelSettingsSheet(s)
+                Sheet.Shape -> ShapeSheet(s)
+                Sheet.Calibration -> CalibrationSheet(s)
+                Sheet.None -> {}
+            }
+            // what the app has to say while a sheet is open is said on the sheet: the screen's own place for it is behind it
+            SnackbarHost(messages, Modifier.align(Alignment.BottomCenter))
         }
     }
 }
@@ -81,19 +104,43 @@ fun PrinterPicker(s: AppState) {
     var models by remember { mutableStateOf<List<PrinterModel>>(emptyList()) }
     var q by remember { mutableStateOf("") }
     LaunchedEffect(vendor) { models = vendor?.let { s.printerModels(it) } ?: emptyList(); q = "" }
+    DisposableEffect(Unit) { onDispose { s.doneBrowsing() } }
+    // printers of the user's own, saved here or brought in from the desktop, whatever brand they are built on
+    var mine by remember { mutableStateOf<List<UserPrinter>>(emptyList()) }
+    LaunchedEffect(s.presetRev, s.importReport, s.coreReady) { if (s.coreReady) mine = s.userPrinters() }
+    val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { s.importPresets(it) }
     Column(Modifier.fillMaxHeight(0.92f)) {
         when {
             vendor == null -> {
                 SheetTitle("Choose your printer", "Profiles come straight from OrcaSlicer ${s.coreStatus.substringAfter("OrcaSlicer ", "")}")
                 SearchField(q, { q = it }, "Search brands")
-                LazyColumn(Modifier.weight(1f)) {
-                    items(s.vendors.filter { it.contains(q, true) }) { v ->
-                        ListRow(v, null, Icons.Outlined.Factory) { vendor = v }
+                val shown = remember(s.vendors.toList(), q) {
+                    s.vendors.filter { vendorLabel(it).contains(q, true) || it.contains(q, true) }
+                        .sortedWith(compareBy({ popularVendors.indexOf(it).let { i -> if (i < 0) Int.MAX_VALUE else i } }, { vendorLabel(it).lowercase() }))
+                }
+                val own = mine.filter { it.name.contains(q, true) }
+                // the user's printers are read a moment after the list is first drawn: they go on top, and the list with them
+                val listState = rememberLazyListState()
+                LaunchedEffect(own.size) { listState.scrollToItem(0) }
+                LazyColumn(Modifier.weight(1f), state = listState) {
+                    // someone who has the printer set up on a computer wants this before the brands; once it has been
+                    // used, their printers are what is on top and it goes to the foot of the list
+                    if (mine.isEmpty() && q.isEmpty()) item { ImportPresetsRow { importer.launch(arrayOf("*/*")) }; HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
+                    if (own.isNotEmpty()) {
+                        item { ListHeader("Yours") }
+                        items(own) { p ->
+                            ListRow(p.name, if (p.parent.isEmpty()) "Made from scratch" else "Built on ${p.parent}", Icons.Outlined.Print, selected = p.name == s.printerPreset) {
+                                s.selectUserPrinter(p.name, p.vendor); s.sheet = Sheet.None
+                            }
+                        }
+                        item { ListHeader("All brands") }
                     }
+                    items(shown) { v -> ListRow(vendorLabel(v), vendorHints[v], Icons.Outlined.Factory) { vendor = v } }
+                    if (mine.isNotEmpty() && q.isEmpty()) item { HorizontalDivider(Modifier.padding(vertical = 8.dp)); ImportPresetsRow { importer.launch(arrayOf("*/*")) } }
                 }
             }
             model == null -> {
-                SheetTitle(vendor!!, "${models.size} printers", onBack = { vendor = null })
+                SheetTitle(vendorLabel(vendor!!), "${models.size} printers", onBack = { vendor = null })
                 SearchField(q, { q = it }, "Search models")
                 LazyColumn(Modifier.weight(1f)) {
                     items(models.filter { it.name.contains(q, true) }) { m ->
@@ -115,6 +162,11 @@ fun PrinterPicker(s: AppState) {
     }
 }
 
+/** Orca's profile folders use short vendor ids; these read better. */
+fun vendorLabel(id: String) = when (id) { "BBL" -> "Bambu Lab"; "Custom" -> "Generic printer"; else -> id }
+private val popularVendors = listOf("BBL", "Creality", "Prusa", "Elegoo", "Anycubic", "Qidi", "Sovol", "Voron", "Custom")
+private val vendorHints = mapOf("Custom" to "Klipper, Marlin or RepRapFirmware machine that isn't listed")
+
 @Composable
 fun ListRow(title: String, subtitle: String?, icon: androidx.compose.ui.graphics.vector.ImageVector, selected: Boolean = false, onClick: () -> Unit) {
     ListItem(
@@ -129,66 +181,152 @@ fun ListRow(title: String, subtitle: String?, icon: androidx.compose.ui.graphics
 
 // ---------------------------------------------------------------- preset sheets
 
-/** The settings phone users touch most, per preset type (Orca option keys). */
-val quickKeys = mapOf(
+/** A titled group of Orca option keys. "@bed" stands for the bed temperatures of the build plate in use. */
+data class QuickGroup(val title: String, val keys: List<String>)
+
+/** The settings phone users touch most, per preset type. Everything else is under "All settings". */
+val quickGroups = mapOf(
     "print" to listOf(
-        "layer_height", "wall_loops", "top_shell_layers", "bottom_shell_layers", "sparse_infill_density", "sparse_infill_pattern",
-        "enable_support", "support_type", "support_on_build_plate_only", "brim_type", "brim_width", "skirt_loops",
-        "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "seam_position", "ironing_type", "enable_prime_tower",
+        QuickGroup("Quality", listOf("layer_height", "initial_layer_print_height", "seam_position")),
+        QuickGroup("Strength", listOf("wall_loops", "top_shell_layers", "bottom_shell_layers", "sparse_infill_density", "sparse_infill_pattern")),
+        QuickGroup("Bed adhesion", listOf("brim_type", "brim_width", "skirt_loops")),
+        QuickGroup("Speed", listOf("initial_layer_speed", "outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "travel_speed")),
+        QuickGroup("Special", listOf("spiral_mode", "ironing_type")),
     ),
     "filament" to listOf(
-        "nozzle_temperature_initial_layer", "nozzle_temperature", "hot_plate_temp_initial_layer", "hot_plate_temp",
-        "filament_flow_ratio", "filament_max_volumetric_speed", "fan_min_speed", "fan_max_speed",
-        "filament_retraction_length", "filament_diameter", "filament_density", "filament_cost",
+        QuickGroup("Temperature", listOf("nozzle_temperature_initial_layer", "nozzle_temperature", "@bed")),
+        QuickGroup("Flow", listOf("filament_flow_ratio", "filament_max_volumetric_speed", "enable_pressure_advance", "pressure_advance")),
+        QuickGroup("Cooling", listOf("close_fan_the_first_x_layers", "fan_min_speed", "fan_max_speed")),
+        QuickGroup("Spool", listOf("filament_diameter", "filament_density", "filament_cost")),
     ),
     "printer" to listOf(
-        "printable_height", "nozzle_diameter", "retraction_length", "retraction_speed", "z_hop", "gcode_flavor",
-        "use_relative_e_distances", "machine_max_acceleration_extruding", "machine_max_speed_x",
+        QuickGroup("Build volume", listOf("@bedsize", "printable_height")),
+        QuickGroup("Extruder", listOf("nozzle_diameter", "retraction_length", "retraction_speed", "z_hop")),
+        QuickGroup("Firmware", listOf("gcode_flavor", "machine_start_gcode", "machine_end_gcode")),
     ),
+)
+
+/** Orca's labels assume its desktop layout (two "First layer" boxes under different headings); these stand alone. */
+val friendlyLabels = mapOf(
+    "nozzle_temperature_initial_layer" to "Nozzle, first layer",
+    "nozzle_temperature" to "Nozzle, other layers",
+    "initial_layer_print_height" to "First layer height",
+    "wall_loops" to "Walls",
+    "top_shell_layers" to "Top layers",
+    "bottom_shell_layers" to "Bottom layers",
+    "sparse_infill_density" to "Infill density",
+    "sparse_infill_pattern" to "Infill pattern",
+    "enable_support" to "Supports",
+    "support_type" to "Support type",
+    "support_threshold_angle" to "Overhang angle that needs support",
+    "support_on_build_plate_only" to "Only from the build plate",
+    "brim_type" to "Brim",
+    "initial_layer_speed" to "First layer",
+    "outer_wall_speed" to "Outer wall",
+    "inner_wall_speed" to "Inner wall",
+    "sparse_infill_speed" to "Infill",
+    "travel_speed" to "Travel",
+    "spiral_mode" to "Vase mode",
+    "ironing_type" to "Ironing",
+    "fuzzy_skin" to "Fuzzy skin",
+    "filament_flow_ratio" to "Flow ratio",
+    "filament_max_volumetric_speed" to "Max volumetric speed",
+    "enable_pressure_advance" to "Pressure advance",
+    "pressure_advance" to "Pressure advance value",
+    "close_fan_the_first_x_layers" to "No fan for the first",
+    "fan_min_speed" to "Fan, slowest",
+    "fan_max_speed" to "Fan, fastest",
+    "filament_diameter" to "Diameter",
+    "filament_density" to "Density",
+    "filament_cost" to "Price",
+    "printable_height" to "Height",
+    "nozzle_diameter" to "Nozzle diameter",
+    "retraction_length" to "Retraction length",
+    "retraction_speed" to "Retraction speed",
+    "z_hop" to "Z hop",
+    "gcode_flavor" to "G-code flavour",
+    "machine_start_gcode" to "Start G-code",
+    "machine_end_gcode" to "End G-code",
 )
 
 @Composable
 fun PresetSheet(s: AppState, type: String) {
-    var tab by remember { mutableIntStateOf(0) }
+    // opened straight on one of the process pages (from the prime tower on the plate): Back leads to the settings
+    var tab by remember { mutableIntStateOf(if (type == "print" && s.processPage != null) 1 else 0) }
     var showAll by remember { mutableStateOf(false) }
-    val title = when (type) { "printer" -> "Printer"; "filament" -> "Filament"; else -> "Process" }
+    val title = when (type) { "printer" -> "Printer"; "filament" -> if (s.slots.size > 1) "Filaments" else "Filament"; else -> "Process" }
     Column(Modifier.fillMaxHeight(0.94f)) {
         if (showAll) {
             AllSettings(s, type) { showAll = false }
             return@Column
         }
-        SheetTitle(title, s.presetName(type))
+        val page = if (type == "print") featurePages[s.processPage] else null
+        if (page != null) {
+            FeaturePageView(s, page) { s.processPage = null }
+            return@Column
+        }
+        val current = s.presetName(type)
+        SheetTitle(title, if (type == "filament" && s.slots.size > 1) "Filament ${s.activeSlot + 1} · $current" else current)
+        if (type == "filament") SlotBar(s)
         val tabs = if (type == "printer") listOf("Settings", "Change") else listOf("Presets", "Settings")
         TabRow(selectedTabIndex = tab, containerColor = androidx.compose.ui.graphics.Color.Transparent) {
-            tabs.forEachIndexed { i, t -> Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) }) }
+            tabs.forEachIndexed { i, t ->
+                Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) },
+                    selectedContentColor = MaterialTheme.colorScheme.primary, unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
         val showList = (type != "printer" && tab == 0)
         if (type == "printer" && tab == 1) { s.sheet = Sheet.Setup; return@Column }
         if (showList) {
             var q by remember { mutableStateOf("") }
             val list = if (type == "filament") s.filaments else s.processes
+            val own = if (type == "filament") s.ownFilaments else s.ownProcesses
+            val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { s.importPresets(it) }
+            // a preset picked while there are edits on the one in use: asked about first
+            var pending by remember { mutableStateOf<String?>(null) }
+            fun pick(p: String, keepEdits: Boolean) {
+                if (type == "filament") s.selectFilament(p, keepEdits) else s.selectProcess(p, keepEdits)
+                tab = 1
+            }
             SearchField(q, { q = it }, if (type == "filament") "Search filaments (PLA, PETG…)" else "Search processes")
-            LazyColumn(Modifier.weight(1f)) {
-                items(list.filter { it.contains(q, true) }) { p ->
-                    val sel = p == s.presetName(type)
-                    ListRow(p, null, if (type == "filament") Icons.Outlined.Circle else Icons.Outlined.Layers, sel) {
-                        if (type == "filament") s.selectFilament(p) else s.selectProcess(p)
-                        tab = 1
-                    }
+            val shown = list.filter { it.contains(q, true) }
+            val (mine, orcas) = shown.partition { it in own }
+            val icon = if (type == "filament") Icons.Outlined.Circle else Icons.Outlined.Layers
+            val onPick = { p: String ->
+                if (p == s.presetName(type)) tab = 1
+                else if (s.overrides[type]!!.isNotEmpty()) pending = p
+                else pick(p, false)
+            }
+            // presets that have just come in from a file are at the top: so is the list, to show them
+            val listState = rememberLazyListState()
+            LaunchedEffect(own.size) { listState.scrollToItem(0) }
+            LazyColumn(Modifier.weight(1f), state = listState) {
+                if (mine.isNotEmpty()) {
+                    item { ListHeader("Yours") }
+                    items(mine) { p -> PresetRow(s, type, p, icon, own = true, selected = p == s.presetName(type)) { onPick(p) } }
+                    item { ListHeader("OrcaSlicer's") }
                 }
+                items(orcas) { p -> PresetRow(s, type, p, icon, own = false, selected = p == s.presetName(type)) { onPick(p) } }
+                if (q.isEmpty()) item { HorizontalDivider(Modifier.padding(vertical = 8.dp)); ImportPresetsRow { importer.launch(arrayOf("*/*")) } }
+            }
+            pending?.let { to ->
+                CarryEditsDialog(s.overrides[type]!!.size, s.presetName(type), to,
+                    onCarry = { pending = null; pick(to, true) }, onDrop = { pending = null; pick(to, false) }, onCancel = { pending = null })
             }
         } else {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 if (type == "printer") PrinterSummary(s)
-                OptionsEditor(s, type, quickKeys[type]!!)
+                if (type == "print") ProcessFeatures(s)
+                if (s.multiBed && type != "print") PlatePicker(s)
+                val bedKeys = s.bedTempKeys()
+                val bedLabels = mapOf(bedKeys[0] to "Bed, first layer", bedKeys[1] to "Bed, other layers")
+                OptionsEditor(s, type, quickGroups[type]!!.map { g -> g.copy(keys = g.keys.flatMap { if (it == "@bed") bedKeys else listOf(it) }) }, friendlyLabels + bedLabels)
                 TextButton(onClick = { showAll = true }, modifier = Modifier.padding(horizontal = 12.dp)) {
                     Icon(Icons.Outlined.Tune, null); Spacer(Modifier.width(6.dp)); Text("All ${title.lowercase()} settings")
                 }
-                if (s.overrides[type]!!.isNotEmpty()) TextButton(onClick = { s.overrides[type]!!.keys.toList().forEach { s.setOverride(type, it, null) } }, modifier = Modifier.padding(horizontal = 12.dp)) {
-                    Icon(Icons.Outlined.Restore, null); Spacer(Modifier.width(6.dp)); Text("Reset ${s.overrides[type]!!.size} edits to preset")
-                }
                 Spacer(Modifier.height(24.dp))
             }
+            EditsBar(s, type)
         }
     }
 }
@@ -201,10 +339,68 @@ fun PrinterSummary(s: AppState) {
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(s.printerPreset, style = MaterialTheme.typography.titleSmall)
+                if (s.printerOwn) Text(
+                    if (s.printerParent.isEmpty()) "Yours, made from scratch" else "Yours, built on ${s.printerParent}",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                 Text("Bed ${s.bed.w.toInt()} × ${s.bed.d.toInt()} × ${s.bed.h.toInt()} mm", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(if (s.host.configured) "${s.host.type.label} · ${s.host.url}" else "Not connected", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             TextButton(onClick = { s.sheet = Sheet.Connection }) { Text("Connection") }
+        }
+    }
+    if (s.printerOwn) {
+        var confirmDelete by remember { mutableStateOf(false) }
+        val ctx = LocalContext.current
+        val scope = rememberCoroutineScope()
+        Row(Modifier.padding(horizontal = 12.dp)) {
+            TextButton(onClick = { scope.launch { sharePreset(ctx, s, "printer", s.printerPreset) } }) { Icon(Icons.Outlined.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Share preset") }
+            TextButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Delete preset") }
+        }
+        if (confirmDelete) DeletePresetDialog(s, "printer", s.printerPreset) { confirmDelete = false }
+    }
+}
+
+/** Bed width and depth: handy for the generic printer profiles and for modded machines. */
+@Composable
+fun BedSizeEditor(s: AppState) {
+    val focus = LocalFocusManager.current
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Bed size", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            color = if (s.overrides["printer"]!!.containsKey("printable_area")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+        listOf("X" to s.bed.w, "Y" to s.bed.d).forEachIndexed { i, (label, v) ->
+            val shown = if (v == v.toInt().toFloat()) v.toInt().toString() else v.toString()
+            var text by remember(shown) { mutableStateOf(shown) }
+            fun commit() {
+                val f = text.replace(',', '.').toFloatOrNull()
+                if (f == null || f < 10f) { text = shown; return }
+                if (f != v) s.setBedSize(if (i == 0) f else s.bed.w, if (i == 1) f else s.bed.d)
+            }
+            if (i == 1) Spacer(Modifier.width(8.dp))
+            OutlinedTextField(text, { text = it }, Modifier.width(104.dp).onFocusChanged { if (!it.isFocused) commit() }, singleLine = true,
+                prefix = { Text("$label ", style = MaterialTheme.typography.labelSmall) }, suffix = { Text("mm", style = MaterialTheme.typography.labelSmall) },
+                textStyle = MaterialTheme.typography.bodyMedium, shape = RoundedCornerShape(12.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { commit(); focus.clearFocus() }))
+        }
+    }
+}
+
+/** Orca stores a bed temperature per plate type; this picks the plate that's on the printer. */
+@Composable
+fun PlatePicker(s: AppState) {
+    var choices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        val d = s.optionDefs(listOf("curr_bed_type")).optJSONObject("curr_bed_type")
+        val v = d?.optJSONArray("enum_values").strings(); val l = d?.optJSONArray("enum_labels").strings()
+        choices = v.mapIndexed { i, x -> x to (l.getOrNull(i)?.ifEmpty { null } ?: x) }.filter { it.first != "Default Plate" }
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Build plate", style = MaterialTheme.typography.bodyMedium)
+            Text("Decides which bed temperature is used", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        ChoicePicker(choices.ifEmpty { listOf(s.bedType to s.bedType) }, s.bedType) {
+            s.setOverride("project", "curr_bed_type", if (it == s.defaultBedType) null else it)
         }
     }
 }
@@ -213,7 +409,7 @@ fun PrinterSummary(s: AppState) {
 
 @Composable
 fun ConnectionSheet(s: AppState) {
-    var type by remember { mutableStateOf(s.host.type) }
+    var type by remember { mutableStateOf(if (s.host.configured) s.host.type else s.suggestedHostType()) }
     var url by remember { mutableStateOf(s.host.url) }
     var key by remember { mutableStateOf(s.host.apiKey) }
     var pw by remember { mutableStateOf(s.host.password) }
@@ -223,6 +419,23 @@ fun ConnectionSheet(s: AppState) {
     Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState())) {
         Text("Printer connection", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         Text("Where Orca Mobile sends G-code on your network.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (s.isBbl) {
+            Spacer(Modifier.height(12.dp))
+            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Text("Bambu Lab printers use their own LAN protocol, which this app doesn't speak yet. You can slice and share the file, or send it to a printer running one of the systems below.",
+                    Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        val ctx = LocalContext.current
+        val discovery = remember { PrinterDiscovery(ctx) }
+        DisposableEffect(Unit) { discovery.start(); onDispose { discovery.stop() } }
+        if (discovery.found.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text("Found on your network", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            discovery.found.forEach { p ->
+                ListRow(p.name, "${p.type.label} · ${p.url}", Icons.Outlined.Router, selected = url == p.url) { type = p.type; url = p.url; result = null }
+            }
+        }
         Spacer(Modifier.height(16.dp))
         HostType.entries.forEach { t ->
             Row(Modifier.fillMaxWidth().clickable { type = t }.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -258,34 +471,39 @@ fun ConnectionSheet(s: AppState) {
     }
 }
 
-// ---------------------------------------------------------------- object
+// ---------------------------------------------------------------- shared bits
 
 @Composable
-fun ObjectSheet(s: AppState) {
-    val o = s.objects.firstOrNull { it.id == s.selectedId } ?: run { s.sheet = Sheet.None; return }
-    val size = o.size()
-    Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
-        Text(o.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Text("%.1f × %.1f × %.1f mm · %,d triangles".format(size[0], size[1], size[2], o.mesh.triangleCount), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (size[2] > s.bed.h || size[0] > s.bed.w || size[1] > s.bed.d) Text("Too big for this printer", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-        Spacer(Modifier.height(12.dp))
-        LabeledSlider("X", o.x, s.bed.originX..s.bed.originX + s.bed.w, "mm") { v -> s.update(o.id) { it.copy(x = v) } }
-        LabeledSlider("Y", o.y, s.bed.originY..s.bed.originY + s.bed.d, "mm") { v -> s.update(o.id) { it.copy(y = v) } }
-        LabeledSlider("Rotation", o.rotZ, 0f..359f, "°") { v -> s.update(o.id) { it.copy(rotZ = v) } }
-        LabeledSlider("Scale", o.scale * 100f, 10f..400f, "%") { v -> s.update(o.id) { it.copy(scale = v / 100f) } }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(50, 100, 150, 200).forEach { p -> AssistChip(onClick = { s.update(o.id) { it.copy(scale = p / 100f) } }, label = { Text("$p%") }) }
-        }
-    }
+fun SectionLabel(text: String) {
+    Text(text, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 18.dp, bottom = 6.dp))
 }
 
+/**
+ * A slider with the same value as a number beside it. The slider acts as it moves; a typed number is applied when
+ * the keyboard is closed or the field is left, so half-typed values ("1" on the way to "150") never reach the model.
+ * [onDone] is called once the value has settled. With a [step], the slider moves in steps of that size (a typed
+ * number is taken as it is); [format] is how the number is written.
+ */
 @Composable
-fun LabeledSlider(label: String, value: Float, range: ClosedFloatingPointRange<Float>, unit: String, onChange: (Float) -> Unit) {
-    var text by remember(value) { mutableStateOf("%.1f".format(value)) }
+fun LabeledSlider(
+    label: String, value: Float, range: ClosedFloatingPointRange<Float>, unit: String, onDone: () -> Unit = {},
+    step: Float = 0f, format: (Float) -> String = { "%.1f".format(it) }, onChange: (Float) -> Unit,
+) {
+    val shown = format(value)
+    var text by remember(shown) { mutableStateOf(shown) }
+    val focus = LocalFocusManager.current
+    fun commit() {
+        val v = text.trim().replace(',', '.').toFloatOrNull()
+        if (v == null) { text = shown; return }
+        if (v != value) { onChange(v); onDone() }
+    }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(label, Modifier.width(72.dp), style = MaterialTheme.typography.labelLarge)
-        Slider(value.coerceIn(range), onChange, Modifier.weight(1f), valueRange = range)
-        OutlinedTextField(text, { t -> text = t; t.toFloatOrNull()?.let(onChange) }, Modifier.width(96.dp).padding(start = 8.dp), singleLine = true,
-            suffix = { Text(unit) }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), textStyle = MaterialTheme.typography.bodySmall)
+        Text(label, Modifier.width(52.dp), style = MaterialTheme.typography.labelLarge)
+        Slider(value.coerceIn(range), { onChange(if (step > 0f) Math.round(it / step) * step else it) }, Modifier.weight(1f).semantics { contentDescription = label },
+            valueRange = range, onValueChangeFinished = onDone)
+        OutlinedTextField(text, { text = it }, Modifier.width(112.dp).padding(start = 8.dp).onFocusChanged { if (!it.isFocused) commit() }, singleLine = true,
+            suffix = { Text(unit, style = MaterialTheme.typography.labelSmall) }, textStyle = MaterialTheme.typography.bodyMedium, shape = RoundedCornerShape(12.dp),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { commit(); focus.clearFocus() }))
     }
 }

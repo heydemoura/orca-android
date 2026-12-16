@@ -4,22 +4,278 @@ An Android port of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (v2.5.
 Orca's real slicing engine (`libslic3r`) and its bundled printer, filament and process profiles,
 with a touch-first Jetpack Compose UI and a GLES 3 viewer.
 
-* `app/` – Kotlin + Compose app: plate (3D view, add/move/rotate/scale STL), preset pickers and
-  settings editors, G-code preview with a layer slider, and network upload/print
-  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet).
+* `app/` – Kotlin + Compose app: plate (3D view, model tools, filament slots), preset pickers and
+  settings editors, G-code preview with a layer slider, network upload/print
+  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what a Klipper printer is doing.
 * `native/` – how `liborcacore.so` is built:
   * `docker/Dockerfile` – build container (Debian trixie + cmake/ninja/autotools), used with NDK r27d.
   * `toolchains/<abi>.cmake` – NDK toolchain wrappers (API 28, c++_static).
   * `scripts/deps.sh <abi> <deps…>` – Orca's own `deps/` superbuild, cross-compiled.
   * `scripts/openssl.sh <abi>` – OpenSSL 3.0 (libslic3r only uses MD5 from it).
   * `patch_orca.py <OrcaSlicer checkout>` – CMake patches so the tree configures for Android
-    (skips OpenGL/GLFW/curl/Python and everything past libslic3r).
+    (skips OpenGL/GLFW/curl/Python and everything past libslic3r), and the one change to the engine's own
+    code: the G-code processor's list of moves gets its room up front (see "Memory" below).
   * `scripts/build_core.sh <abi>` – builds libslic3r + `jni/orcacore.cpp` into `dist/<abi>/liborcacore.so`.
-* `app/src/main/assets/resources.zip` – Orca's `resources/profiles` (JSON only), unpacked on first run.
+* `app/src/main/assets/resources.zip` – Orca's `resources/profiles` (JSON only) and the models of its
+  calibration tests (`resources/calib`), unpacked on first run.
 
 Layout expected by the scripts (mounted at `/w` in the container): `src/OrcaSlicer`, `android-ndk-r27d`,
 `tc/`, `scripts/`, `jni/`, `dl/`, `build/`, `out/`, `dist/`.
 
 Copy `dist/<abi>/liborcacore.so` to `app/src/main/jniLibs/<abi>/` and run `./gradlew assembleDebug`.
+
+## What works
+
+* **Models**: STL, OBJ, 3MF and AMF; several per plate. Tap to select, long-press and drag to move. Files can be
+  added from inside the app or opened from another one ("Open with", "Share"): they land on the plate that is
+  already there. A file that holds several models gives one model each; G-code files open straight into the preview.
+* **Editing a model** (the tool row under a selected model): move, rotate (steps, any angle about X/Y/Z, lay a
+  face flat, auto-orient), scale (percent, exact size in mm, each axis on its own, mirror), cut with a plane
+  square to X, Y or Z (keep either or both halves), duplicate, arrange. Auto-orient is Orca's own, except that
+  faces hidden between the parts of one model are left out, so a part resting on another is not taken for an
+  overhang (`outer_mesh` in `native/jni/orcacore.cpp`).
+* **Several filaments**: up to 16 filament slots, each with its own Orca preset, colour and edits. A model prints
+  with one slot, and each of its **parts** can have its own. Parts come from the file (multi-part 3MF) or from
+  joining files drawn to fit together (pick them together and answer "One model", or "Add a part from a file").
+  **Colours painted on a model** in its 3MF are kept (as are painted supports, seams and fuzzy skin): each painted
+  colour prints with the slot chosen for it, and all of it can be changed with the brush.
+  A file that needs more filaments than are loaded gets them added, in the file's own colours where it has them.
+* **Painting on a model** (the brush on a selected model): filament colours, where supports go and where they
+  must not, where the seam goes, and where the skin is fuzzy. It is Orca's own painting engine
+  (`TriangleSelector`), with a brush sized in mm, a fill that stops at edges (and, for colours, at other colours),
+  "support every overhang", undo and redo. The model is alone on the screen meanwhile and can be turned to be seen
+  from underneath; a finger on it paints, a finger beside it turns the view, two fingers move and zoom. What is
+  painted is saved next to the model in a small `.orcapaint` file and never changes the file the model came from.
+  Painting supports switches supports on for the painted areas only, as the desktop does.
+* **Multi-material settings** (Process → Multi-material): prime tower (on the plate, long-press to drag it), purge
+  volumes per filament pair (Orca's own, each editable) and their multiplier, flushing into infill or supports,
+  which filament prints supports, walls, infill and so on, order of changes, ooze prevention, the printer's side
+  (shared nozzle, manual filament change, change G-code and times), and the desktop preference that lets
+  filaments with unlike temperatures print together.
+* **Supports** and **fuzzy skin** have pages of their own that show the rows the desktop tabs would show for the
+  current choices. **Variable layer height** is per model (Layers tool): Orca's adaptive layers with a quality
+  slider and smoothing, drawn as a graph.
+* **Settings of one model** (the sliders on a selected model): a model can print with settings of its own in
+  place of the process's, each of its parts with settings of its part, and a stretch of its height (a **height
+  range**, from and to in mm) with a layer height and settings of that stretch. Any setting Orca takes per object
+  or per part can be added (the common ones first, the rest by heading or search) and taken away again. What a
+  3MF says about a model comes with the model: its own settings and those of its parts, its height ranges, and
+  the volumes in it that are not printed: **modifiers** (the model prints with the modifier's settings, or
+  filament, where the two overlap), negative parts (cut out of the model), support blockers and enforcers, seam
+  shapes. They are listed with what they do, each with a switch, a modifier's settings can be changed, and they
+  show see-through on the plate while the model is selected. Copies keep all of it; the pieces of a cut keep the
+  settings. The desktop keeps this in its object list; here it is one sheet per model.
+* **Shapes made in the app** ("Add a shape" in that sheet): a box, a cylinder or a sphere added to a model as a
+  modifier, a cut-out (negative part), a support blocker or a support enforcer. It starts in the middle of the
+  model, square to the plate, and gets its form, size, place and turn in a low sheet with the model in view: the
+  camera closes in on the model and the shape is drawn stronger than the model's other shapes. Sizes and
+  distances are in millimetres as printed (a side is called by the plate axis it runs along), the height is
+  measured up from the plate, and a typed number is taken as it is. Afterwards it belongs to the model: it turns,
+  resizes and is copied with it, and stays where it is when a part is added. Adding an enforcer to a model that
+  prints without supports switches them on for that model alone, only where they are asked for.
+* **Profiles**: every printer, filament and process preset OrcaSlicer ships (`PresetBundle`), bed types included.
+  Each preset has a short list of the settings people change on a phone, and "All settings" for the rest;
+  changes are kept as overrides on top of the preset, are used for slicing as they are, and can come along
+  when another preset is picked.
+* **Presets of your own**: the changes made to a printer, filament or process can be saved under a name ("Save"
+  at the foot of a settings page), into the preset of the user's they were made on or as a new one. They are
+  Orca's own user-preset files (`<data>/user/default/…`: only what differs from the preset they are built on),
+  written and read by Orca's own code, so they travel both ways. "Share" gives the JSON file that the desktop's
+  File → Import → Import configs takes. "Bring in presets" (the More menu, the preset lists, the printer list of
+  the first run, or "Open with" from another app) reads what the desktop exports: single preset files, printer
+  bundles (`.orca_printer`), filament bundles (`.orca_filament`) and the zips of printer, filament and process
+  presets. Each preset goes in with the profiles of the brand it is built on, so one file can hold presets for
+  several; one that is brought in again replaces the preset of that name; what could not be taken is listed with
+  the reason. A bundle is taken apart into plain presets that can be edited here (the desktop keeps them
+  read-only, in a folder for each bundle). The user's printers are on top of the printer list, built on one of
+  Orca's or made from scratch; their filaments and processes are under "Yours" in the lists of the printers they
+  suit. A preset that is deleted while in use leaves the plate with the preset it was built on.
+* **The settings in a 3MF project**: a project of OrcaSlicer or Bambu Studio carries the settings it was saved
+  with. The desktop takes them whole, printer included. Here the printer stays the user's, and the app works out
+  what the project comes to on it (`projectPlan` in `native/jni/orcacore.cpp`): for the process and for each
+  filament the plate uses, the project's own preset where this printer has it (or the one it was built on), else
+  its namesake for this printer, else the nearest there is (same layer height, same material), with what the
+  author had changed on top as edits. A dialog shows all of it before anything changes, either half can be left
+  out, and it only comes up when taking the project would change something. A slot that already holds the
+  project's material keeps its preset, and so does a process of the user's own that is in use at the project's
+  layer height. Never taken from a project: printer settings, custom G-code and post-processing scripts (a file
+  from somewhere should not put commands into a print unseen), and the build plate unless the project was saved
+  for the same printer model. What was left out is said in the dialog.
+* **Slicing**: Orca's engine, in a background thread with progress; the output is the same G-code the desktop
+  app writes (start/end macros, object exclusion, time and filament estimates). What Orca's checks refuse, and
+  what stops a slice half way (a model with nothing in its first layer), is shown as it is said by Orca, naming
+  the model; its warnings can be read in full from the preview.
+* **Preview**: extrusions drawn as solid, lit beads coloured by feature or by filament (instanced geometry built
+  in the vertex shader, `viewer/SceneRenderer.kt`), a layer slider, what each filament uses and how much of it
+  goes into the tower and purging, and a lighter drawing while the view moves on slow GPUs.
+* **Sending**: Klipper/Moonraker, OctoPrint, PrusaLink and Duet (standalone and SBC). Printers are found by mDNS
+  and, for Moonraker, by asking each address of the local network. "Print" asks before it starts the machine and
+  reports what the printer answered (started, queued, or only uploaded). A Klipper printer is first asked what
+  it is doing: one that is printing, paused or not ready is offered the file for later ("Upload only") instead
+  of a print it can't take. The other host types are not asked yet.
+* **The plate's picture in the G-code**: the thumbnails a printer profile asks for (its `thumbnails` setting:
+  sizes, and PNG, JPG or QOI) are in the file, so the printer's screen and its web page show the print next to
+  its name. The desktop takes them from its OpenGL view; there is none where the engine slices on a phone, so
+  the engine draws them itself (`draw_picture` in `native/jni/orcacore.cpp`, a small depth-buffered rasteriser):
+  the models seen from the front left as in the desktop's picture, lit the same way, in their filament colours,
+  part by part and with what was painted. Bambu printers take theirs from the project file, as on the desktop.
+* **The printer's page** (Klipper/Moonraker, `ui/PrinterPage.kt`, `net/Moonraker.kt`): the desktop's Device tab
+  cut down to what is looked at from a phone. The Wi-Fi icon of the plate, and "Watch" after a print was sent,
+  open it: the job with its picture, how far it is, the layer, the time left and when it will be done; nozzle,
+  bed and chamber temperatures with what they are set to; pause, resume and cancel (asked first); the camera as
+  a picture every second and a half, switched on by hand; Klipper's own words when it is starting, shut down or
+  in error, and a plain message when nothing answers; a link to the printer's own web page. The printer is
+  asked every two seconds while the page is on screen and not at all otherwise.
+* **The printer's filaments**: a Creality CFS, a Happy Hare MMU or filament lanes (AFC and others that keep
+  `lane_data`) are read the way the desktop reads them, with the material and colour of each place. "Use them
+  on the plate" (on the printer's page, and "From the printer" in the filament sheet) makes each place the
+  plate's filament of the same number: a slot that already holds the spool's material keeps its preset, else it
+  gets the preset the plate already prints that material with, else the one last chosen for it by hand, else
+  Orca's generic one for this printer, and every slot takes its spool's colour. What would change is shown
+  first. Before a print starts, the Print dialog says which of the filaments the plate uses the printer does not
+  hold (another material, an empty place, no such place).
+* **Changing printer keeps the materials**: a filament whose preset the new printer does not have becomes one
+  of the same material there (the desktop does the same), rather than the printer's default.
+* **Long jobs go on out of sight** (`Work.kt`): a slice or an upload continues with the screen off or another
+  app in front (a foreground service and a wake lock around the job, which stays where it was), shows how far
+  it is in the notifications, with Stop for a slice, and says how it ended when the app was not on screen:
+  sliced, with time and weight; on the printer, with what the printer answered; or why not. An upload is
+  finished even when the app is swiped away, so the printer is not left with half a file; a slice has no screen
+  left for its result then and is stopped. The screen stays on while a job is watched. Android is asked once,
+  at the first slice, whether notifications may be shown; without them everything works the same, unseen.
+* **A job that was cut short is explained**: Android ends an app that needs more memory than the phone has,
+  without a word. A job under way is noted on disk, and the next start says what was lost and, where Android
+  recorded it (version 11 on), why: out of memory, a fault in the app, or closed. Half-written G-code is cleared.
+  Upload failures are said in words to act on (the printer can't be reached; the connection was cut on the way;
+  the printer stopped answering) rather than the network's own.
+* **Calibration** (More → Calibration; `Calib.kt`, `ui/Calibration.kt`, "calibration tests" in `orcacore.cpp`):
+  Orca's test prints for one filament, built by the engine from the desktop's own models with the changes the
+  desktop makes to the settings for each: temperature tower, flow rate (the quick one-print test, its fine
+  version, and the two passes), pressure advance (tower, lines, pattern), retraction, max volumetric speed and
+  vertical fine artifacts. The desktop builds these in its window code, which is not part of the Android
+  engine, so that part is rewritten in the JNI layer. Each page starts from Orca's values for the material and
+  the extruder, and says how big the print will be before it is sliced; a test taller than the printer can't be
+  sliced, and one too wide for the plate is refused with its size. The filament under test is picked among the
+  plate's (the desktop always tests the first one), and only that filament's settings are changed. A test does
+  not touch the plate: it is sliced on its own, shown in the preview (zoomed on it) and sent like any other
+  job, and a test that fails leaves the last result where it was. "Reading the print" on each page turns what
+  the print shows (the block, the tile, a height measured from the plate, or the number beside the best line)
+  into the setting's value, and one tap puts it on that filament as an edit, to be saved as a preset like any
+  other edit.
+
+## Memory
+
+Slicing is the one thing here that a phone may not have room for. Measured on the test VM (x86_64, 4 GB): the
+app at rest holds about 250 MB of native memory, most of it the profiles of the chosen brand and Orca's
+filament library, each preset a full set of options as on the desktop. A slice adds the print itself and, while
+the G-code is written, about 100 bytes for every move in it: the engine keeps a record per move for the
+desktop's preview. Two 125 mm vases at 0.12 mm layers with fuzzy skin (2.2 million moves, 51 MB of G-code,
+a twelve-hour print) peak at 1.14 GB, in the last pass that writes the time marks into the file; four of them
+needed more than that VM could give, and Android ended the app.
+
+Two things are done about it. The list of moves gets its room set aside when it is made (address space only, a
+quarter of the phone's memory; `patch_orca.py`), so it is never copied into a bigger block: that copy holds a
+print's moves twice for a moment (180 MB more, on the job above, at four fifths of the way), and on a job
+whose list happens to fill up near the end it is the highest point of the whole slice. And what a slice used is
+handed back to the phone as soon as it ends (80 MB sooner on that job), before the preview asks for its own.
+The G-code is the same byte for byte with and without the change. The preview keeps 32 bytes per drawn segment,
+two million at most.
+
+Not done: dropping the per-move records altogether (parts of the engine read them back, one of them to write
+pre-heat commands for printers with several nozzles), and loading only the presets of the chosen printer.
+
+## Not there yet
+
+* Painting: the desktop's height-range and gap-fill tools, its flat circle brush (the brush here is its sphere,
+  which follows the surface round an edge), and painting inside a model through a section cut.
+* Editing the variable layer height by hand (only the adaptive recipe).
+* Cut: connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted.
+* Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
+  cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
+  (they can be switched off), renaming, and changing what a shape is once it is made. Split to objects/parts,
+  assembly view, text and SVG tools.
+* From 3MF projects: layer heights edited by hand are counted and named, not used. A project's own presets are
+  not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
+  said). Projects "published" without their settings file bring their models only. The app does not save
+  projects.
+* Presets: a list of all of the user's presets whatever the printer (a filament or process only shows with a
+  printer it suits, as on the desktop, so one made for another printer can't be looked at or deleted until that
+  printer is chosen), renaming, the bed model and texture that come in a printer bundle, and the desktop's
+  account sync.
+* Long jobs: a slice does not outlive the app being swiped away, and one that Android ends for memory is lost
+  (said at the next start, not resumed).
+* Calibration: input shaping (frequency and damping), cornering (junction deviation and jerk), the
+  pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the page). The
+  values a page opens with are the last ones sliced, also after a change of printer ("Back to Orca's values"
+  brings that printer's).
+* The printer's page: OctoPrint, PrusaLink and Duet printers (they are sent to, not watched); setting
+  temperatures, moving the head, fan and speed, macros and the console, the files and the history on the
+  printer (its own web page is one tap away); live video (the camera is shown as still pictures); a
+  notification when a print ends; a spool manager (Spoolman).
+* STEP import (the OCCT reader is not linked into the Android engine), Bambu Lab LAN printing, Creality Print on
+  stock firmware, ElegooLink, several plates, and a layout for a phone held sideways (phones stay upright;
+  tablets rotate).
+
+## Checked on
+
+An x86_64 Android 13 VM (native build), with simulated print hosts and the real Moonraker server software, in
+light and dark and at 411 dp and 360 dp wide. Painting was checked there against the G-code it gives: painted
+colours as tool changes, supports only under a painted overhang (and none under a blocked one), wall loops
+starting on a painted seam, fuzzy walls on the painted face alone. Presets were checked with files laid out as
+the desktop writes them (`mkpresets.py` in the test kit: a single preset, printer bundles of two brands and one
+made from scratch, a filament bundle, zips spanning brands, and files that are no presets), down to the values
+in the G-code of a slice made with them; no file exported by a real desktop install has been tried yet.
+Project settings were checked the same way (`mkprojects.py`: a project for the same printer with changes on
+every preset, one with a desktop user's own presets, a two-colour Bambu project on a Creality printer, another
+nozzle size, a material nothing covers), and with projects a real desktop wrote: the pressure-advance
+calibration projects in Orca's sources (Bambu H2D with eight filaments, A1 mini), opened on a Creality and on a
+Bambu printer and sliced. No project saved by the user's own desktop install has been tried yet.
+What a model has of its own was checked against the G-code of a project made for it (`K1 own settings.3mf`,
+read with `tools/owncheck.py`): the brim and the supports only the model asks for, five wall loops and seven top
+layers in one part alone, a corner filled solid in the second filament by a modifier (and nothing of that
+filament elsewhere), nothing printed in the slot a negative part cuts, no supports under the half of an overhang
+a blocker covers, 0.1 mm layers between the heights of a range; then each switched off or taken away in the app
+and sliced again, a range made in the app, a restart in between, and a plate saved by the version before. The
+H2D calibration project, whose eight models each carry a modifier with per-nozzle speeds, slices with them.
+Shapes made in the app were checked the same way on a plain block (`K1 arm plain.3mf`, `tools/shapecase.py`): a
+box modifier made, sized and given its settings by hand in the app prints solid in the second filament exactly
+where it is and nowhere else; a cylinder cut-out leaves a hole of its diameter and a sphere a pocket of its
+depth; supports stop at a blocker and exist only at an enforcer (the same G-code whether the enforcer was typed
+in the app or written into the saved plate); a modifier follows a model turned a quarter and enlarged by half,
+and a shape made on that model comes out square to the plate; shapes made here and volumes from the file work
+side by side, each switched on its own; a shape stays in place when a file is added to its model as a part.
+The printer's page was checked against a simulator that answers with what a real K1 Max with a CFS says
+(`fake_moonraker.py` in the test kit replays answers read from one, and pretends to print what it is sent):
+ready, printing, paused, finished, cancelled, stopped by an error, Klipper starting, shut down, in error and not
+running, and no answer at all; pause, resume and cancel arriving as the calls Moonraker documents; a CFS with an
+empty place and a spool only its `same_material` list explains, a Happy Hare unit, filament lanes, and a printer
+with no box and no camera; taking the spools onto a plate of one, two and four filaments, and the warning before
+a print whose filaments the printer does not hold. The pictures in the G-code were read back by the real
+Moonraker software: PNG at 96 and 300 px for a Creality profile, QOI and PNG at five sizes for a Prusa one, for
+a plain model, one in parts and a painted one. No real printer's page has been looked at from the app: where a
+K1's camera answers (ports 4408, 4409 or 8080) is taken from its firmware's layout, not tried.
+Long jobs were checked on the VM with the app sent to the background: the service, its wake lock and the
+progress notification while a slice runs, Stop from the notification, the notice that a slice ended (and none
+after a stop, and none while the app is on screen), an upload slowed down by the simulator finishing after the
+app was left and after its task was removed, a print started that way, the upload cut by stopping the
+simulator, a printer that is off, notifications refused, and the screen kept on only while a job runs. The
+message after a job was cut short was checked by killing the app during a slice and during an upload, and for
+memory with the record Android itself wrote when it ended the app on the four-vase plate. All of it on
+Android 13: the rules for such services are stricter from Android 14 on and were followed from the
+documentation, not tried.
+Calibration was checked against the G-code of every test for the K1 Max profile (`tools/calib.sh` and
+`tools/gflow.py` in the test kit): the nozzle 5 °C colder every 10 mm, on the tested filament alone; each flow
+tile's top printed with the amount its label says, in all four prints; a pressure advance value for every
+millimetre of the tower (as `M900` on a Marlin profile with a Bowden extruder), on the lines and on the
+pattern; the retraction a step longer every millimetre; the max-flow wall faster with height up to the volume
+asked for; the VFA tower's speed band by band up to what the filament allows, with a warning past that; and
+tests for the second and the fourth filament printed by that filament at its own temperatures. What a reading
+gives (a block, a tile, a height, a number) was compared with the G-code at that place and seen again in the
+next slice of the plate. A pattern too wide for the plate and a tower too tall were refused, the first leaving
+the earlier result in place, and a test's G-code was sent to the simulator. None of the tests has been
+printed: what to look for on each is taken from the desktop's guides.
+The arm64 release APK was run on the same VM
+through its ARM translation; the first version (0.1.0) also ran on a real phone. A real Klipper printer (Creality K1 Max, Moonraker) was found,
+identified and asked for its state, read-only: no file has been sent to a real printer from the test setup.
 
 License: AGPL-3.0, same as OrcaSlicer.

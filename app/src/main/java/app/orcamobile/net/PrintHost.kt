@@ -34,7 +34,7 @@ data class HostConfig(
     }
 }
 
-class PrintHostException(msg: String) : Exception(msg)
+class PrintHostException(msg: String, val code: Int = 0) : Exception(msg)
 
 /** Upload G-code to a networked printer and optionally start it. Blocking; call off the main thread. */
 class PrintHost(private val cfg: HostConfig) {
@@ -52,25 +52,111 @@ class PrintHost(private val cfg: HostConfig) {
         }
         HostType.Moonraker -> {
             val o = JSONObject(get("/server/info")).getJSONObject("result")
-            "Moonraker ${o.optString("moonraker_version")} · Klippy ${o.optString("klippy_state")}"
+            // a Moonraker installed without its git tags reports "?" as its version
+            val version = o.optString("moonraker_version").takeIf { it.isNotBlank() && it != "?" }?.let { " $it" } ?: ""
+            "Moonraker$version · Klippy ${o.optString("klippy_state")}"
         }
         HostType.PrusaLink -> {
             val o = JSONObject(get("/api/version"))
             "PrusaLink ${o.optString("hostname", o.optString("server"))}"
         }
         HostType.Duet -> {
-            val o = JSONObject(get("/rr_connect?password=" + enc(cfg.password.ifEmpty { "reprap" }) + "&time=" + enc(nowStamp())))
-            if (o.optInt("err", 0) != 0) throw PrintHostException("Duet refused the password")
-            "RepRapFirmware ${o.optString("boardType", "board")}"
+            val key = duetConnect()
+            if (key == null) { runCatching { get("/rr_disconnect") }; "RepRapFirmware $duetBoard" } else "Duet (SBC mode)"
         }
     }
 
-    fun upload(file: File, remoteName: String, startPrint: Boolean, onProgress: (Float) -> Unit) {
+    private var duetBoard = "board"
+
+    /**
+     * Duet boards speak one of two APIs: standalone boards the rr_ one, boards with a Raspberry Pi (SBC mode) the
+     * DuetSoftwareFramework REST one. Returns null for standalone, else the SBC session key (may be empty).
+     */
+    private fun duetConnect(): String? {
+        val pw = enc(cfg.password.ifEmpty { "reprap" })
+        try {
+            val o = JSONObject(get("/rr_connect?password=$pw&time=" + enc(nowStamp())))
+            if (o.optInt("err", 0) != 0) throw PrintHostException("The Duet refused the password")
+            duetBoard = o.optString("boardType", "board")
+            return null
+        } catch (e: PrintHostException) {
+            if (e.code != 404) throw e
+        }
+        return JSONObject(get("/machine/connect?password=$pw")).optString("sessionKey")
+    }
+
+    /** What the printer is doing, as far as it matters before a print is sent to it. */
+    sealed interface State {
+        data object Ready : State
+        /** A print is running or paused; [progress] is 0..1 when the printer reports it. */
+        data class Busy(val paused: Boolean, val progress: Float?) : State
+        /** It answers, but can't print now: Klipper stopped, in error or still starting. */
+        data class NotReady(val why: String) : State
+    }
+
+    /** Whether [state] has anything to say for this kind of printer. Only Klipper is asked so far. */
+    val asksState: Boolean get() = cfg.type == HostType.Moonraker
+
+    /**
+     * Asked before a print is started, so a printer that is in the middle of a job isn't sent another one.
+     * Null when the printer isn't asked or its answer isn't understood. Throws when it can't be reached.
+     */
+    fun state(): State? {
+        if (!asksState) return null
+        return try {
+            val klippy = JSONObject(get("/server/info", quick = true)).getJSONObject("result").optString("klippy_state")
+            if (klippy != "ready") return State.NotReady("Klipper is ${klippy.ifBlank { "not running" }}")
+            val status = JSONObject(get("/printer/objects/query?print_stats&virtual_sdcard", quick = true)).getJSONObject("result").getJSONObject("status")
+            val progress = status.optJSONObject("virtual_sdcard")?.optDouble("progress", Double.NaN)?.takeIf { !it.isNaN() }?.toFloat()
+            when (status.optJSONObject("print_stats")?.optString("state")) {
+                "printing" -> State.Busy(false, progress)
+                "paused" -> State.Busy(true, progress)
+                else -> State.Ready // standby, complete, cancelled, error: a new print can start
+            }
+        } catch (e: org.json.JSONException) { null }
+    }
+
+    /** What became of an upload. [NotStarted]: the file is on the printer, but the printer did not begin printing it. */
+    enum class Sent { Uploaded, Started, Queued, NotStarted }
+
+    /**
+     * Sends [file] to the printer. What goes wrong on the way is said in words a person can act on: the network's own
+     * ("Connection reset", "ECONNREFUSED") tell them nothing.
+     */
+    fun upload(file: File, remoteName: String, startPrint: Boolean, onProgress: (Float) -> Unit): Sent {
+        var leaving = false   // some of the file has left the phone
+        try {
+            return send(file, remoteName, startPrint) { p -> leaving = true; onProgress(p) }
+        } catch (e: java.io.IOException) {
+            val host = runCatching { URL(base).host }.getOrDefault(base)
+            throw PrintHostException(when {
+                e is java.net.UnknownHostException -> "Can't find \"$host\" on the network. Try the printer's IP address."
+                e is javax.net.ssl.SSLException -> "Secure connection to $host failed. Try http:// instead of https://."
+                !leaving -> "Can't reach $host. Is the printer on, and is this phone on the same Wi-Fi?"
+                e is java.net.SocketTimeoutException -> "$host stopped answering while the file was on its way. Send it again once the printer is back."
+                else -> "The connection to $host was cut while the file was on its way. Send it again."
+            })
+        }
+    }
+
+    private fun send(file: File, remoteName: String, startPrint: Boolean, onProgress: (Float) -> Unit): Sent {
         when (cfg.type) {
             HostType.OctoPrint -> multipart("/api/files/local", file, remoteName, mapOf("print" to startPrint.toString(), "select" to startPrint.toString()), onProgress)
-            HostType.Moonraker -> multipart("/server/files/upload", file, remoteName, mapOf("root" to "gcodes", "print" to startPrint.toString()), onProgress)
+            HostType.Moonraker -> {
+                // Moonraker accepts the file even when Klipper can't print right now (busy, in error, still starting),
+                // and says in its answer whether the print began or was put in its queue
+                val answer = multipart("/server/files/upload", file, remoteName, mapOf("root" to "gcodes", "print" to startPrint.toString()), onProgress)
+                if (startPrint) {
+                    val o = runCatching { JSONObject(answer) }.getOrNull()?.let { it.optJSONObject("result") ?: it }
+                    return when {
+                        o == null || o.optBoolean("print_started") -> Sent.Started
+                        o.optBoolean("print_queued") -> Sent.Queued
+                        else -> Sent.NotStarted
+                    }
+                }
+            }
             HostType.PrusaLink -> {
-                val c = open("/api/v1/files/usb/" + enc(remoteName).replace("+", "%20"), "PUT")
+                val c = open("/api/v1/files/usb/" + enc(remoteName), "PUT")
                 c.setRequestProperty("Content-Type", "text/x.gcode")
                 c.setRequestProperty("Overwrite", "?1")
                 if (startPrint) c.setRequestProperty("Print-After-Upload", "?1")
@@ -80,21 +166,40 @@ class PrintHost(private val cfg: HostConfig) {
                 check(c)
             }
             HostType.Duet -> {
-                get("/rr_connect?password=" + enc(cfg.password.ifEmpty { "reprap" }) + "&time=" + enc(nowStamp()))
+                val key = duetConnect()
                 val path = "0:/gcodes/$remoteName"
-                val c = open("/rr_upload?name=" + enc(path) + "&time=" + enc(nowStamp()), "POST")
-                c.setRequestProperty("Content-Type", "application/octet-stream")
-                c.setFixedLengthStreamingMode(file.length())
-                c.doOutput = true
-                stream(file, c.outputStream, onProgress)
-                val body = check(c)
-                if (JSONObject(body).optInt("err", 0) != 0) throw PrintHostException("Duet upload failed")
-                if (startPrint) get("/rr_gcode?gcode=" + enc("M32 \"$path\""))
+                if (key == null) {
+                    val c = open("/rr_upload?name=" + enc(path) + "&time=" + enc(nowStamp()), "POST")
+                    c.setRequestProperty("Content-Type", "application/octet-stream")
+                    c.setFixedLengthStreamingMode(file.length())
+                    c.doOutput = true
+                    stream(file, c.outputStream, onProgress)
+                    if (JSONObject(check(c)).optInt("err", 0) != 0) throw PrintHostException("The Duet didn't accept the file")
+                    if (startPrint) get("/rr_gcode?gcode=" + enc("M32 \"$path\""))
+                    runCatching { get("/rr_disconnect") }
+                } else {
+                    val c = open("/machine/file/gcodes/" + enc(remoteName), "PUT")
+                    if (key.isNotEmpty()) c.setRequestProperty("X-Session-Key", key)
+                    c.setRequestProperty("Content-Type", "application/octet-stream")
+                    c.setFixedLengthStreamingMode(file.length())
+                    c.doOutput = true
+                    stream(file, c.outputStream, onProgress)
+                    check(c)
+                    if (startPrint) {
+                        val g = open("/machine/code", "POST")
+                        if (key.isNotEmpty()) g.setRequestProperty("X-Session-Key", key)
+                        g.setRequestProperty("Content-Type", "text/plain")
+                        g.doOutput = true
+                        g.outputStream.use { it.write("M32 \"$path\"".toByteArray()) }
+                        check(g)
+                    }
+                }
             }
         }
+        return if (startPrint) Sent.Started else Sent.Uploaded
     }
 
-    private fun multipart(path: String, file: File, name: String, fields: Map<String, String>, onProgress: (Float) -> Unit) {
+    private fun multipart(path: String, file: File, name: String, fields: Map<String, String>, onProgress: (Float) -> Unit): String {
         val boundary = "----OrcaMobile" + System.nanoTime()
         val c = open(path, "POST")
         c.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
@@ -109,7 +214,7 @@ class PrintHost(private val cfg: HostConfig) {
         out.write(headBytes)
         stream(file, out, onProgress, close = false)
         out.write(tailBytes); out.flush(); out.close()
-        check(c)
+        return check(c)
     }
 
     private fun stream(file: File, out: java.io.OutputStream, onProgress: (Float) -> Unit, close: Boolean = true) {
@@ -126,27 +231,74 @@ class PrintHost(private val cfg: HostConfig) {
         if (close) { out.flush(); out.close() }
     }
 
-    private fun open(path: String, method: String): HttpURLConnection {
+    private fun open(path: String, method: String, readTimeout: Int = 120000): HttpURLConnection {
         val c = URL(base + path).openConnection() as HttpURLConnection
         c.requestMethod = method
         c.connectTimeout = 8000
-        c.readTimeout = 120000
+        c.readTimeout = readTimeout
         if (cfg.apiKey.isNotBlank()) c.setRequestProperty("X-Api-Key", cfg.apiKey.trim())
         c.setRequestProperty("User-Agent", "OrcaMobile/0.1")
         return c
     }
 
-    private fun get(path: String): String = check(open(path, "GET"))
+    /** [quick]: a status question, which a printer answers at once or not at all. */
+    internal fun get(path: String, quick: Boolean = false): String = check(open(path, "GET", if (quick) 8000 else 120000))
+
+    /** A command with nothing to send but its address. The printer answers once it has carried it out, which can take a while. */
+    internal fun post(path: String): String {
+        val c = open(path, "POST")
+        c.setFixedLengthStreamingMode(0)
+        c.doOutput = true
+        c.outputStream.close()
+        return check(c)
+    }
+
+    /**
+     * A small file as it is: a picture the printer keeps. [address] is a path on this printer, or a whole address.
+     * Null when there is none there or it is larger than [limit].
+     */
+    internal fun bytes(address: String, limit: Int = 4 shl 20): ByteArray? = try {
+        val c = if (address.startsWith("http://") || address.startsWith("https://")) (URL(address).openConnection() as HttpURLConnection).also {
+            it.connectTimeout = 4000; it.readTimeout = 8000
+        } else open(address, "GET", 8000)
+        try {
+            if (c.responseCode !in 200..299) null
+            else c.inputStream.use { inp ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(32 * 1024)
+                while (out.size() <= limit) { val n = inp.read(buf); if (n < 0) break; out.write(buf, 0, n) }
+                if (out.size() > limit) null else out.toByteArray()
+            }
+        } finally { c.disconnect() }
+    } catch (e: Exception) { null }
+
+    /** The printer's address without the port its API listens on: where its web page and its camera are looked for. */
+    internal val hostAddress: String get() = URL(base).let { "${it.protocol}://${it.host}" }
 
     private fun check(c: HttpURLConnection): String {
-        val code = try { c.responseCode } catch (e: Exception) { throw PrintHostException(e.message ?: "Can't reach the printer") }
+        val code = try { c.responseCode } catch (e: Exception) {
+            val host = c.url.host
+            throw PrintHostException(when (e) {
+                is java.net.UnknownHostException -> "Can't find \"$host\" on the network. Try the printer's IP address."
+                is java.net.SocketTimeoutException, is java.net.ConnectException -> "Can't reach $host. Is the printer on, and is this phone on the same Wi-Fi?"
+                is javax.net.ssl.SSLException -> "Secure connection to $host failed. Try http:// instead of https://."
+                else -> e.message ?: "Can't reach the printer"
+            })
+        }
         val body = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: ""
         c.disconnect()
-        if (code == 401 || code == 403) throw PrintHostException("The printer refused the API key ($code)")
-        if (code !in 200..299) throw PrintHostException("Printer answered HTTP $code ${body.take(160)}")
+        if (code == 401 || code == 403) {
+            // Moonraker also answers 403 when asked to replace the very file it is printing
+            val said = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull().orEmpty()
+            if (code == 403 && (said.contains("loaded", true) || said.contains("in use", true)))
+                throw PrintHostException("The printer is printing a file with this name, so it can't be replaced right now.", code)
+            throw PrintHostException(if (cfg.apiKey.isBlank()) "The printer asks for an API key" else "The printer refused the API key", code)
+        }
+        if (code == 404) throw PrintHostException("That address answered, but not as ${cfg.type.label}. Check the connection type.", code)
+        if (code !in 200..299) throw PrintHostException("The printer answered with an error ($code) ${body.take(160)}".trim(), code)
         return body
     }
 
-    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+    internal fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
     private fun nowStamp() = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
 }

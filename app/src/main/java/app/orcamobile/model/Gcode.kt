@@ -1,13 +1,19 @@
 package app.orcamobile.model
 
+import android.util.Log
 import app.orcamobile.viewer.Toolpaths
 import java.io.File
-import kotlin.math.atan2
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class GcodeStats(
     val printTime: String? = null,
@@ -17,10 +23,8 @@ data class GcodeStats(
     val sizeBytes: Long = 0,
 )
 
-data class FeatureType(val name: String, val color: Int)
-
 object Gcode {
-    /** Orca-like feature colours. */
+    /** Orca's feature names and colours, in the order the legend shows them. */
     val featureColors: Map<String, Int> = linkedMapOf(
         "Outer wall" to 0xFFFF7F00.toInt(),
         "Inner wall" to 0xFFFFE64D.toInt(),
@@ -40,34 +44,127 @@ object Gcode {
         "Ironing" to 0xFFFF8C69.toInt(),
         "Custom" to 0xFF5ED194.toInt(),
     )
-    private const val OTHER = 0xFFCC9966.toInt()
 
-    fun parse(file: File, maxSegments: Int = 4_000_000): Pair<Toolpaths, GcodeStats> {
-        val seg = FloatArrayList(1 shl 16)
-        val col = FloatArrayList(1 shl 16)
+    /** What other slicers call the same features, so G-code made elsewhere is coloured too. */
+    private val aliases = mapOf(
+        "Internal Bridge" to "Bridge",
+        // PrusaSlicer / SuperSlicer
+        "External perimeter" to "Outer wall", "Perimeter" to "Inner wall", "Overhang perimeter" to "Overhang wall",
+        "Internal infill" to "Sparse infill", "Solid infill" to "Internal solid infill", "Top solid infill" to "Top surface",
+        "Bridge infill" to "Bridge", "Gap fill" to "Gap infill", "Skirt/Brim" to "Skirt",
+        "Support material" to "Support", "Support material interface" to "Support interface", "Wipe tower" to "Prime tower",
+        // Cura
+        "WALL-OUTER" to "Outer wall", "WALL-INNER" to "Inner wall", "FILL" to "Sparse infill", "SKIN" to "Top surface",
+        "SUPPORT" to "Support", "SUPPORT-INTERFACE" to "Support interface", "SKIRT" to "Skirt", "PRIME-TOWER" to "Prime tower",
+    )
+    private const val OTHER = 0xFFCC9966.toInt()
+    /** What the printer's own G-code draws (a line to prime the nozzle, at the edge of the plate) is no part of the print. */
+    private val CUSTOM = featureColors.getValue("Custom")
+
+    private fun colorOf(feature: String): Int = featureColors[feature] ?: aliases[feature]?.let { featureColors[it] } ?: OTHER
+
+    /** Moves that stay this close (mm) to a straight line are drawn as one segment. */
+    private const val MERGE_TOLERANCE = 0.02f
+
+    /**
+     * Reads the extrusion moves of a G-code file into [Toolpaths]: one record per drawn segment with its feature
+     * colour, the filament that printed it, line width and layer height, grouped by layer. Handles absolute/relative
+     * modes, G2/G3 arcs and both of Orca's comment dialects (";TYPE:" and Bambu's "; FEATURE:").
+     * [palette] gives the colour of each filament; without it the colours written in the file are used.
+     */
+    fun parse(file: File, maxSegments: Int = 2_000_000, palette: List<Int>? = null): Pair<Toolpaths, GcodeStats> {
+        val t0 = System.nanoTime()
+        var moves = 0
+        val maxBytes = maxSegments * Toolpaths.STRIDE
+        var buf = ByteBuffer.allocateDirect(min(1 shl 20, maxBytes)).order(ByteOrder.nativeOrder())
         val layerEnds = IntArrayList()
         val layerZ = FloatArrayList(256)
         var x = 0f; var y = 0f; var z = 0f; var e = 0f
         var absXYZ = true; var absE = true
         var color = OTHER
+        // the filament in use: "T1", or Orca's "; MANUAL_TOOL_CHANGE T1" when filaments are swapped by hand
+        var tool = 0; var toolsSeen = 0L
+        var fileColours: List<Int>? = null
+        var width = 0.45f; var height = 0.2f; var heightKnown = false
         var printTime: String? = null; var grams: String? = null; var mm: String? = null
         var lastLayerZ = -1f
         var segCount = 0
-        fun cr() = ((color shr 16) and 0xff) / 255f
-        fun cg() = ((color shr 8) and 0xff) / 255f
-        fun cb() = (color and 0xff) / 255f
-        fun newLayerIfNeeded() {
-            if (z != lastLayerZ) {
+        var truncated = false
+        // Orca marks layers in comments (;LAYER_CHANGE or "; CHANGE_LAYER" on Bambu printers). When they exist they
+        // decide the layers, so vase mode and Z hops don't split one; otherwise a layer starts when extrusion Z changes.
+        var markers = false; var pendingLayer = false; var markerZ = Float.NaN
+        var layerCountHint = 0
+        fun value(line: String) = line.substringAfter(if (line.contains('=')) "=" else ":").trim()
+
+        // The segment being built, A→B. Later moves extend it while every point passed stays within MERGE_TOLERANCE of
+        // the line from A: [loX,loY]..[hiX,hiY] is the wedge of directions from A that still satisfies all of them.
+        var has = false
+        var ax = 0f; var ay = 0f; var az = 0f; var bx = 0f; var by = 0f; var bz = 0f
+        var pc = 0; var pt = 0; var pw = 0f; var ph = 0f
+        var loX = 0f; var loY = 0f; var hiX = 0f; var hiY = 0f; var reach = 0f; var mergeable = false
+        // the box around the print itself
+        val box = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+
+        fun flush() {
+            if (!has) return
+            has = false
+            if (pc != CUSTOM) {
+                box[0] = min(box[0], min(ax, bx)); box[1] = min(box[1], min(ay, by)); box[2] = min(box[2], min(az, bz))
+                box[3] = max(box[3], max(ax, bx)); box[4] = max(box[4], max(ay, by)); box[5] = max(box[5], max(az, bz))
+            }
+            if (segCount >= maxSegments) { truncated = true; return }
+            if (buf.remaining() < Toolpaths.STRIDE) {
+                val bigger = ByteBuffer.allocateDirect(min(buf.capacity().toLong() * 2, maxBytes.toLong()).toInt()).order(ByteOrder.nativeOrder())
+                buf.flip(); bigger.put(buf); buf = bigger
+            }
+            buf.putFloat(ax); buf.putFloat(ay); buf.putFloat(az); buf.putFloat(bx); buf.putFloat(by); buf.putFloat(bz)
+            buf.put((pc shr 16).toByte()); buf.put((pc shr 8).toByte()); buf.put(pc.toByte()); buf.put(pt.toByte())
+            buf.putShort((pw.coerceIn(0.05f, Toolpaths.MAX_SIZE) / Toolpaths.MAX_SIZE * 65535f).toInt().toShort())
+            buf.putShort((ph.coerceIn(0.02f, Toolpaths.MAX_SIZE) / Toolpaths.MAX_SIZE * 65535f).toInt().toShort())
+            segCount++
+        }
+
+        fun newLayerIfNeeded(zNow: Float) {
+            if (markers) {
+                if (pendingLayer || layerZ.size == 0) {
+                    flush()
+                    if (layerZ.size > 0) layerEnds.add(segCount)
+                    layerZ.add(if (markerZ.isNaN()) zNow else markerZ); pendingLayer = false
+                }
+            } else if (lastLayerZ < 0f || abs(zNow - lastLayerZ) >= 0.03f) {
+                flush()
                 if (layerZ.size > 0) layerEnds.add(segCount)
-                layerZ.add(z); lastLayerZ = z
+                if (!heightKnown && lastLayerZ >= 0f && zNow - lastLayerZ in 0.03f..1.2f) height = zNow - lastLayerZ
+                layerZ.add(zNow); lastLayerZ = zNow
             }
         }
+
+        /** Narrows the wedge so that the point at ([vx],[vy]) from A, [d] away, stays within tolerance. */
+        fun narrow(vx: Float, vy: Float, d: Float, first: Boolean) {
+            val s = min(MERGE_TOLERANCE / d, 0.5f); val c = sqrt(1f - s * s)
+            val ux = vx / d; val uy = vy / d
+            val lx = ux * c + uy * s; val ly = -ux * s + uy * c // turned clockwise
+            val hx = ux * c - uy * s; val hy = ux * s + uy * c  // turned anticlockwise
+            if (first || loX * ly - loY * lx > 0f) { loX = lx; loY = ly }
+            if (first || hx * hiY - hy * hiX > 0f) { hiX = hx; hiY = hy }
+        }
+
         fun addSeg(x0: Float, y0: Float, z0: Float, x1: Float, y1: Float, z1: Float) {
-            if (segCount >= maxSegments) return
-            newLayerIfNeeded()
-            seg.add(x0); seg.add(y0); seg.add(z0); seg.add(x1); seg.add(y1); seg.add(z1)
-            col.add(cr()); col.add(cg()); col.add(cb())
-            segCount++
+            moves++
+            newLayerIfNeeded(z1)
+            if (has && mergeable && z0 == z1 && z1 == bz && pc == color && pt == tool && pw == width && ph == height &&
+                abs(bx - x0) < 1e-4f && abs(by - y0) < 1e-4f) {
+                val vx = x1 - ax; val vy = y1 - ay; val d = sqrt(vx * vx + vy * vy)
+                if (d > reach && loX * vy - loY * vx >= 0f && vx * hiY - vy * hiX >= 0f) {
+                    bx = x1; by = y1; reach = d; narrow(vx, vy, d, false); return
+                }
+            }
+            flush()
+            has = true; ax = x0; ay = y0; az = z0; bx = x1; by = y1; bz = z1; pc = color; pt = tool; pw = width; ph = height
+            toolsSeen = toolsSeen or (1L shl tool)
+            val vx = x1 - x0; val vy = y1 - y0; val d = sqrt(vx * vx + vy * vy)
+            mergeable = z0 == z1 && d > 1e-5f
+            if (mergeable) { reach = d; narrow(vx, vy, d, true) }
         }
 
         file.bufferedReader().useLines { lines ->
@@ -75,41 +172,82 @@ object Gcode {
                 if (raw.isEmpty()) continue
                 if (raw[0] == ';') {
                     when {
-                        raw.startsWith(";TYPE:") -> color = featureColors[raw.substring(6).trim()] ?: OTHER
-                        raw.startsWith("; estimated printing time") -> printTime = raw.substringAfter("=").trim()
-                        raw.startsWith("; total filament weight [g]") || raw.startsWith("; filament used [g]") -> grams = raw.substringAfter("=").trim()
-                        raw.startsWith("; filament used [mm]") -> mm = raw.substringAfter("=").trim()
-                        raw.startsWith("; model printing time") -> if (printTime == null) printTime = raw.substringAfter(":").substringBefore(";").trim()
+                        raw.startsWith(";TYPE:") -> color = colorOf(raw.substring(6).trim())
+                        raw.startsWith("; FEATURE:") -> color = colorOf(raw.substring(10).trim())
+                        raw.startsWith(";WIDTH:") -> raw.substring(7).trim().toFloatOrNull()?.let { if (it > 0f) width = it }
+                        raw.startsWith("; LINE_WIDTH:") -> raw.substring(13).trim().toFloatOrNull()?.let { if (it > 0f) width = it }
+                        raw.startsWith(";HEIGHT:") -> raw.substring(8).trim().toFloatOrNull()?.let { if (it > 0f) { height = it; heightKnown = true } }
+                        raw.startsWith("; LAYER_HEIGHT:") -> raw.substring(15).trim().toFloatOrNull()?.let { if (it > 0f) { height = it; heightKnown = true } }
+                        raw.startsWith(";LAYER_CHANGE") || raw.startsWith("; CHANGE_LAYER") -> {
+                            flush()
+                            if (!markers) { markers = true; layerEnds.clear(); layerZ.clear() } // start G-code moves join the first layer
+                            pendingLayer = true; markerZ = Float.NaN
+                        }
+                        raw.startsWith(";Z:") -> markerZ = raw.substring(3).trim().toFloatOrNull() ?: Float.NaN
+                        raw.startsWith("; Z_HEIGHT:") -> markerZ = raw.substring(11).trim().toFloatOrNull() ?: Float.NaN
+                        raw.startsWith("; estimated printing time") -> printTime = value(raw)
+                        raw.startsWith("; total estimated time") -> printTime = value(raw)
+                        raw.startsWith("; model printing time") -> printTime = raw.substringAfter("total estimated time:", raw.substringAfter(":")).substringBefore(";").trim()
+                        raw.startsWith("; total filament weight [g]") || raw.startsWith("; total filament used [g]") || raw.startsWith("; filament used [g]") -> grams = value(raw)
+                        raw.startsWith("; total filament length [mm]") || raw.startsWith("; filament used [mm]") -> mm = value(raw)
+                        raw.startsWith("; total layer number") || raw.startsWith("; total layers count") -> layerCountHint = value(raw).toIntOrNull() ?: 0
+                        raw.startsWith("; MANUAL_TOOL_CHANGE T") -> raw.substring(22).trim().toIntOrNull()?.let { if (it in 0 until Toolpaths.MAX_TOOLS) tool = it }
+                        raw.startsWith("; filament_colour =") -> fileColours = value(raw).split(';').map { c ->
+                            runCatching { android.graphics.Color.parseColor(c.trim().take(7)) }.getOrDefault(OTHER)
+                        }
                     }
                     continue
                 }
-                val line = raw.substringBefore(';').trim()
-                if (line.isEmpty()) continue
-                val sp = line.indexOf(' ')
-                val cmd = if (sp < 0) line else line.substring(0, sp)
-                when (cmd) {
-                    "G0", "G1", "G2", "G3" -> {
+                val semi = raw.indexOf(';')
+                val line = (if (semi < 0) raw else raw.substring(0, semi)).trim()
+                val n = line.length
+                if (n < 2) continue
+                val letter = line[0]
+                if (letter == 'T') {
+                    // a tool change; Bambu's T255/T1000… housekeeping commands are not filaments
+                    line.substring(1).toIntOrNull()?.let { if (it in 0 until Toolpaths.MAX_TOOLS) tool = it }
+                    continue
+                }
+                if (letter != 'G' && letter != 'M') continue
+                // command number, e.g. the 1 of "G1"; anything else ("G92.1", "M204") is not ours
+                var p = 1; var num = 0
+                while (p < n && line[p] in '0'..'9' && p < 5) { num = num * 10 + (line[p] - '0'); p++ }
+                if (p == 1 || (p < n && line[p] != ' ')) continue
+                if (letter == 'M') {
+                    if (num == 82) absE = true else if (num == 83) absE = false
+                    continue
+                }
+                when (num) {
+                    0, 1, 2, 3 -> {
                         var nx = x; var ny = y; var nz = z; var ne = e
                         var i = 0f; var j = 0f; var hasE = false
-                        for (w in line.split(' ')) {
-                            if (w.length < 2) continue
-                            val v = w.substring(1).toFloatOrNull() ?: continue
-                            when (w[0]) {
-                                'X' -> nx = if (absXYZ) v else x + v
-                                'Y' -> ny = if (absXYZ) v else y + v
-                                'Z' -> nz = if (absXYZ) v else z + v
-                                'E' -> { ne = if (absE) v else e + v; hasE = true }
-                                'I' -> i = v
-                                'J' -> j = v
+                        // hand-rolled word scan: this runs once per line of a file that can be hundreds of megabytes
+                        while (p < n) {
+                            while (p < n && line[p] == ' ') p++
+                            if (p >= n) break
+                            val word = line[p]
+                            var q = p + 1
+                            while (q < n && line[q] != ' ') q++
+                            if (q > p + 1) {
+                                val v = parseFloat(line, p + 1, q)
+                                if (!v.isNaN()) when (word) {
+                                    'X' -> nx = if (absXYZ) v else x + v
+                                    'Y' -> ny = if (absXYZ) v else y + v
+                                    'Z' -> nz = if (absXYZ) v else z + v
+                                    'E' -> { ne = if (absE) v else e + v; hasE = true }
+                                    'I' -> i = v
+                                    'J' -> j = v
+                                }
                             }
+                            p = q
                         }
-                        val extruding = hasE && ne > e + 1e-6f
-                        if (extruding) {
-                            if (cmd == "G2" || cmd == "G3") {
+                        // only moves that lay plastic along the bed are drawn; retractions and Z moves are not
+                        if (hasE && ne > e + 1e-6f && (nx != x || ny != y)) {
+                            if (num >= 2) {
                                 val cx = x + i; val cy = y + j
                                 val r = hypot(i, j)
-                                val a0 = atan2(y - cy, x - cx); var a1 = atan2(ny - cy, nx - cx)
-                                val cw = cmd == "G2"
+                                val a0 = atan2(y - cy, x - cx); val a1 = atan2(ny - cy, nx - cx)
+                                val cw = num == 2
                                 var da = a1 - a0
                                 if (cw && da >= 0) da -= (2 * Math.PI).toFloat()
                                 if (!cw && da <= 0) da += (2 * Math.PI).toFloat()
@@ -121,33 +259,55 @@ object Gcode {
                                     val qy = if (s == steps) ny else cy + r * sin(a)
                                     addSeg(px, py, nz, qx, qy, nz); px = qx; py = qy
                                 }
-                                a1 = 0f
-                            } else addSeg(x, y, nz, nx, ny, nz)
+                            } else addSeg(x, y, z, nx, ny, nz)
                         }
                         x = nx; y = ny; z = nz; e = ne
                     }
-                    "G90" -> { absXYZ = true; absE = true }
-                    "G91" -> { absXYZ = false; absE = false }
-                    "M82" -> absE = true
-                    "M83" -> absE = false
-                    "G92" -> for (w in line.split(' ')) if (w.startsWith("E")) e = w.substring(1).toFloatOrNull() ?: e
+                    90 -> { absXYZ = true; absE = true }
+                    91 -> { absXYZ = false; absE = false }
+                    92 -> for (w in line.split(' ')) if (w.startsWith("E")) e = w.substring(1).toFloatOrNull() ?: e
                 }
             }
         }
+        flush()
         if (layerZ.size > 0) layerEnds.add(segCount)
-        val tp = Toolpaths(seg.toArray(), col.toArray(), layerEnds.toArray(), layerZ.toArray())
-        return tp to GcodeStats(printTime, grams, mm, layerZ.size, file.length())
+        buf.flip()
+        val colours = palette ?: fileColours ?: emptyList()
+        val tp = Toolpaths(buf, segCount, layerEnds.toArray(), layerZ.toArray(), truncated,
+            toolMask = if (toolsSeen == 0L) 1L else toolsSeen, palette = IntArray(Toolpaths.MAX_TOOLS) { colours.getOrElse(it) { OTHER } },
+            bounds = box.takeIf { it[3] >= it[0] })
+        Log.i("OrcaCore", "preview: $moves extrusion moves -> $segCount segments, ${layerZ.size} layers, ${file.length() / 1024} KB in ${(System.nanoTime() - t0) / 1_000_000} ms" + if (truncated) " (truncated)" else "")
+        return tp to GcodeStats(printTime, grams, mm, if (layerCountHint > 0) layerCountHint else layerZ.size, file.length())
+    }
+
+    /** Float.parseFloat on a slice without allocating the substring; NaN when it isn't a number. */
+    private fun parseFloat(s: String, from: Int, to: Int): Float {
+        var i = from
+        var neg = false
+        if (i < to && (s[i] == '-' || s[i] == '+')) { neg = s[i] == '-'; i++ }
+        var whole = 0L; var frac = 0L; var fracDiv = 1L; var digits = 0
+        while (i < to && s[i] in '0'..'9') { if (digits < 17) whole = whole * 10 + (s[i] - '0'); i++; digits++ }
+        if (i < to && s[i] == '.') {
+            i++
+            while (i < to && s[i] in '0'..'9') { if (fracDiv < 1_000_000_000L) { frac = frac * 10 + (s[i] - '0'); fracDiv *= 10 }; i++; digits++ }
+        }
+        // exponents, over-long numbers and anything odd take the slow, exact path
+        if (digits == 0 || digits > 17 || i != to) return s.substring(from, to).toFloatOrNull() ?: Float.NaN
+        val v = (whole + frac.toDouble() / fracDiv).toFloat()
+        return if (neg) -v else v
     }
 }
 
 class FloatArrayList(cap: Int) {
     private var a = FloatArray(cap); var size = 0; private set
     fun add(v: Float) { if (size == a.size) a = a.copyOf(a.size * 2); a[size++] = v }
+    fun clear() { size = 0 }
     fun toArray() = a.copyOf(size)
 }
 
 class IntArrayList {
     private var a = IntArray(256); var size = 0; private set
     fun add(v: Int) { if (size == a.size) a = a.copyOf(a.size * 2); a[size++] = v }
+    fun clear() { size = 0 }
     fun toArray() = a.copyOf(size)
 }

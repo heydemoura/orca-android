@@ -5,11 +5,13 @@ import java.io.File
 import java.util.zip.ZipInputStream
 
 object Assets {
-    /** Unpacks assets/resources.zip (Orca's profiles) into filesDir/resources once per app version. */
+    /** Unpacks assets/resources.zip (Orca's profiles and data files) into filesDir/resources when the bundle changes. */
     fun ensureProfiles(ctx: Context, status: (String) -> Unit): File {
         val dir = File(ctx.filesDir, "resources")
         val stamp = File(dir, ".stamp")
-        val version = ctx.packageManager.getPackageInfo(ctx.packageName, 0).let { "${it.longVersionCode}-${it.lastUpdateTime}" }
+        // version + size of the bundle: reinstalling the same build doesn't unpack 15,000 files again
+        val size = ctx.assets.open("resources.zip").use { it.available() }
+        val version = "${ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode}-$size"
         if (stamp.exists() && stamp.readText() == version) return dir
         status("Unpacking printer profiles…")
         dir.deleteRecursively(); dir.mkdirs()
