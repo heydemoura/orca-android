@@ -105,7 +105,7 @@ fun SlotBar(s: AppState) {
         }
         if (s.slots.size > 1) TextButton(onClick = {
             // nothing is lost by removing a slot no model uses and nobody edited
-            if (s.slotUsers(active) > 0 || s.slots[active].overrides.isNotEmpty()) confirmRemove = active else s.removeSlot(active)
+            if (s.slotUsers(active) + s.slotUsersElsewhere(active) > 0 || s.slots[active].overrides.isNotEmpty()) confirmRemove = active else s.removeSlot(active)
         }) {
             Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Remove")
         }
@@ -122,18 +122,21 @@ fun SlotBar(s: AppState) {
         if (i in s.slots.indices) ColorDialog("Colour of filament ${i + 1}", s.slots[i].color, onDismiss = { colorFor = null }) { s.setSlotColor(i, it); colorFor = null }
     }
     confirmRemove?.let { i ->
-        val users = s.slotUsers(i)
+        // the models on the plates that aren't on screen lose it just the same
+        val elsewhere = s.slotUsersElsewhere(i)
+        val users = s.slotUsers(i) + elsewhere
         AlertDialog(
             onDismissRequest = { confirmRemove = null },
             title = { Text("Remove filament ${i + 1}?") },
             text = {
                 Text(buildString {
                     // a model whose own filament this is goes to the first one; a part or a painted colour goes back to its model's
-                    val own = s.objects.count { it.filament == i }
+                    val own = s.objects.count { it.filament == i } + s.slotUsersElsewhere(i, own = true)
                     if (own > 0) append(if (own == 1) "The model that prints with it goes back to filament ${if (i == 0) 2 else 1}. " else "The $own models that print with it go back to filament ${if (i == 0) 2 else 1}. ")
                     if (users > own) append("Parts and painted colours that use it print with the filament of their model instead. ")
                     if (s.slots.getOrNull(i)?.overrides?.isNotEmpty() == true) append("Its edited settings are dropped. ")
                     append("The filaments after it move up one number.")
+                    if (elsewhere > 0) append(" That goes for every plate of the project.")
                 })
             },
             confirmButton = { Button(onClick = { s.removeSlot(i); confirmRemove = null }) { Text("Remove") } },

@@ -11,10 +11,10 @@ import java.io.File
  */
 data class ProjectInfo(
     val id: String, val name: String, val created: Long, val modified: Long,
-    val models: Int, val printer: String, val filaments: Int, val files: Set<String>,
+    val models: Int, val printer: String, val filaments: Int, val files: Set<String>, val plates: Int = 1,
 ) {
-    /** "2 models", for the lists. */
-    val modelsText: String get() = when (models) { 0 -> "Empty plate"; 1 -> "1 model"; else -> "$models models" }
+    /** "2 models", "5 models on 2 plates": for the lists. */
+    val modelsText: String get() = ProjectStore.modelsText(models, plates)
 }
 
 /**
@@ -35,7 +35,7 @@ class ProjectStore(private val dir: File) {
 
     private fun info(o: JSONObject) = ProjectInfo(
         o.getString("id"), o.getString("name"), o.optLong("created"), o.optLong("modified"), o.optInt("models"), o.optString("printer"),
-        o.optInt("filaments", 1), o.optJSONArray("files").strings().toSet())
+        o.optInt("filaments", 1), o.optJSONArray("files").strings().toSet(), o.optInt("plates", 1).coerceAtLeast(1))
 
     /** What a project holds, by [KEYS]; null when it is gone or can't be read. */
     fun state(id: String): Map<String, String>? = runCatching {
@@ -46,7 +46,7 @@ class ProjectStore(private val dir: File) {
     /** Written beside the file it replaces and then put in its place, so a project is never left half written. */
     fun write(p: ProjectInfo, state: Map<String, String>) {
         val o = JSONObject().put("v", 1).put("id", p.id).put("name", p.name).put("created", p.created).put("modified", p.modified)
-            .put("models", p.models).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
+            .put("models", p.models).put("plates", p.plates).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
             .put("state", JSONObject().apply { for (k in KEYS) state[k]?.let { put(k, it) } })
         val tmp = File(dir, "${p.id}.json.tmp")
         tmp.writeText(o.toString())
@@ -70,10 +70,11 @@ class ProjectStore(private val dir: File) {
         /**
          * What makes a plate, as the app keeps it between runs: the printer and its edits, the process and its edits,
          * the plate type, the filaments with their colours and edits, the purge volumes typed in, the models and
-         * where the prime tower stands. How the printer is reached and what the calibration tests found belong to
-         * the phone, not to a project.
+         * where the prime tower stands, and the other plates when there are several ("plates": the one on screen is
+         * under "plate" and "tower", as when there was only one). How the printer is reached and what the
+         * calibration tests found belong to the phone, not to a project.
          */
-        val KEYS = listOf("vendor", "printer", "process", "ovr_printer", "ovr_print", "ovr_project", "slots", "flush_edits", "plate", "tower", "filament")
+        val KEYS = listOf("vendor", "printer", "process", "ovr_printer", "ovr_print", "ovr_project", "slots", "flush_edits", "plate", "tower", "filament", "plates")
 
         /** The files a saved plate (the text under "plate") is made of, by name. */
         fun filesOf(plate: String?): Set<String> {
@@ -85,6 +86,31 @@ class ProjectStore(private val dir: File) {
                 for (p in paths) out.add(File(p).name)
             }
             return out
+        }
+
+        /** The plates that are not on screen, out of the text under "plates": the models of each, as saved. */
+        fun parkedPlates(plates: String?): List<String> {
+            val list = runCatching { JSONObject(plates ?: return emptyList()).optJSONArray("list") }.getOrNull() ?: return emptyList()
+            return (0 until list.length()).mapNotNull { i -> list.optJSONObject(i)?.optJSONArray("objects")?.toString() }
+        }
+
+        /** How many plates a saved state has. */
+        fun plateCount(state: Map<String, String>): Int =
+            runCatching { JSONObject(state["plates"] ?: return 1).optJSONArray("list")?.length() }.getOrNull()?.coerceAtLeast(1) ?: 1
+
+        /** How many models a saved state has, on all of its plates. */
+        fun modelCount(state: Map<String, String>): Int =
+            (listOf(state["plate"]) + parkedPlates(state["plates"])).sumOf { p -> runCatching { JSONArray(p ?: "[]").length() }.getOrDefault(0) }
+
+        /** Every model file a saved state uses, on all of its plates. */
+        fun filesOfState(state: Map<String, String>): Set<String> =
+            filesOf(state["plate"]) + parkedPlates(state["plates"]).flatMap { filesOf(it) }
+
+        fun modelsText(models: Int, plates: Int) = when {
+            plates > 1 -> (if (models == 1) "1 model" else "$models models") + " on $plates plates"
+            models == 0 -> "Empty plate"
+            models == 1 -> "1 model"
+            else -> "$models models"
         }
 
         /** A name as a file name: what a phone, a computer and a share sheet all take. */

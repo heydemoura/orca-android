@@ -130,6 +130,7 @@ fun ObjectSheet(s: AppState) {
 
 // ---------------------------------------------------------------- move
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MoveTool(s: AppState, o: PlacedObject) {
     SectionLabel("Position on the plate")
@@ -142,6 +143,16 @@ private fun MoveTool(s: AppState, o: PlacedObject) {
         Icon(Icons.Outlined.CenterFocusStrong, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Centre on plate")
     }
     Hint("On the plate, long-press a model and drag it to move it by hand.")
+    // to another plate of the project: each plate is sliced and printed on its own
+    SectionLabel("Plate")
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        s.plates.forEachIndexed { i, _ ->
+            FilterChip(i == s.plateAt, { if (i != s.plateAt) s.moveToPlate(o.id, i) }, label = { Text(s.plateName(i), maxLines = 1, overflow = TextOverflow.Ellipsis) })
+        }
+        AssistChip(onClick = { s.moveToPlate(o.id, -1) }, label = { Text("New plate") }, leadingIcon = { Icon(Icons.Filled.Add, null, Modifier.size(18.dp)) })
+    }
+    Hint(if (s.plates.size > 1) "Tap a plate to move this model there. Each plate is sliced and printed on its own."
+         else "A project can have several plates, each sliced and printed on its own. New plate moves this model to one.")
 }
 
 // ---------------------------------------------------------------- rotate

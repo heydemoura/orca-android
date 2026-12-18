@@ -536,17 +536,55 @@ std::vector<std::string> split_lines(const std::string& s)
     return v;
 }
 
+// What a project file says about its plates: their names in order, and for each of the file's
+// objects the plate it stands on (-1 when the file doesn't say). Empty for a file without plates.
+struct FilePlates {
+    std::vector<std::string> names;
+    std::vector<int>         of;
+};
+
 // Files already read during one request: a plate often holds several objects out of one file.
-using FileCache = std::map<std::string, std::unique_ptr<Model>>;
+struct FileCache {
+    std::map<std::string, std::unique_ptr<Model>> models;
+    std::map<std::string, FilePlates>             plates;
+};
 
 const Model& read_file(const std::string& path, FileCache& cache)
 {
-    auto it = cache.find(path);
-    if (it == cache.end())
+    auto it = cache.models.find(path);
+    if (it == cache.models.end()) {
+        PlateDataPtrs plates;
         // LoadModel is what makes the 3MF readers import geometry.
-        it = cache.emplace(path, std::unique_ptr<Model>(new Model(Model::read_from_file(
-                 path, nullptr, nullptr, LoadStrategy::LoadModel | LoadStrategy::AddDefaultInstances)))).first;
+        it = cache.models.emplace(path, std::unique_ptr<Model>(new Model(Model::read_from_file(
+                 path, nullptr, nullptr, LoadStrategy::LoadModel | LoadStrategy::AddDefaultInstances, &plates)))).first;
+        // A plate lists its objects by the numbers they have in the file; the reader leaves each
+        // object's instance with the id its plate entry carries, which is what tells them apart here.
+        FilePlates& info = cache.plates[path];
+        std::map<size_t, int> plate_of_id;
+        for (size_t k = 0; k < plates.size(); ++k) {
+            info.names.push_back(plates[k]->plate_name);
+            for (const auto& entry : plates[k]->obj_inst_map)
+                if (entry.second.second > 0) plate_of_id.emplace((size_t)entry.second.second, (int)k);
+        }
+        for (const ModelObject* mo : it->second->objects) {
+            int plate = -1;
+            if (!mo->instances.empty()) {
+                auto found = plate_of_id.find(mo->instances.front()->loaded_id);
+                if (found != plate_of_id.end()) plate = found->second;
+            }
+            info.of.push_back(plate);
+        }
+        release_PlateData_list(plates);
+    }
     return *it->second;
+}
+
+// The plates of a file that was read (see read_file).
+const FilePlates& file_plates(const std::string& path, FileCache& cache)
+{
+    static const FilePlates none;
+    auto it = cache.plates.find(path);
+    return it == cache.plates.end() ? none : it->second;
 }
 
 // ---------------------------------------------------------------- what is painted on a model
@@ -653,6 +691,7 @@ void read_paint(ModelObject& mo, const std::string& path)
 struct FileFacts {
     int   filament = 0;             // the filament number the file gives the object, 0 = none
     Vec3d origin = Vec3d::Zero();   // where its centre sits in the file's own coordinates
+    int   plate = -1;               // which of the file's plates it stands on, -1 = the file doesn't say
 };
 
 // ---------------------------------------------------------------- settings of a model's own
@@ -826,6 +865,10 @@ ModelObject* load_merged(Model& model, const std::vector<std::string>& files, in
             if (f > 0 || pick < 0 || index++ == pick) sources.push_back(src);
     }
     if (sources.empty()) throw Slic3r::RuntimeError("No objects in " + (paths.empty() ? std::string("the file") : paths.front()));
+    if (facts && pick >= 0) {
+        const FilePlates& plates = file_plates(paths.front(), cache);
+        if (pick < (int)plates.of.size()) facts->plate = plates.of[pick];
+    }
     ModelObject* mo = merge_objects(model, sources, fs::path(paths.front()).stem().string(), facts, extras);
     for (const std::string& file : files)
         if (is_paint_file(file)) read_paint(*mo, file);
@@ -1742,7 +1785,8 @@ struct PictureMesh {
     const indexed_triangle_set& triangles() const { return its ? *its : own; }
 };
 
-std::vector<PictureMesh> picture_meshes(const Model& model, const std::vector<Rgba>& colours)
+// The models of `model` from number `from` up to (not including) `to`, as what a picture is drawn of.
+std::vector<PictureMesh> picture_meshes(const Model& model, const std::vector<Rgba>& colours, size_t from = 0, size_t to = size_t(-1))
 {
     std::vector<PictureMesh> out;
     auto colour_of = [&](int filament) {
@@ -1751,7 +1795,8 @@ std::vector<PictureMesh> picture_meshes(const Model& model, const std::vector<Rg
         if (c.r < 51 && c.g < 51 && c.b < 51) c.r = c.g = c.b = 51;
         return c;
     };
-    for (const ModelObject* mo : model.objects) {
+    for (size_t number = from; number < to && number < model.objects.size(); ++number) {
+        const ModelObject* mo = model.objects[number];
         if (mo->instances.empty()) continue;
         const Transform3d instance = mo->instances.front()->get_matrix();
         for (const ModelVolume* mv : mo->volumes) {
@@ -3313,20 +3358,33 @@ FN(layerProfile)(JNIEnv* env, jobject, jstring jreq)
 
 // ---------------------------------------------------------------- projects
 
-// The plate of a slice request as the model a slice starts from: every object where it stands with
-// what it has of its own, and the layer heights of those that follow a recipe, worked out the way
-// a slice works them out.
-void plate_model(Model& model, const json& req, const Setup& setup)
+// An object of a request, and where the plate it stands on begins among the plates of a project.
+struct Standing {
+    const json* object;
+    Vec3d       plate_origin;
+};
+
+// The objects of a request as the model a slice starts from: each where it stands with what it has
+// of its own, and the layer heights of those that follow a recipe, worked out the way a slice works
+// them out.
+void plate_model(Model& model, const std::vector<Standing>& objects, const Setup& setup)
 {
     const DynamicPrintConfig& config = setup.config;
-    const json& objects = req.at("objects");
+    const size_t first = model.objects.size();
     {
         FileCache files;
-        for (auto& o : objects) add_plate_object(model, o, setup.filaments, files, config.opt_float("layer_height"));
+        for (const Standing& st : objects) {
+            ModelObject* mo = add_plate_object(model, *st.object, setup.filaments, files, config.opt_float("layer_height"));
+            if (!st.plate_origin.isZero())
+                for (ModelInstance* instance : mo->instances) instance->set_offset(instance->get_offset() + st.plate_origin);
+        }
     }
+    auto recipe_of = [&](size_t i) -> const json* {
+        const json& o = *objects[i].object;
+        return o.contains("layers") && o["layers"].is_object() ? &o["layers"] : nullptr;
+    };
     bool recipes = false;
-    for (size_t i = 0; i < model.objects.size() && i < objects.size(); ++i)
-        recipes |= objects[i].contains("layers") && objects[i]["layers"].is_object();
+    for (size_t i = 0; i < objects.size() && first + i < model.objects.size(); ++i) recipes |= recipe_of(i) != nullptr;
     if (!recipes) return;
     // the recipe needs the slicing parameters of an applied print, as in a slice
     Print print;
@@ -3334,12 +3392,23 @@ void plate_model(Model& model, const json& req, const Setup& setup)
     print.set_plate_origin(Vec3d::Zero());
     Model::setExtruderParams(config, (int)setup.filaments);
     print.apply(model, setup.for_print);
-    for (size_t i = 0; i < model.objects.size() && i < objects.size(); ++i) {
-        const json& o = objects[i];
-        if (!o.contains("layers") || !o["layers"].is_object()) continue;
-        std::vector<double> profile = variable_profile(config, *model.objects[i], print.shrinkage_compensation(), o["layers"]);
-        if (!profile.empty()) model.objects[i]->layer_height_profile.set(std::move(profile));
+    for (size_t i = 0; i < objects.size() && first + i < model.objects.size(); ++i) {
+        const json* recipe = recipe_of(i);
+        if (!recipe) continue;
+        std::vector<double> profile = variable_profile(config, *model.objects[first + i], print.shrinkage_compensation(), *recipe);
+        if (!profile.empty()) model.objects[first + i]->layer_height_profile.set(std::move(profile));
     }
+}
+
+// Where plate `index` of `count` begins: the desktop lays the plates of a project out in a grid,
+// a fifth of a plate apart, rows going down, as many columns as the square of them needs
+// (PartPlateList::compute_origin; it takes the size of the plate in whole millimetres).
+Vec3d plate_origin(const BoundingBoxf& bed, int index, int count)
+{
+    const double root = std::sqrt((double)std::max(1, count));
+    const int cols = root > std::round(root) ? (int)std::round(root) + 1 : (int)std::round(root);
+    const double w = std::floor(bed.size().x() + 1e-6), d = std::floor(bed.size().y() + 1e-6);
+    return Vec3d((index % cols) * w * 1.2, -(index / cols) * d * 1.2, 0.);
 }
 
 // With several filaments their edits go onto the assembled settings (see build_config), so the
@@ -3366,11 +3435,13 @@ void note_slot_edits(DynamicPrintConfig& project, const json& req, size_t n)
     if (any) project.set_key_value("different_settings_to_system", new ConfigOptionStrings(lists));
 }
 
-// The plate as a project file of OrcaSlicer's own kind (3MF), the way the desktop writes one with
-// "Save project": the models where they stand with their parts, their paint and what they have of
-// their own, the plate with its picture, and every setting in use with the edits made on the
-// presets. The desktop opens it as a project; any other slicer reads the models out of it.
-// Request: the settings and objects of a slice request plus {output, title?}. Answer: {ok, path, objects}.
+// The plates in use as a project file of OrcaSlicer's own kind (3MF), the way the desktop writes
+// one with "Save project": the models where they stand with their parts, their paint and what they
+// have of their own, each plate with its name and picture, and every setting in use with the edits
+// made on the presets. The desktop opens it as a project; any other slicer reads the models out of it.
+// Request: the settings of a slice request plus {output, title?} and either `objects` (and `tower`),
+// one plate, or plates:[{name?, objects:[…], tower?:{x,y}}], which the desktop finds laid out in its
+// grid. Answer: {ok, path, objects, plates}.
 FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
 {
     json result;
@@ -3380,6 +3451,17 @@ FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
         const std::string output = req.at("output").get<std::string>();
         Setup setup = build_config(req);
 
+        // the plates: the request's list, or the one plate a slice request describes
+        json one = json::array();
+        if (!(req.contains("plates") && req["plates"].is_array() && !req["plates"].empty())) {
+            json plate = {{"objects", req.contains("objects") ? req["objects"] : json::array()}};
+            if (req.contains("tower")) plate["tower"] = req["tower"];
+            one.push_back(std::move(plate));
+        }
+        const json& plates = one.empty() ? req["plates"] : one;
+        const int count = (int)plates.size();
+        const BoundingBoxf bed = plate_of(setup.config);
+
         Model model;
         // The writer keeps its scratch files in a folder that belongs to the model. A model that
         // still has one when it goes hands it to Orca's backup thread, which this app doesn't run:
@@ -3388,7 +3470,15 @@ FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
             Model& model;
             ~Scratch() { try { model.remove_backup_path_if_exist(); } catch (...) {} }
         } scratch{model};
-        plate_model(model, req, setup);
+        std::vector<Standing> standing;
+        std::vector<std::pair<size_t, size_t>> span;   // the model numbers of each plate: first, one past the last
+        for (int k = 0; k < count; ++k) {
+            const json none = json::array();
+            const json& objects = plates[k].contains("objects") && plates[k]["objects"].is_array() ? plates[k]["objects"] : none;
+            span.emplace_back(standing.size(), standing.size() + objects.size());
+            for (const json& o : objects) standing.push_back({&o, plate_origin(bed, k, count)});
+        }
+        plate_model(model, standing, setup);
         if (model.objects.empty()) throw Slic3r::RuntimeError("There is nothing on the plate to save");
         // A part out of a plain mesh file is called after that file, and the app keeps its copies
         // under a time stamp ("1797554230334_cube20.stl"): the stamp is no part of the name.
@@ -3410,27 +3500,49 @@ FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
         for (const char* key : {"print_host", "print_host_webui", "printhost_apikey", "printhost_cafile", "printhost_user", "printhost_password", "printhost_port"})
             project.erase(key);
         note_slot_edits(project, req, setup.filaments);
+        // the tower has a place on every plate; a plate that hasn't had one yet gets the first one's
+        if (count > 1) {
+            std::vector<double> xs, ys;
+            const auto* x0 = project.option<ConfigOptionFloats>("wipe_tower_x");
+            const auto* y0 = project.option<ConfigOptionFloats>("wipe_tower_y");
+            double x = x0 && !x0->values.empty() ? x0->values.front() : 15., y = y0 && !y0->values.empty() ? y0->values.front() : 220.;
+            bool first = true;
+            for (const json& plate : plates)
+                if (first && plate.contains("tower") && plate["tower"].is_object()) { x = plate["tower"].value("x", x); y = plate["tower"].value("y", y); first = false; }
+            for (const json& plate : plates) {
+                const bool own = plate.contains("tower") && plate["tower"].is_object();
+                xs.push_back(own ? plate["tower"].value("x", x) : x);
+                ys.push_back(own ? plate["tower"].value("y", y) : y);
+            }
+            project.option<ConfigOptionFloats>("wipe_tower_x", true)->values = xs;
+            project.option<ConfigOptionFloats>("wipe_tower_y", true)->values = ys;
+        }
 
         std::vector<Rgba> colours;
         for (const std::string& c : texts_of(setup.config, "filament_colour")) colours.push_back(parse_colour(c));
-        ThumbnailData picture = draw_picture(picture_meshes(model, colours), 512, 512);   // the desktop's size
 
-        PlateData plate;
-        plate.plate_index = 0;
-        for (size_t i = 0; i < model.objects.size(); ++i) plate.objects_and_instances.emplace_back(int(i), 0);
-        if (picture.is_valid()) plate.plate_thumbnail = picture;
-
+        std::vector<PlateData> data(count);
+        std::vector<ThumbnailData> pictures(count);
         StoreParams params;
-        params.path = output;
+        for (int k = 0; k < count; ++k) {
+            data[k].plate_index = k;
+            data[k].plate_name = plates[k].value("name", std::string());
+            for (size_t i = span[k].first; i < span[k].second && i < model.objects.size(); ++i) data[k].objects_and_instances.emplace_back(int(i), 0);
+            if (span[k].second > span[k].first)
+                pictures[k] = draw_picture(picture_meshes(model, colours, span[k].first, span[k].second), 512, 512);   // the desktop's size
+            if (pictures[k].is_valid()) data[k].plate_thumbnail = pictures[k];
+            params.plate_data_list.push_back(&data[k]);
+            params.thumbnail_data.push_back(&pictures[k]);
+        }
+
+        params.path = output.c_str();
         params.model = &model;
-        params.plate_data_list = {&plate};
         params.config = &project;
-        if (picture.is_valid()) params.thumbnail_data = {&picture};
         params.strategy = SaveStrategy::Silence | SaveStrategy::SplitModel | SaveStrategy::ShareMesh | SaveStrategy::Zip64;
         boost::system::error_code ec;
         fs::remove(output, ec);
         if (!store_bbs_3mf(params) || !fs::exists(output)) throw Slic3r::RuntimeError("The project file couldn't be written");
-        result = json{{"ok", true}, {"path", output}, {"objects", model.objects.size()}};
+        result = json{{"ok", true}, {"path", output}, {"objects", model.objects.size()}, {"plates", count}};
     } catch (const std::exception& e) {
         LOGE("saveProject: %s", e.what());
         result = err(e.what());
@@ -3560,7 +3672,8 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 // `res` at `at`: float[] triangles and String info. The triangles are a soup (9 floats each, mm,
 // centred like the slicer centres the model); info is
 // {name, parts:[{name, triangles, filament, settings:{}}], runs:[part, paint, count, …], paints:[k…], filament,
-//  origin:[x,y,z], supports, seam, fuzzy: whether any of that is painted on it,
+//  origin:[x,y,z], plate: which of its file's plates it stands on (-1: not said),
+//  supports, seam, fuzzy: whether any of that is painted on it,
 //  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}]}.
 // The triangles of the printable parts come first, in runs that share a part and a painted colour
 // (paint 0 = not painted, k = painted with the file's filament k); a painted part comes as the finer
@@ -3622,7 +3735,7 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
         if (v->is_model_part())
             for (int kind = 0; kind < pkCount; ++kind) marked[kind] |= !annotation(*v, kind).empty();
     const json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
-                       {"origin", {facts.origin.x(), facts.origin.y(), facts.origin.z()}},
+                       {"origin", {facts.origin.x(), facts.origin.y(), facts.origin.z()}}, {"plate", facts.plate},
                        {"supports", marked[pkSupport]}, {"seam", marked[pkSeam]}, {"fuzzy", marked[pkFuzzy]},
                        {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}};
     jfloatArray tri = env->NewFloatArray((jsize)soup.size());
@@ -3661,7 +3774,8 @@ FN(ownKeys)(JNIEnv* env, jobject)
 // Returns [String facts, float[] triangles, String info, (triangles, info)…], one pair per model
 // (see describe_object), with facts = {objects: how many the first file holds, colours:["#RRGGBB"…]:
 // the filament colours the project was saved with, profiles: how many of its models have a
-// layer-height profile made by hand, which isn't taken up}. Null when nothing could be read.
+// layer-height profile made by hand, which isn't taken up, plates:[name…]: the plates of a project
+// that has several}. Null when nothing could be read.
 extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_loadModels(JNIEnv* env, jobject, jstring jpaths, jint pick)
 {
     try {
@@ -3681,7 +3795,11 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_load
         else picks.push_back(pick);
 
         jobjectArray res = env->NewObjectArray((jsize)(1 + 2 * picks.size()), env->FindClass("java/lang/Object"), nullptr);
-        env->SetObjectArrayElement(res, 0, out(env, json{{"objects", count}, {"colours", colours}, {"profiles", hand_made_profiles(first)}}));
+        // the names of the file's plates, when it has more than one: its models say which they stand on
+        json plates = json::array();
+        const FilePlates& of_file = file_plates(shapes.front(), files);
+        if (of_file.names.size() > 1) for (const std::string& name : of_file.names) plates.push_back(name);
+        env->SetObjectArrayElement(res, 0, out(env, json{{"objects", count}, {"colours", colours}, {"profiles", hand_made_profiles(first)}, {"plates", plates}}));
         jsize at = 1;
         for (int k : picks) {
             Model model;
