@@ -4,7 +4,7 @@ An Android port of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (v2.5.
 Orca's real slicing engine (`libslic3r`) and its bundled printer, filament and process profiles,
 with a touch-first Jetpack Compose UI and a GLES 3 viewer.
 
-* `app/` – Kotlin + Compose app: plate (3D view, model tools, filament slots), preset pickers and
+* `app/` – Kotlin + Compose app: plate (3D view, model tools, filament slots), projects, preset pickers and
   settings editors, G-code preview with a layer slider, network upload/print
   (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what a Klipper printer is doing.
 * `native/` – how `liborcacore.so` is built:
@@ -101,6 +101,25 @@ Copy `dist/<abi>/liborcacore.so` to `app/src/main/jniLibs/<abi>/` and run `./gra
   layer height. Never taken from a project: printer settings, custom G-code and post-processing scripts (a file
   from somewhere should not put commands into a print unseen), and the build plate unless the project was saved
   for the same printer model. What was left out is said in the dialog.
+* **Projects** (the title of the plate screen, or More → Projects; `Projects.kt`, `ui/ProjectsSheet.kt`): a plate
+  can be kept under a name with everything that makes it: its models where they stand, what was painted and set
+  on them, the printer, the filaments with their colours and edits, the process with its edits, and the place of
+  the prime tower. From then on the project is written as it changes (there is no Save), and the plate that was
+  open is the one the app starts with. The list shows each project with a picture of its plate drawn by the
+  engine, how many models it has, when it last changed, and the printer it was made for when that is not the one
+  in use. A project is opened, renamed, duplicated and deleted from there; "New project" is an empty plate with
+  the printer, filaments and settings left as they are; a plate that is no project yet is asked about before it
+  makes way. A model file is kept once however many projects use it, and goes when nothing does. A project whose
+  printer preset has been removed since opens with the printer in use. How the printer is reached, the user's
+  presets and the calibration values belong to the phone, not to a project.
+* **A project as a 3MF file** ("Share" and "Save to phone" in the Projects sheet, for any plate with a model on
+  it): the file is what "Save project" gives on the desktop, written by Orca's own 3MF code (`store_bbs_3mf`,
+  called from `saveProject` in `native/jni/orcacore.cpp`): the models in their parts, with names, places, paint,
+  settings of their own, modifiers and the other shapes, height ranges and the layer heights of a model with
+  adaptive layers; every setting of the printer, the filaments and the process as they would be sliced, with the
+  list of what was changed on each preset; filament colours, purge volumes and the tower's place; and the plate's
+  picture. How the printer is reached (address, key) is left out. Opened in this app again, such a file is read
+  like any project from the desktop: its models, and an offer to take its settings.
 * **Slicing**: Orca's engine, in a background thread with progress; the output is the same G-code the desktop
   app writes (start/end macros, object exclusion, time and filament estimates). What Orca's checks refuse, and
   what stops a slice half way (a model with nothing in its first layer), is shown as it is said by Orca, naming
@@ -198,8 +217,11 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   assembly view, text and SVG tools.
 * From 3MF projects: layer heights edited by hand are counted and named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
-  said). Projects "published" without their settings file bring their models only. The app does not save
-  projects.
+  said). Projects "published" without their settings file bring their models only.
+* Projects: one plate each (see "several plates" below); no folders, search or sorting; the app does not sync
+  or back up projects itself, so a project leaves the phone as a 3MF file. That file holds no sliced result (the
+  desktop slices it again). Read back into this app, a model's adaptive-layer recipe is not found again (the
+  heights it gave are in the file, and are counted as "edited by hand").
 * Presets: a list of all of the user's presets whatever the printer (a filament or process only shows with a
   printer it suits, as on the desktop, so one made for another printer can't be looked at or deleted until that
   printer is chosen), renaming, the bed model and texture that come in a printer bundle, and the desktop's
@@ -220,7 +242,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 ## Checked on
 
-A real phone, a Samsung Galaxy Z Fold 6: its owner has sliced there several times in a row, and it works. The
+A real phone, a Samsung Galaxy Z Fold 6: its owner has sliced there several times in a row and printed what was
+sliced on a Creality K1 Max, sent from the app. The
 feature-by-feature checks that follow were made on an x86_64 Android 13 VM (native build), with simulated print
 hosts and the real Moonraker server software, in light and dark and at 411 dp and 360 dp wide. Painting was
 checked there against the G-code it gives: painted
@@ -278,9 +301,28 @@ gives (a block, a tile, a height, a number) was compared with the G-code at that
 next slice of the plate. A pattern too wide for the plate and a tower too tall were refused, the first leaving
 the earlier result in place, and a test's G-code was sent to the simulator. None of the tests has been
 printed: what to look for on each is taken from the desktop's guides.
+Projects were checked on the VM: a plate saved as a project and changed afterwards (the file follows, the
+picture is redrawn when the list opens or the app is left), the app stopped and started with a project open,
+projects renamed (a name twice is refused), duplicated and deleted, open or not, a plate that is no project asked
+about before another takes its place, going back and forth between projects with different edits and between a
+Creality and a Bambu printer, a project whose printer preset does not exist (it opens with the printer in use and
+says so), and model files kept while a project uses them and gone afterwards. The 3MF file was checked three
+ways. Read back by this app: a plate with a painted model and one with settings of its own, a modifier, a
+cut-out, a height range and adaptive layers, edits on the process, on two of four filaments and on the printer
+came back with all of it but the adaptive-layer recipe, the settings as an offer listing exactly those edits.
+Opened by the desktop: the official OrcaSlicer 2.5.4 for Linux, run in a container, opened such a file in its
+window with the printer, the four filaments in their colours, the process, both models and the tower in place.
+And sliced by the desktop from the command line, next to the phone's own slice of the same plate: every setting
+written into the two G-code files is the same (only the desktop's bookkeeping lists differ), as are the weight of
+each filament, the number of filament changes and the layers, with the print time a second or two apart, for a
+two-model plate and for the plate with own settings, shapes and edits; the plate that mixes adaptive layers with
+a prime tower is refused by both in the same words. The moves themselves are not the same line for line (where
+some paths start differs between the two builds). Not tried: a desktop older than the engine here (the file says
+2.5.4), Bambu Studio, and the desktop of the phone's owner.
 The arm64 release APK was run on the same VM through its ARM translation before it went out. On the phone
-named at the top of this section, what has been reported is slicing; the first version (0.1.0) was tried on a
-real phone as well. A real Klipper printer (Creality K1 Max, Moonraker) was found, identified and asked for its
-state, read-only: no file has been sent to a real printer from the test setup.
+named at the top of this section its owner has sliced and, since version 0.10.0, sent the result to a Creality
+K1 Max over the network and printed several objects that way (their report); the first version (0.1.0) was
+tried on a real phone as well. From the test setup that printer was only found, identified and asked for its
+state, read-only: no file has been sent to a real printer from there.
 
 License: AGPL-3.0, same as OrcaSlicer.

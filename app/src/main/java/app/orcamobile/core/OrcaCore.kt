@@ -92,6 +92,16 @@ object OrcaCore {
     /** The variable layer height one object would get: same request with that object alone in `objects`. */
     external fun layerProfile(requestJson: String): String
     /**
+     * The plate as a 3MF project file of OrcaSlicer's own kind, as the desktop's "Save project" writes it: the settings
+     * and objects of a slice request plus {output, title?} -> {ok, path, objects}.
+     */
+    external fun saveProject(requestJson: String): String
+    /**
+     * The plate's picture as PNG bytes, [size] pixels square on a clear background: {filaments:[{color}…], objects:[…]}
+     * as in a slice request. Null when there is nothing to draw.
+     */
+    external fun platePicture(requestJson: String, size: Int): ByteArray?
+    /**
      * Cut a model with a plane square to an axis, part by part: {path | paths[], object?, xf[9], axis, pos, out} ->
      * {parts:[{side, paths[], from[], cx, cy, cz, sx, sy, sz}]}.
      */

@@ -73,7 +73,7 @@ data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val
 }
 
 enum class Screen { Plate, Preview, Device }
-enum class Sheet { None, Printer, Filament, Process, Object, ModelSettings, Shape, Connection, Setup, Calibration }
+enum class Sheet { None, Printer, Filament, Process, Object, ModelSettings, Shape, Connection, Setup, Calibration, Projects }
 /** A refusal from Orca's checks before slicing. [kind] "mixed_temps" is the one the app can lift on request. */
 /** [title] where the dialog should not say that Orca refused the plate: a job that was cut short, for one. */
 class SliceProblem(val message: String, val kind: String, val title: String? = null)
@@ -374,20 +374,38 @@ class AppState(app: Application) : AndroidViewModel(app) {
         prefs.getString("material_presets", null)?.let { saved -> runCatching { val o = JSONObject(saved); o.keys().forEach { put(it, o.getString(it)) } } }
     }
 
+    // projects
+    private val store = ProjectStore(File(app.filesDir, "projects"))
+    /** The projects kept on this phone, the one changed last first. */
+    val projects = mutableStateListOf<ProjectInfo>()
+    /** The project the plate belongs to: every change is written to it. Null for a plate that isn't saved as one. */
+    var projectId by mutableStateOf<String?>(null)
+        private set
+    val project: ProjectInfo? get() = projectId?.let { id -> projects.firstOrNull { it.id == id } }
+    /** Goes up when a project's picture was drawn again, so the lists show the new one. */
+    var pictureRev by mutableStateOf(0)
+        private set
+    /** The plate on screen is the one the texts kept between runs describe: false at start-up and while another project is being opened. */
+    private var plateReady = false
+    /** What the open project's file holds, to tell a change from a save that changes nothing. */
+    private var projectWritten: Map<String, String>? = null
+    private var projectJob: Job? = null
+    private var pictureJob: Job? = null
+    private var pictureStale = false
+
     /** Start-up: profiles unpacked, engine ready, printer selected and the saved plate back in place. */
     private val boot: Job
 
     init {
-        for ((k, m) in overrides.fixed) prefs.getString("ovr_$k", null)?.let { s ->
-            val o = JSONObject(s); o.keys().forEach { key -> m[key] = o.getString(key) }
-        }
-        restoreSlots()
-        prefs.getString("flush_edits", null)?.let { saved ->
-            runCatching { val a = JSONArray(saved); for (i in 0 until a.length()) a.getJSONArray(i).let { e -> flushEdits[flushKey(e.getInt(0), e.getInt(1))] = e.getDouble(2).toFloat() } }
-        }
+        loadChoices()
+        projects.addAll(store.list())
+        // a project that was open and has gone since leaves its plate behind, as one that isn't saved as a project
+        projectId = prefs.getString("project_id", null)?.takeIf { id -> projects.any { it.id == id } }
+        projectWritten = projectId?.let { store.state(it) }
         for (t in CalibTest.entries) prefs.getString("calib_${t.id}", null)?.let { saved -> runCatching { calibRecords[t.id] = Calib.Record.fromJson(JSONObject(saved)) } }
         // nothing refers to the G-code of an earlier run: it only fills the cache, more so when it was left half-written
         outDir.listFiles()?.forEach { it.deleteRecursively() }
+        File(app.cacheDir, "projects").deleteRecursively()
         lastJob()
         boot = viewModelScope.launch { bootCore() }
     }
@@ -445,6 +463,24 @@ class AppState(app: Application) : AndroidViewModel(app) {
         sliceProblem = SliceProblem("$why\n\n$next", "interrupted", if (slice) "The last slice didn't finish" else "The last upload didn't finish")
     }
 
+    /**
+     * The choices the app keeps between runs, read (again) into what the screen shows: the printer, the process, the
+     * filaments and every edit on them. Start-up does this, and so does opening a project.
+     */
+    private fun loadChoices() {
+        printerVendor = prefs.getString("vendor", "") ?: ""; printerPreset = prefs.getString("printer", "") ?: ""; processPreset = prefs.getString("process", "") ?: ""
+        for ((k, m) in overrides.fixed) {
+            m.clear()
+            prefs.getString("ovr_$k", null)?.let { s -> runCatching { val o = JSONObject(s); o.keys().forEach { key -> m[key] = o.getString(key) } } }
+        }
+        slots.clear(); restoreSlots()
+        activeSlot = 0
+        flushEdits.clear()
+        prefs.getString("flush_edits", null)?.let { saved ->
+            runCatching { val a = JSONArray(saved); for (i in 0 until a.length()) a.getJSONArray(i).let { e -> flushEdits[flushKey(e.getInt(0), e.getInt(1))] = e.getDouble(2).toFloat() } }
+        }
+    }
+
     private fun restoreSlots() {
         val saved = prefs.getString("slots", null)
         if (saved != null) runCatching {
@@ -483,7 +519,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         if (printerPreset.isEmpty()) sheet = Sheet.Setup
         restorePlate()
+        plateReady = true
         refreshPlateInfo()
+        // the last change before the app was closed may not have reached the project's file
+        touchProject()
     }
 
     /**
@@ -501,7 +540,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun selectPrinter(vendor: String, preset: String, keepChoices: Boolean = false) = viewModelScope.launch {
+    fun selectPrinter(vendor: String, preset: String, keepChoices: Boolean = false) = viewModelScope.launch { choosePrinter(vendor, preset, keepChoices) }
+
+    /** Makes [preset] the printer in use. False (and a word about it) when the engine can't load it. */
+    private suspend fun choosePrinter(vendor: String, preset: String, keepChoices: Boolean): Boolean {
         // What each filament is made of, asked while the presets of the printer being left are still loaded: another
         // brand's presets don't know them, and the material is what is kept when the preset can't be.
         val had = slots.map { it.preset }
@@ -509,7 +551,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             had.map { name -> runCatching { JSONObject(OrcaCore.presetOptions("filament", name)).optString("filament_type") }.getOrDefault("") }
         }
         val r = withContext(engine) { JSONObject(OrcaCore.selectPrinter(vendor, preset)) }
-        if (!r.optBoolean("ok")) { toast = r.optString("error", "Couldn't load that printer"); return@launch }
+        if (!r.optBoolean("ok")) { toast = r.optString("error", "Couldn't load that printer"); return false }
         if (!keepChoices) { overrides["printer"]!!.clear(); overrides["project"]!!.clear() }
         printerVendor = vendor; printerPreset = r.optString("name", preset)
         printerOwn = r.optBoolean("own"); printerParent = r.optString("parent")
@@ -549,6 +591,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (!keepChoices) refitPlate(oldBed)
         save()
         markDirty()
+        return true
     }
 
     /** Another preset for the slot being edited. Edits made on the old one are dropped unless they are to come along. */
@@ -796,6 +839,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             // what versions before filament slots read
             putString("filament", slots.firstOrNull()?.preset ?: "")
         }.apply()
+        touchProject()
     }
 
     private fun markDirty() {
@@ -1200,12 +1244,15 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Every model on the plate is a private copy of the file the user picked. Once nothing on the plate uses a copy
-     * (copies of an object share one), it is only wasted space. The user's own file is never touched.
+     * Every model on the plate is a private copy of the file the user picked. Once nothing uses a copy (copies of an
+     * object share one, and so do a project and its duplicate), it is only wasted space: neither the plate nor any
+     * saved project. The open project counts as the plate it shows, not as it was last written. The user's own file
+     * is never touched.
      */
     private fun dropUnused(paths: Collection<String>) {
         val used = objects.flatMapTo(HashSet()) { it.sources }
-        for (path in paths) if (path !in used) File(path).let { if (it.parentFile == modelsDir) it.delete() }
+        val kept = projects.filter { it.id != projectId }.flatMapTo(HashSet()) { it.files }
+        for (path in paths) if (path !in used) File(path).let { if (it.parentFile == modelsDir && it.name !in kept) it.delete() }
     }
 
     fun duplicate(id: Long) {
@@ -1319,7 +1366,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun moveTower(dx: Float, dy: Float) { tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }; dirtySinceSlice = true }
 
-    private fun saveTower() { tower?.let { prefs.edit().putString("tower", "${it.x},${it.y}").apply() } }
+    private fun saveTower() { tower?.let { prefs.edit().putString("tower", "${it.x},${it.y}").apply(); touchProject() } }
 
     /**
      * Asks Orca what this plate needs besides the models: whether a prime tower is printed and how big, and the purge
@@ -1801,6 +1848,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         for (o in objects) a.put(objectJson(o))
         prefs.edit().putString("plate", a.toString()).apply()
         saveTower()
+        touchProject()
     }
 
     private suspend fun restorePlate() {
@@ -1809,7 +1857,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
         for (i in 0 until a.length()) {
             val o = a.getJSONObject(i)
             // a model whose paint file went missing still comes back, unpainted
-            val files = (o.optJSONArray("paths")?.strings()?.takeIf { it.isNotEmpty() } ?: listOf(o.getString("path"))).map { File(it) }
+            // a path is the one the file had when the plate was saved: after the phone's data was moved, its name still finds it
+            val files = (o.optJSONArray("paths")?.strings()?.takeIf { it.isNotEmpty() } ?: listOf(o.getString("path")))
+                .map { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
                 .filter { it.exists() || !it.name.endsWith(PAINT_EXT) }
             if (files.isEmpty() || files.any { !it.exists() }) continue
             val pick = o.optInt("object", -1)
@@ -1854,6 +1904,247 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         // copies left behind by objects that are no longer on the plate (imports wait for this, so none is in flight)
         dropUnused(modelsDir.listFiles()?.map { it.absolutePath } ?: emptyList())
+    }
+
+    // ---------------- projects ----------------
+    /** The texts that make the plate in use, as they are kept between runs (see [ProjectStore.KEYS]). */
+    private fun plateState(): Map<String, String> = ProjectStore.KEYS.mapNotNull { k -> prefs.getString(k, null)?.let { k to it } }.toMap()
+
+    /**
+     * Something about the plate or its settings changed. The open project is written a moment later, so that a
+     * slider being dragged doesn't write a file at every step.
+     */
+    private fun touchProject() {
+        if (projectId == null || !plateReady) return
+        projectJob?.cancel()
+        projectJob = viewModelScope.launch { delay(600); writeProject() }
+    }
+
+    /** Writes the open project, when what it holds has changed. */
+    private fun writeProject() {
+        val id = projectId ?: return
+        if (!plateReady) return
+        val i = projects.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val state = plateState()
+        if (state == projectWritten) return
+        val info = projects[i].copy(modified = System.currentTimeMillis(), models = objects.size, printer = printerPreset, filaments = slots.size, files = ProjectStore.filesOf(state["plate"]))
+        try { store.write(info, state) } catch (e: Exception) { toast = "The project couldn't be saved. Is the phone's storage full?"; return }
+        projects[i] = info; projectWritten = state; pictureStale = true
+    }
+
+    /**
+     * Brings the open project's file and picture up to date at once: before its plate makes way for another, when
+     * the list of projects is opened and when the app goes out of sight.
+     */
+    fun settleProject() {
+        if (projectId == null) return
+        projectJob?.cancel(); projectJob = null
+        writeProject()
+        drawPicture()
+    }
+
+    /** Draws the open project's picture again when the plate has changed since. The engine does it, after what it is busy with. */
+    private fun drawPicture() {
+        val id = projectId ?: return
+        if (!pictureStale || !plateReady || !coreReady) return
+        pictureStale = false
+        // the plate as it stands now: it may have changed, or made way for another, by the time the engine gets to it
+        val req = if (objects.isEmpty()) null else JSONObject()
+            .put("filaments", JSONArray().apply { for (f in slots) put(JSONObject().put("color", colorHex(f.color))) })
+            .put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) }).toString()
+        val before = pictureJob
+        pictureJob = viewModelScope.launch {
+            before?.join()
+            val png = req?.let { r -> withContext(engine) { runCatching { OrcaCore.platePicture(r, PICTURE_SIZE) }.getOrNull() } }
+            if (projects.none { it.id == id }) return@launch   // deleted in the meantime
+            withContext(Dispatchers.IO) { runCatching { store.setPicture(id, png) } }
+            pictureRev++
+        }
+    }
+
+    /** Where a project's picture is kept; the file is missing for an empty plate and until the first picture is drawn. */
+    fun projectPicture(id: String): File = store.picture(id)
+
+    /** Whether another project ([except]: the one being renamed) already has [name]. */
+    fun projectNameTaken(name: String, except: String? = null) = projects.any { it.id != except && it.name.equals(name.trim(), ignoreCase = true) }
+
+    /** A name to start from for the plate as it stands: its first model's, or "Project 3". */
+    fun suggestProjectName(): String {
+        val model = objects.firstOrNull()?.name?.trim()?.takeIf { it.isNotEmpty() }
+        if (model != null && !projectNameTaken(model)) return model
+        val base = model ?: "Project"
+        var n = if (model == null) projects.size + 1 else 2
+        while (projectNameTaken("$base $n")) n++
+        return "$base $n"
+    }
+
+    private fun newProjectId(): String {
+        var t = System.currentTimeMillis()
+        while (projects.any { it.id == "p" + t.toString(36) }) t++
+        return "p" + t.toString(36)
+    }
+
+    /**
+     * Keeps the plate as it stands as a project called [name]: from then on every change is written to it. When
+     * the plate already is a project, that one stays as it is and the new one goes on from here. False when the
+     * name is taken or nothing could be written.
+     */
+    fun saveAsProject(name: String): Boolean {
+        val n = name.trim()
+        if (n.isEmpty() || projectNameTaken(n) || !plateReady) return false
+        settleProject()
+        val now = System.currentTimeMillis()
+        val state = plateState()
+        val info = ProjectInfo(newProjectId(), n, now, now, objects.size, printerPreset, slots.size, ProjectStore.filesOf(state["plate"]))
+        try { store.write(info, state) } catch (e: Exception) { toast = "The project couldn't be saved. Is the phone's storage full?"; return false }
+        projects.add(0, info)
+        projectId = info.id; projectWritten = state; pictureStale = true
+        prefs.edit().putString("project_id", info.id).apply()
+        drawPicture()
+        return true
+    }
+
+    fun renameProject(id: String, name: String): Boolean {
+        val n = name.trim()
+        val i = projects.indexOfFirst { it.id == id }
+        if (i < 0 || n.isEmpty() || projectNameTaken(n, id)) return false
+        if (id == projectId) { projectJob?.cancel(); projectJob = null; writeProject() }
+        val state = store.state(id) ?: return false
+        val info = projects[i].copy(name = n)
+        try { store.write(info, state) } catch (e: Exception) { return false }
+        projects[i] = info
+        return true
+    }
+
+    /** A copy of a project under a name of its own. The two share their model files until one of them changes. */
+    fun duplicateProject(id: String) = viewModelScope.launch {
+        if (id == projectId) { settleProject(); pictureJob?.join() }
+        val p = projects.firstOrNull { it.id == id } ?: return@launch
+        val state = withContext(Dispatchers.IO) { store.state(id) }
+        if (state == null) { toast = "“${p.name}” can't be read"; return@launch }
+        val base = p.name.replace(Regex(" - Copy( \\d+)?$"), "") + " - Copy"
+        var name = base; var n = 2
+        while (projectNameTaken(name)) name = "$base ${n++}"
+        val now = System.currentTimeMillis()
+        val info = p.copy(id = newProjectId(), name = name, created = now, modified = now)
+        val ok = withContext(Dispatchers.IO) { runCatching { store.write(info, state); store.copyPicture(id, info.id) }.isSuccess }
+        if (!ok) { toast = "The copy couldn't be saved. Is the phone's storage full?"; return@launch }
+        projects.add(info); pictureRev++
+        toast = "“$name” is a copy of “${p.name}”"
+    }
+
+    /**
+     * Removes a project from the phone, with the copies of its models nothing else uses. When it is the open one,
+     * what is on the plate stays there, as a plate that isn't saved as a project.
+     */
+    fun deleteProject(id: String) {
+        val i = projects.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val p = projects.removeAt(i)
+        if (id == projectId) {
+            projectJob?.cancel(); projectJob = null
+            projectId = null; projectWritten = null
+            prefs.edit().remove("project_id").apply()
+        }
+        store.delete(id)
+        dropUnused(p.files.map { File(modelsDir, it).absolutePath })
+    }
+
+    /** Whether the plate can make way for another right now; says why when it can't. */
+    private fun mayLeavePlate(): Boolean {
+        if (slicing) { toast = "Wait for the slice to finish, or stop it first"; return false }
+        return paint == null && busy == null && plateReady
+    }
+
+    /** An empty plate that belongs to no project. The printer, the filaments and the settings stay as they are. */
+    fun newProject() {
+        if (!mayLeavePlate()) return
+        settleProject()
+        projectId = null; projectWritten = null
+        prefs.edit().remove("project_id").apply()
+        leavePreview()
+        clearPlate()
+        sheet = Sheet.None; layFlatMode = false; towerSelected = false; focusPart = null; focusPaint = null
+    }
+
+    /**
+     * Opens a saved project in place of the plate. A plate that is a project itself is written first; one that isn't
+     * is gone afterwards, which the screen asks about before it calls this.
+     */
+    fun openProject(id: String) = viewModelScope.launch {
+        boot.join()
+        val p = projects.firstOrNull { it.id == id } ?: return@launch
+        if (id == projectId || !mayLeavePlate()) return@launch
+        busy = "Opening ${p.name}"
+        try {
+            val state = withContext(Dispatchers.IO) { store.state(id) }
+            if (state == null) { toast = "“${p.name}” can't be read"; return@launch }
+            settleProject()
+            val before = printerVendor to printerPreset
+            plateReady = false
+            prefs.edit().apply {
+                for (k in ProjectStore.KEYS) state[k]?.let { putString(k, it) } ?: remove(k)
+                putString("project_id", id)
+            }.apply()
+            projectId = id; projectWritten = state; pictureStale = false
+            // what the screen still holds of the plate being left
+            sheet = Sheet.None; selectedId = null; layFlatMode = false; cutPlan = null; towerSelected = false; focusPart = null; focusPaint = null
+            leavePreview()
+            infoJob?.cancel()
+            objects.clear(); tower = null; flush = emptyList(); settingSlots = emptySet()
+            loadChoices()
+            var refit = false
+            if (printerPreset.isEmpty() || !choosePrinter(printerVendor, printerPreset, keepChoices = true)) {
+                // The project's printer is one of the user's own that has been removed since. It opens with the
+                // printer that was in use: the edits made on the other printer mean nothing to this one.
+                val gone = printerPreset
+                printerVendor = before.first; printerPreset = before.second
+                overrides["printer"]!!.clear()
+                if (printerPreset.isNotEmpty()) choosePrinter(printerVendor, printerPreset, keepChoices = true)
+                toast = if (gone.isEmpty()) null else "The printer “$gone” of this project isn't among the presets any more. It opens with the printer that was in use."
+                refit = true
+            }
+            restorePlate()
+            plateReady = true
+            if (refit && objects.any { isOutside(it) }) arrange()
+            val saved = runCatching { JSONArray(state["plate"] ?: "[]").length() }.getOrDefault(0)
+            if (objects.size < saved && toast == null)
+                toast = if (saved - objects.size == 1) "One model of this project couldn't be read and was left out." else "${saved - objects.size} models of this project couldn't be read and were left out."
+            save()
+            markDirty()
+        } finally { plateReady = true; busy = null }
+    }
+
+    /**
+     * The plate as a 3MF project file, the kind OrcaSlicer on a computer saves and opens: the models where they
+     * stand, the filaments and every setting. Null (and a word about it) when it can't be written.
+     */
+    suspend fun exportProject(): File? {
+        if (objects.isEmpty()) { toast = "Add a model first"; return null }
+        if (!coreReady) { toast = coreStatus; return null }
+        if (slicing) { toast = "Wait for the slice to finish first"; return null }
+        if (busy != null) return null
+        infoJob?.join()
+        settleTower()
+        val title = project?.name ?: objects.first().name
+        val out = File(File(getApplication<Application>().cacheDir, "projects").apply { mkdirs() }, ProjectStore.fileName(title) + ".3mf")
+        val req = configJson().put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) }).put("output", out.absolutePath).put("title", title)
+        tower?.let { req.put("tower", JSONObject().put("x", it.x.toDouble()).put("y", it.y.toDouble())) }
+        busy = "Writing ${out.name}"
+        try {
+            val r = withContext(engine) { JSONObject(OrcaCore.saveProject(req.toString())) }
+            if (!r.optBoolean("ok")) { toast = r.optString("error", "The project file couldn't be written"); return null }
+            return out
+        } finally { busy = null }
+    }
+
+    /** Puts a file the app made where the user chose to keep it. */
+    fun saveCopy(file: File, to: Uri) = viewModelScope.launch {
+        val ok = withContext(Dispatchers.IO) {
+            runCatching { getApplication<Application>().contentResolver.openOutputStream(to)!!.use { o -> file.inputStream().use { it.copyTo(o) } } }.isSuccess
+        }
+        toast = if (ok) "${file.name} is saved" else "The file couldn't be saved there"
     }
 
     // ---------------- slicing ----------------
@@ -2106,6 +2397,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         // The screen is gone for good (the app was swiped away): a slice has nowhere left to show its result.
         if (slicing) { OrcaCore.cancel(); jobOver(); Work.end(getApplication()) }
+        projectJob?.cancel(); writeProject()
         engine.close()
     }
 
@@ -2117,6 +2409,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         const val PAINT_EXT = ".orcapaint"
         /** Past this many triangles a model is more than a phone can paint on smoothly. */
         const val PAINT_MAX_TRIANGLES = 500_000
+        /** A project's picture in the lists, in pixels: sharp at the size a phone shows it. */
+        const val PICTURE_SIZE = 384
 
         /** Colours new filament slots start with: easy to tell apart on the plate, and none of them the app's own teal. */
         val SLOT_COLORS = listOf(
