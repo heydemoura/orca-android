@@ -71,7 +71,7 @@ fun ProjectsSheet(s: AppState) {
     }
     val open = s.project
     val others = s.projects.filter { it.id != s.projectId }.sortedByDescending { it.modified }
-    val unsaved = open == null && s.objects.isNotEmpty()
+    val unsaved = open == null && s.modelsTotal > 0
 
     fun go(target: ProjectInfo?) { if (target == null) s.newProject() else s.openProject(target.id) }
     fun leaveFor(target: ProjectInfo?) { if (unsaved) leaving = Leaving(target) else go(target) }
@@ -88,7 +88,7 @@ fun ProjectsSheet(s: AppState) {
     }
 
     Column(Modifier.fillMaxHeight(0.92f)) {
-        SheetTitle("Projects", "A plate with its models, filaments and settings, kept under a name")
+        SheetTitle("Projects", "Plates with their models, filaments and settings, kept under a name")
         LazyColumn(Modifier.weight(1f)) {
             item {
                 PlateCard(s, open,
@@ -104,7 +104,7 @@ fun ProjectsSheet(s: AppState) {
                     supportingContent = { Text("An empty plate. The printer, the filaments and the settings stay as they are.") },
                     leadingContent = { Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary) },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    modifier = Modifier.clickable(enabled = open != null || s.objects.isNotEmpty()) { leaveFor(null) },
+                    modifier = Modifier.clickable(enabled = open != null || s.modelsTotal > 0 || s.plates.size > 1) { leaveFor(null) },
                 )
             }
             if (others.isNotEmpty()) item { ListHeader(if (open == null) "Saved on this phone" else "Your other projects") }
@@ -132,14 +132,15 @@ fun ProjectsSheet(s: AppState) {
         )
     }
     leaving?.let { l ->
-        val n = s.objects.size
+        val n = s.modelsTotal
+        val several = s.plates.size > 1
         AlertDialog(
             onDismissRequest = { leaving = null },
-            title = { Text("Save this plate first?") },
+            title = { Text(if (several) "Save these plates first?" else "Save this plate first?") },
             text = {
-                Text("The plate has ${if (n == 1) "a model" else "$n models"} on it and isn't saved as a project. " +
-                    (if (l.target == null) "A new project starts with an empty plate" else "Opening ${l.target.name} takes its place") +
-                    ": without saving, what was done on it is gone.")
+                Text((if (several) "The ${s.plates.size} plates have ${if (n == 1) "a model" else "$n models"} on them and aren't" else "The plate has ${if (n == 1) "a model" else "$n models"} on it and isn't") + " saved as a project. " +
+                    (if (l.target == null) "A new project starts with an empty plate" else "Opening ${l.target.name} takes ${if (several) "their" else "its"} place") +
+                    ": without saving, what was done on ${if (several) "them" else "it"} is gone.")
             },
             confirmButton = { TextButton(onClick = { leaving = null; naming = Naming(null, s.suggestProjectName()) { go(l.target) } }) { Text("Save as a project") } },
             dismissButton = {
@@ -159,8 +160,8 @@ private fun PlateCard(
     onRename: () -> Unit, onDuplicate: () -> Unit, onDelete: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    val n = s.objects.size
-    val models = when (n) { 0 -> "Nothing on it yet"; 1 -> "1 model"; else -> "$n models" }
+    val n = s.modelsTotal
+    val models = if (s.plates.size > 1) ProjectStore.modelsText(n, s.plates.size) else when (n) { 0 -> "Nothing on it yet"; 1 -> "1 model"; else -> "$n models" }
     val working = s.busy != null
     Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth()) {
         Column(Modifier.padding(start = 16.dp, end = if (open != null) 4.dp else 16.dp, top = 14.dp, bottom = 14.dp)) {
@@ -168,7 +169,7 @@ private fun PlateCard(
                 ProjectPicture(s, open?.id, 72.dp)
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(if (open != null) "Open now" else "On the plate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    Text(if (open != null) "Open now" else if (s.plates.size > 1) "On the plates" else "On the plate", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     Text(open?.name ?: "Not saved as a project", style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(if (open != null) "$models · saved as you go" else models,
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -188,7 +189,7 @@ private fun PlateCard(
                     Button(onClick = onSave, enabled = !working, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
                         Icon(Icons.Outlined.Save, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Save as a project")
                     }
-                    Text("It keeps this plate under a name, to come back to. Every change after that is saved as you make it.",
+                    Text("It keeps ${if (s.plates.size > 1) "these plates" else "this plate"} under a name, to come back to. Every change after that is saved as you make it.",
                         Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 HorizontalDivider(Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
@@ -285,7 +286,8 @@ private fun NameDialog(s: AppState, n: Naming, onDone: () -> Unit) {
         text = {
             Column {
                 if (n.id == null) {
-                    Text("The plate with its models, filaments, printer and settings is kept under this name. From then on it is saved as you change it.",
+                    Text((if (s.plates.size > 1) "The plates with their models, filaments, printer and settings are kept under this name. From then on they are saved as you change them."
+                          else "The plate with its models, filaments, printer and settings is kept under this name. From then on it is saved as you change it."),
                         style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(12.dp))
                 }

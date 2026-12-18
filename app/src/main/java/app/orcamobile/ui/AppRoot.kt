@@ -16,6 +16,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -198,7 +199,10 @@ fun PlateScreen(s: AppState) {
             AnimatedVisibility(tower != null, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
                 if (tower != null) TowerToolbar(s, tower)
             }
-            if (s.objects.isEmpty() && s.coreReady) EmptyHint { picker.launch(arrayOf("*/*")) }
+            // not while the plate is still coming back: at start-up, and when another plate or project takes the screen
+            if (s.objects.isEmpty() && s.coreReady && s.plateReady) EmptyHint { picker.launch(arrayOf("*/*")) }
+            // the plates of the project, once it has several; a selected model's tools take their place while it is selected
+            if (s.plates.size > 1 && sel == null && tower == null) PlateStrip(s)
             BottomActions(
                 count = s.objects.size,
                 onAdd = { picker.launch(arrayOf("*/*")) },
@@ -219,7 +223,7 @@ fun TopBar(s: AppState) {
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("Clear the plate?") },
-        text = { Text("All ${s.objects.size} models come off the plate, with the changes made to them here. Filaments and settings are kept.") },
+        text = { Text("All ${s.objects.size} models come off " + (if (s.plates.size > 1) s.plateName(s.plateAt) else "the plate") + ", with the changes made to them here. Filaments and settings are kept.") },
         confirmButton = { TextButton(onClick = { confirmClear = false; s.clearPlate() }) { Text("Clear plate") } },
         dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
     )
@@ -249,6 +253,7 @@ fun TopBar(s: AppState) {
                 // one model is quick to add again; a plate of several is asked about first, as nothing brings it back
                 DropdownMenuItem(text = { Text("Clear plate") }, leadingIcon = { Icon(Icons.Outlined.DeleteSweep, null) }, enabled = s.objects.isNotEmpty(),
                     onClick = { menu = false; if (s.objects.size > 1) confirmClear = true else s.clearPlate() })
+                DropdownMenuItem(text = { Text("Add a plate") }, leadingIcon = { Icon(Icons.Outlined.LibraryAdd, null) }, enabled = s.coreReady, onClick = { menu = false; s.addPlate() })
                 DropdownMenuItem(text = { Text("Calibration") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.printerPreset.isNotEmpty(),
                     onClick = { menu = false; s.openCalibration() })
                 DropdownMenuItem(text = { Text("Change printer") }, leadingIcon = { Icon(Icons.Outlined.Print, null) }, onClick = { menu = false; s.sheet = Sheet.Setup })
@@ -431,8 +436,13 @@ fun SlicingOverlay(s: AppState) {
 
 @Composable
 fun BusyOverlay(message: String) {
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)).clickable(enabled = true) {}, contentAlignment = Alignment.Center) {
-        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+    // What is over in a blink (a small plate coming back on screen) shows nothing: the screen would only flicker.
+    // Touches are held back from the first moment all the same.
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { delay(200); shown = true }
+    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = if (shown) 0.35f else 0f)).clickable(enabled = true, indication = null, interactionSource = remember { MutableInteractionSource() }) {},
+        contentAlignment = Alignment.Center) {
+        if (shown) Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
             Row(Modifier.padding(horizontal = 20.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.5.dp)
                 Spacer(Modifier.width(14.dp))

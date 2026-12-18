@@ -65,6 +65,32 @@ data class Tower(val x: Float, val y: Float, val w: Float, val d: Float, val bri
     fun footprint() = floatArrayOf(x - brim, y - brim, x + w + brim, y + d + brim)
 }
 
+/**
+ * One plate of a project. The plate on screen has its models in [AppState.objects]; every other one is parked as the
+ * text it is saved as ([objects]: what the app keeps under "plate" for the one on screen) with where its prime tower
+ * stands ([tower], "x,y"), and is read by the engine again when it is shown. [name] is blank until the user gives one.
+ */
+data class PlateTab(val id: Long, val name: String, val objects: String = "[]", val tower: String? = null) {
+    private val list: List<JSONObject> by lazy { runCatching { JSONArray(objects).let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) } } }.getOrDefault(emptyList()) }
+    /** How many models are parked on it. */
+    val count: Int get() = list.size
+    /** The model files it uses, by name. */
+    val files: Set<String> by lazy { ProjectStore.filesOf(objects) }
+    /** Where its models stand (minX, minY, maxX, maxY of each); null when that isn't known of every one. */
+    val boxes: List<FloatArray>? by lazy {
+        list.map { o -> o.optJSONArray("box")?.takeIf { it.length() == 4 && !o.optBoolean("place") }?.let { b -> FloatArray(4) { b.optDouble(it, 0.0).toFloat() } } ?: return@lazy null }
+    }
+    /** The filament slot (from 1) each of its models prints with. */
+    val ownSlots: List<Int> by lazy { list.map { it.optInt("filament", 1) } }
+    /** The filament slots (from 1) each of its models names: its own, its parts' and its painted colours'. */
+    val slotsNamed: List<Set<Int>> by lazy {
+        list.map { o ->
+            fun ints(key: String) = o.optJSONArray(key)?.let { a -> (0 until a.length()).map { a.optInt(it) } } ?: emptyList()
+            (ints("parts") + ints("paint") + o.optInt("filament", 1)).filterTo(HashSet()) { it > 0 }
+        }
+    }
+}
+
 /** What one filament slot uses in a sliced plate: all of it, and the volume that went into the prime tower and into purging. */
 data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val mm3: Double, val towerMm3: Double, val flushMm3: Double) {
     val used get() = grams > 0.0 || meters > 0.0
@@ -292,6 +318,13 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var pendingFiles by mutableStateOf<List<Uri>>(emptyList())
     /** Where the prime tower goes, or null when this plate prints none. */
     var tower by mutableStateOf<Tower?>(null)
+    /** The plates of the project, in their order; never empty. The one at [plateAt] is on screen, the others are parked. */
+    val plates = mutableStateListOf<PlateTab>()
+    var plateAt by mutableStateOf(0)
+        private set
+    private var nextPlateId = 1L
+    /** The plate the G-code at hand was sliced from, while nothing has changed since; null when it is a test's, a file's or out of date. */
+    private var resultPlate: Long? = null
     /** The prime tower was tapped: the plate toolbar is about it until something else is. */
     var towerSelected by mutableStateOf(false)
     /** Purge volume in mm³ for every filament pair (row = from, column = to), as Orca works it out from the colours. */
@@ -386,7 +419,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var pictureRev by mutableStateOf(0)
         private set
     /** The plate on screen is the one the texts kept between runs describe: false at start-up and while another project is being opened. */
-    private var plateReady = false
+    var plateReady by mutableStateOf(false)
+        private set
     /** What the open project's file holds, to tell a change from a save that changes nothing. */
     private var projectWritten: Map<String, String>? = null
     private var projectJob: Job? = null
@@ -479,6 +513,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         prefs.getString("flush_edits", null)?.let { saved ->
             runCatching { val a = JSONArray(saved); for (i in 0 until a.length()) a.getJSONArray(i).let { e -> flushEdits[flushKey(e.getInt(0), e.getInt(1))] = e.getDouble(2).toFloat() } }
         }
+        loadPlates()
     }
 
     private fun restoreSlots() {
@@ -751,11 +786,16 @@ class AppState(app: Application) : AndroidViewModel(app) {
             if (from == i || to == i) continue
             flushEdits[flushKey(if (from > i) from - 1 else from, if (to > i) to - 1 else to)] = v
         }
+        renumberParked(i)
         persistPlate(); save(); markDirty()
     }
 
     /** How many objects on the plate print something with slot [i]: all of the model, one of its parts or a painted colour. */
     fun slotUsers(i: Int) = objects.count { i in it.usedSlots() }
+
+    /** The same for the plates of the project that aren't on screen, by what their models name; [own]: only those whose own filament it is. */
+    fun slotUsersElsewhere(i: Int, own: Boolean = false) =
+        plates.withIndex().sumOf { (k, p) -> if (k == plateAt) 0 else if (own) p.ownSlots.count { it == i + 1 } else p.slotsNamed.count { i + 1 in it } }
 
     fun flushKey(from: Int, to: Int) = from * MAX_SLOTS + to
 
@@ -843,7 +883,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     private fun markDirty() {
-        dirtySinceSlice = true
+        dirtySinceSlice = true; resultPlate = null
         leavePreview()
         refreshPlateInfo()
     }
@@ -909,7 +949,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val (tp, st) = withContext(Dispatchers.Default) { Gcode.parse(g) }
                 gcodeFile = g; toolpaths = tp; stats = st; sliceWarnings.clear(); sendStatus = null
                 usage = emptyList(); toolChanges = 0; colorByFilament = tp.tools > 1
-                dirtySinceSlice = false; calibSliced = null; screen = Screen.Preview
+                dirtySinceSlice = false; resultPlate = null; calibSliced = null; screen = Screen.Preview
                 return@launch
             }
             val dst = copyIn(uri, name)
@@ -1078,9 +1118,39 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     bed.w / 2 + bed.originX, bed.d / 2 + bed.originY, filament = own, parts = parts, partSlots = partSlots, paints = m.paints, paintSlots = paintSlots, marks = m.marks,
                     settings = m.settings, partSettings = m.partSettings, extras = m.extras, extraMesh = m.extraMesh, ranges = m.ranges)
             }
-            if (made.size == 1 || !placeAsLaidOut(made, models.map { it.value!!.origin })) made.forEach { place(it) }
+            // A project of several plates: the models of its first plate join the plate on screen, and each plate
+            // after it becomes a plate of this project, laid out the way the file has it.
+            val origins = models.map { it.value!!.origin }
+            val filePlate = models.map { it.value!!.plate }
+            val usedPlates = filePlate.filter { it >= 0 }.distinct().sorted()
+            val groups = if (joined || usedPlates.size < 2) listOf(made.indices.toList())
+                else usedPlates.mapIndexed { n, k -> made.indices.filter { filePlate[it] == k || (n == 0 && filePlate[it] < 0) } }
+            val wasEmpty = objects.isEmpty()
+            val here = groups.first().map { made[it] }
+            if (here.size == 1) place(here[0])
+            else laidOut(here, groups.first().map { origins[it] }, objects.map { it.footprint() } + listOfNotNull(tower?.footprint()))?.let { objects.addAll(it) } ?: here.forEach { place(it) }
+            val firstNew = plates.size
+            for (g in groups.drop(1)) {
+                val group = g.map { made[it] }
+                if (plates.size >= MAX_PLATES) { group.forEach { place(it) }; continue }
+                val at = laidOut(group, g.map { origins[it] }, emptyList())
+                // what doesn't fit the bed the way the file lays it out is given its place when the plate is shown
+                val text = JSONArray().apply { for (o in at ?: group) put(objectJson(o).apply { if (at == null) put("place", true) }) }
+                plates.add(PlateTab(nextPlateId++, read.plates.getOrNull(filePlate[g.first()]).orEmpty().trim().take(40), text.toString()))
+            }
+            val more = plates.size - firstNew
+            if (more > 0) {
+                // an empty, unnamed plate that takes the file's first plate takes its name too
+                val name1 = read.plates.getOrNull(usedPlates.first()).orEmpty().trim().take(40)
+                if (wasEmpty && plates[plateAt].name.isBlank() && name1.isNotEmpty()) plates[plateAt] = plates[plateAt].copy(name = name1)
+                savePlates()
+            }
             selectedId = if (made.size == 1) objects.last().id else null
-            if (made.size > 1 && toast == null) toast = "${made.size} models in $name: each is on the plate as a model of its own."
+            if (toast == null) {
+                if (more > 0) toast = "$name comes on ${more + 1} plates: " +
+                    (if (more == 1) "${plateName(firstNew)} was added for its second one." else "${plateName(firstNew)} to ${plateName(plates.size - 1)} were added for the others.")
+                else if (made.size > 1) toast = "${made.size} models in $name: each is on the plate as a model of its own."
+            }
             persistPlate(); markDirty()
             // which of the file's filaments each slot now stands for
             val numbers = models.flatMap { (_, m) -> m!!.numbers }.distinct()
@@ -1100,34 +1170,33 @@ class AppState(app: Application) : AndroidViewModel(app) {
     class Added(val slots: Map<Int, Int>, val numbered: Boolean, val own: FileOwn, val models: Int)
 
     /**
-     * Models that came out of one file, set down the way the file lays them out, as a group in the middle of the plate.
-     * False (and nothing placed) when that doesn't fit the bed or lands on something already there.
+     * Models that came out of one file, set down the way the file lays them out, as a group in the middle of a plate
+     * where [taken] footprints stand already. Null when that doesn't fit the bed or lands on something there.
      */
-    private fun placeAsLaidOut(made: List<PlacedObject>, origins: List<FloatArray>): Boolean {
+    private fun laidOut(made: List<PlacedObject>, origins: List<FloatArray>, taken: List<FloatArray>): List<PlacedObject>? {
         val at = made.mapIndexed { i, o -> o.copy(x = origins[i][0], y = origins[i][1]) }
         val x0 = at.minOf { it.footprint()[0] }; val y0 = at.minOf { it.footprint()[1] }; val x1 = at.maxOf { it.footprint()[2] }; val y1 = at.maxOf { it.footprint()[3] }
-        if (x1 - x0 > bed.w || y1 - y0 > bed.d) return false
+        if (x1 - x0 > bed.w || y1 - y0 > bed.d) return null
         val dx = bed.originX + bed.w / 2 - (x0 + x1) / 2; val dy = bed.originY + bed.d / 2 - (y0 + y1) / 2
         val moved = at.map { it.copy(x = it.x + dx, y = it.y + dy) }
-        val taken = objects.map { it.footprint() } + listOfNotNull(tower?.footprint())
         val gap = 2f
         fun clash(a: FloatArray, b: FloatArray) = a[0] < b[2] + gap && a[2] > b[0] - gap && a[1] < b[3] + gap && a[3] > b[1] - gap
-        if (moved.any { m -> taken.any { clash(m.footprint(), it) } }) return false
-        // a project spread over several plates puts its models far apart: those sit on top of each other once centred
-        for (i in moved.indices) for (j in 0 until i) if (clash(moved[i].footprint(), moved[j].footprint())) return false
-        objects.addAll(moved)
-        return true
+        if (moved.any { m -> taken.any { clash(m.footprint(), it) } }) return null
+        // models the file has on top of each other (some lie beside its plates) each get a spot of their own instead
+        for (i in moved.indices) for (j in 0 until i) if (clash(moved[i].footprint(), moved[j].footprint())) return null
+        return moved
     }
 
     /**
      * What the engine read of one model. [origin] is where its centre sits in the file's own coordinates. What its file
      * gives it of its own: [settings], those of its parts, its modifiers and other unprinted volumes ([extras], their
-     * triangles in [extraMesh]) and its height ranges.
+     * triangles in [extraMesh]) and its height ranges. [plate]: which of the file's plates it stands on (from 0), -1
+     * when the file doesn't say.
      */
     private class Loaded(
         val name: String, val mesh: Mesh, val parts: List<ModelPart>, val paints: List<Int>, val filament: Int, val origin: FloatArray, val marks: Int = 0,
         val settings: Map<String, String> = emptyMap(), val partSettings: List<Map<String, String>> = emptyList(), val extras: List<ModelExtra> = emptyList(),
-        val extraMesh: FloatArray = NO_TRIANGLES, val ranges: List<HeightRange> = emptyList(),
+        val extraMesh: FloatArray = NO_TRIANGLES, val ranges: List<HeightRange> = emptyList(), val plate: Int = -1,
     ) {
         /** Every filament number the file names for it: its own, its parts', its painted colours, and those its settings send something to. */
         val numbers: List<Int> get() = (parts.map { it.fileSlot } + paints + filament +
@@ -1169,17 +1238,20 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val ranges = info.optJSONArray("ranges")?.let { a -> List(a.length()) { a.getJSONObject(it).let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("settings"))) } } } ?: emptyList()
                 Loaded(info.optString("name"), mesh, parts, paints, info.optInt("filament"), origin, marks, map(info.optJSONObject("settings")), partSettings, extras,
                     // in the frame of the parts: moved along with them when those were centred here
-                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from })
+                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from }, info.optInt("plate", -1))
             }
-            return FileRead(models, colours, facts.optInt("profiles"))
+            return FileRead(models, colours, facts.optInt("profiles"), facts.optJSONArray("plates").strings())
         }
         val f = files.singleOrNull()?.takeIf { it.name.endsWith(".stl", true) } ?: throw IllegalArgumentException("Orca couldn't read ${files.first().name}")
         val mesh = Mesh.loadStl(f).centered()
-        return FileRead(listOf(Loaded(f.nameWithoutExtension, mesh, listOf(ModelPart(f.nameWithoutExtension, mesh.triangleCount)), emptyList(), 0, FloatArray(3))), emptyList(), 0)
+        return FileRead(listOf(Loaded(f.nameWithoutExtension, mesh, listOf(ModelPart(f.nameWithoutExtension, mesh.triangleCount)), emptyList(), 0, FloatArray(3))), emptyList(), 0, emptyList())
     }
 
-    /** What the engine read of a set of files: the models, the filament colours they were saved with, and how many models have layer heights drawn by hand. */
-    private class FileRead(val models: List<Loaded?>, val colours: List<Int>, val profiles: Int)
+    /**
+     * What the engine read of a set of files: the models, the filament colours they were saved with, how many models
+     * have layer heights drawn by hand, and the names of the file's plates when it has several.
+     */
+    private class FileRead(val models: List<Loaded?>, val colours: List<Int>, val profiles: Int, val plates: List<String>)
 
     /** "#RRGGBB" or "#RRGGBBAA" as opaque ARGB; 0 for anything else. */
     private fun argb(c: String) = c.removePrefix("#").take(6).takeIf { it.length == 6 }?.toIntOrNull(16)?.let { it or 0xFF000000.toInt() } ?: 0
@@ -1245,13 +1317,15 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /**
      * Every model on the plate is a private copy of the file the user picked. Once nothing uses a copy (copies of an
-     * object share one, and so do a project and its duplicate), it is only wasted space: neither the plate nor any
-     * saved project. The open project counts as the plate it shows, not as it was last written. The user's own file
-     * is never touched.
+     * object share one, and so do a project and its duplicate), it is only wasted space: neither a plate of this
+     * project nor any saved project. The open project counts as the plates it has now, not as it was last written.
+     * The user's own file is never touched.
      */
     private fun dropUnused(paths: Collection<String>) {
         val used = objects.flatMapTo(HashSet()) { it.sources }
         val kept = projects.filter { it.id != projectId }.flatMapTo(HashSet()) { it.files }
+        // the plates that aren't on screen keep theirs too
+        plates.forEachIndexed { i, p -> if (i != plateAt) kept.addAll(p.files) }
         for (path in paths) if (path !in used) File(path).let { if (it.parentFile == modelsDir && it.name !in kept) it.delete() }
     }
 
@@ -1261,22 +1335,16 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Adds an object at the free spot nearest to the middle of the plate (or to [near]), leaving everything else where
-     * the user put it. Only when there's no room left does the whole plate get re-arranged.
+     * Where the footprint of [o] can stand on a plate where [taken] footprints stand already: the centre of the free
+     * spot nearest to ([mx], [my]), or null when there is none.
      */
-    private fun place(o: PlacedObject, near: PlacedObject? = null) {
+    private fun freeSpot(o: PlacedObject, taken: List<FloatArray>, mx: Float, my: Float): Pair<Float, Float>? {
         val gap = 6f
         val s = o.size(); val hw = s[0] / 2; val hd = s[1] / 2
-        // footprint box centre relative to the object's position (differs once it is rotated)
-        val cx = (o.rb[0] + o.rb[3]) / 2; val cy = (o.rb[1] + o.rb[4]) / 2
-        val others = objects.map { it.footprint() } + listOfNotNull(tower?.footprint())
         fun free(x: Float, y: Float): Boolean {
             if (x - hw < bed.originX || y - hd < bed.originY || x + hw > bed.originX + bed.w || y + hd > bed.originY + bed.d) return false
-            return others.none { f -> x - hw < f[2] + gap && x + hw > f[0] - gap && y - hd < f[3] + gap && y + hd > f[1] - gap }
+            return taken.none { f -> x - hw < f[2] + gap && x + hw > f[0] - gap && y - hd < f[3] + gap && y + hd > f[1] - gap }
         }
-        val nf = near?.footprint()
-        val mx = if (nf != null) (nf[0] + nf[2]) / 2 else bed.originX + bed.w / 2
-        val my = if (nf != null) (nf[1] + nf[3]) / 2 else bed.originY + bed.d / 2
         var best: Pair<Float, Float>? = null; var bestD = Float.MAX_VALUE
         val step = 4f
         var y = bed.originY + hd
@@ -1290,7 +1358,20 @@ class AppState(app: Application) : AndroidViewModel(app) {
             y += step
         }
         if (best == null && free(mx, my)) best = mx to my
-        val spot = best
+        return best
+    }
+
+    /**
+     * Adds an object at the free spot nearest to the middle of the plate (or to [near]), leaving everything else where
+     * the user put it. Only when there's no room left does the whole plate get re-arranged.
+     */
+    private fun place(o: PlacedObject, near: PlacedObject? = null) {
+        // footprint box centre relative to the object's position (differs once it is rotated)
+        val cx = (o.rb[0] + o.rb[3]) / 2; val cy = (o.rb[1] + o.rb[4]) / 2
+        val nf = near?.footprint()
+        val mx = if (nf != null) (nf[0] + nf[2]) / 2 else bed.originX + bed.w / 2
+        val my = if (nf != null) (nf[1] + nf[3]) / 2 else bed.originY + bed.d / 2
+        val spot = freeSpot(o, objects.map { it.footprint() } + listOfNotNull(tower?.footprint()), mx, my)
         if (spot != null) objects.add(o.copy(x = spot.first - cx, y = spot.second - cy))
         else { objects.add(o); arrange() }
     }
@@ -1302,8 +1383,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** After the bed changed: keep the layout, centred on the new bed; re-arrange only if something no longer fits. */
     private fun refitPlate(old: Bed) {
-        if (objects.isEmpty() || old == bed) return
+        if (old == bed) return
         val dx = (bed.originX + bed.w / 2) - (old.originX + old.w / 2); val dy = (bed.originY + bed.d / 2) - (old.originY + old.d / 2)
+        // the plates that aren't on screen move along; what no longer fits on one is arranged when it is shown
+        shiftParked(dx, dy)
+        if (objects.isEmpty()) return
         for (i in objects.indices) objects[i] = objects[i].copy(x = objects[i].x + dx, y = objects[i].y + dy)
         tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }
         if (objects.any { isOutside(it) }) arrange() else { settleTower(); persistPlate() }
@@ -1364,7 +1448,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (c != t) { tower = c; saveTower() }
     }
 
-    fun moveTower(dx: Float, dy: Float) { tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }; dirtySinceSlice = true }
+    fun moveTower(dx: Float, dy: Float) { tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }; dirtySinceSlice = true; resultPlate = null }
 
     private fun saveTower() { tower?.let { prefs.edit().putString("tower", "${it.x},${it.y}").apply(); touchProject() } }
 
@@ -1405,6 +1489,224 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 tower = cleared(Tower(x, y, w, d, brim, h))
             }
         }
+    }
+
+    // ---------------- several plates ----------------
+    /** What plate [i] is called: the name it was given, or its number. */
+    fun plateName(i: Int) = plates.getOrNull(i)?.name?.takeIf { it.isNotBlank() } ?: "Plate ${i + 1}"
+
+    /** How many models stand on plate [i]. */
+    fun plateModels(i: Int) = if (i == plateAt) objects.size else plates.getOrNull(i)?.count ?: 0
+
+    /** The models of the whole project, on all of its plates. */
+    val modelsTotal: Int get() = plates.indices.sumOf { plateModels(it) }
+
+    /** The plates as they were left, read (again) into what the screen shows: at start-up and when a project is opened. */
+    private fun loadPlates() {
+        plates.clear()
+        val saved = prefs.getString("plates", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        saved?.optJSONArray("list")?.let { list ->
+            for (i in 0 until list.length()) {
+                val o = list.optJSONObject(i) ?: continue
+                plates.add(PlateTab(nextPlateId++, o.optString("name"), o.optJSONArray("objects")?.toString() ?: "[]", o.optString("tower").takeIf { it.isNotEmpty() }))
+            }
+        }
+        if (plates.isEmpty()) plates.add(PlateTab(nextPlateId++, ""))
+        plateAt = (saved?.optInt("at") ?: 0).coerceIn(0, plates.size - 1)
+        resultPlate = null
+    }
+
+    /**
+     * The plates as they are kept between runs: their names, and for all but the one on screen their models and
+     * tower (that one's are under "plate" and "tower"). Null while there is only the one, unnamed: nothing more is
+     * kept then than before a project could have several.
+     */
+    private fun platesText(): String? {
+        if (plates.size == 1 && plates[0].name.isBlank()) return null
+        return JSONObject().put("at", plateAt).put("list", JSONArray().apply {
+            plates.forEachIndexed { i, p ->
+                put(JSONObject().put("name", p.name).apply {
+                    if (i != plateAt) { put("objects", runCatching { JSONArray(p.objects) }.getOrDefault(JSONArray())); p.tower?.let { put("tower", it) } }
+                })
+            }
+        }).toString()
+    }
+
+    private fun savePlates() {
+        val text = platesText()
+        prefs.edit().apply { if (text == null) remove("plates") else putString("plates", text) }.apply()
+        touchProject()
+    }
+
+    /** The plate on screen as it would be saved, put among the parked ones: done before another takes the screen. */
+    private fun parkPlate() {
+        plates[plateAt] = plates[plateAt].copy(objects = JSONArray().apply { for (o in objects) put(objectJson(o)) }.toString(),
+            tower = tower?.let { "${it.x},${it.y}" } ?: prefs.getString("tower", null))
+    }
+
+    /**
+     * Puts plate [i] on screen in place of the one there, which the caller has parked or let go. Its models are
+     * read by the engine again, the way the plate comes back when the app starts.
+     */
+    private suspend fun bringPlate(i: Int) {
+        val p = plates[i]
+        plateAt = i
+        plateReady = false
+        try {
+            // one write: should the app be closed right now, no plate is both on screen and parked, or neither
+            prefs.edit().apply {
+                putString("plate", p.objects)
+                if (p.tower != null) putString("tower", p.tower) else remove("tower")
+                val text = platesText()
+                if (text == null) remove("plates") else putString("plates", text)
+            }.apply()
+            plates[i] = p.copy(objects = "[]", tower = null)
+            // what the screen still holds of the plate being left
+            sheet = Sheet.None; selectedId = null; layFlatMode = false; cutPlan = null; towerSelected = false; focusPart = null; focusPaint = null
+            leavePreview()
+            infoJob?.cancel()
+            objects.clear(); tower = null
+            restorePlate()
+        } finally { plateReady = true }
+        // the bed may have changed while the plate wasn't on screen
+        if (objects.any { isOutside(it) }) arrange()
+        // the G-code at hand is this plate's again when it was sliced from it and nothing has changed since
+        dirtySinceSlice = resultPlate != p.id
+        refreshPlateInfo()
+        touchProject()
+    }
+
+    /** Shows another plate of the project. The one on screen stays as it is, to come back to. */
+    fun showPlate(i: Int) = viewModelScope.launch {
+        boot.join()
+        if (i !in plates.indices || i == plateAt || !mayLeavePlate()) return@launch
+        busy = "Opening ${plateName(i)}"
+        try { parkPlate(); bringPlate(i) } finally { busy = null }
+    }
+
+    /** One more plate, empty, after the others. It is the one on screen from then on. */
+    fun addPlate() = viewModelScope.launch {
+        boot.join()
+        if (plates.size >= MAX_PLATES) { toast = "A project holds up to $MAX_PLATES plates"; return@launch }
+        if (!mayLeavePlate()) return@launch
+        parkPlate()
+        plates.add(PlateTab(nextPlateId++, ""))
+        bringPlate(plates.size - 1)
+    }
+
+    /**
+     * Takes the plate on screen out of the project, with what is on it. The one after it takes its place, or the one
+     * before it when it was the last. The only plate there is can't go: it is cleared instead.
+     */
+    fun removePlate() = viewModelScope.launch {
+        boot.join()
+        if (plates.size < 2 || !mayLeavePlate()) return@launch
+        val gone = objects.flatMap { it.sources }
+        plates.removeAt(plateAt)
+        val next = plateAt.coerceAtMost(plates.size - 1)
+        busy = "Opening ${plateName(next)}"
+        try { bringPlate(next) } finally { busy = null }
+        dropUnused(gone)
+    }
+
+    /** A name for the plate on screen; blank, or its own number, makes it "Plate 2" again, which follows its place among the plates. */
+    fun renamePlate(name: String) {
+        val n = name.trim().take(40)
+        plates[plateAt] = plates[plateAt].copy(name = if (n.equals("Plate ${plateAt + 1}", ignoreCase = true)) "" else n)
+        savePlates()
+    }
+
+    /** A copy of the plate on screen right after it, with everything on it. The two share their model files. */
+    fun duplicatePlate() {
+        if (!plateReady || paint != null || busy != null || slicing) return
+        if (plates.size >= MAX_PLATES) { toast = "A project holds up to $MAX_PLATES plates"; return }
+        val i = plateAt
+        parkPlate()
+        val p = plates[i]
+        plates.add(i + 1, PlateTab(nextPlateId++, if (p.name.isBlank()) "" else "${p.name} - Copy".take(40), p.objects, p.tower))
+        // the one on screen has its models there, not in its text
+        plates[i] = p.copy(objects = "[]", tower = null)
+        savePlates()
+        toast = "${plateName(i + 1)} is a copy of ${plateName(i)}"
+    }
+
+    /**
+     * Takes a model off the plate on screen and puts it on plate [target] of the project (-1: on a new one), at a
+     * free spot near its middle. The plate on screen stays the one in view.
+     */
+    fun moveToPlate(id: Long, target: Int) {
+        val o = objects.firstOrNull { it.id == id } ?: return
+        if (!plateReady || paint != null || busy != null || slicing) return
+        var t = target
+        if (t < 0) {
+            if (plates.size >= MAX_PLATES) { toast = "A project holds up to $MAX_PLATES plates"; return }
+            plates.add(PlateTab(nextPlateId++, "")); t = plates.size - 1
+        }
+        if (t !in plates.indices || t == plateAt) return
+        val p = plates[t]
+        // Where the models of that plate stand is known from when it was last on screen. The tower is as big there as here.
+        val towerThere = tower?.let { here -> p.tower?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 2 }?.let { here.copy(x = it[0], y = it[1]).footprint() } }
+        val spot = p.boxes?.let { freeSpot(o, it + listOfNotNull(towerThere), bed.originX + bed.w / 2, bed.originY + bed.d / 2) }
+        val there = if (spot == null) o else o.copy(x = spot.first - (o.rb[0] + o.rb[3]) / 2, y = spot.second - (o.rb[1] + o.rb[4]) / 2)
+        // no room (or no telling): it is given a place, or the plate is arranged, when that plate is shown
+        val text = runCatching { JSONArray(p.objects) }.getOrDefault(JSONArray()).put(objectJson(there).apply { if (spot == null) put("place", true) })
+        plates[t] = p.copy(objects = text.toString())
+        objects.removeAll { it.id == id }
+        if (selectedId == id) { selectedId = null; layFlatMode = false; cutPlan = null }
+        sheet = Sheet.None
+        // the other plate first: were the app closed in between, the model would be on both rather than on neither
+        savePlates(); persistPlate(); markDirty()
+        toast = "${o.name} is on ${plateName(t)} now"
+    }
+
+    /** Filament [i] was taken off the printer: the models on the plates that aren't on screen follow, as those on screen do. */
+    private fun renumberParked(i: Int) {
+        fun slot(v: Int, orphan: Int) = if (v == i + 1) orphan else if (v > i + 1) v - 1 else v
+        fun renumber(a: JSONArray?) { if (a != null) for (k in 0 until a.length()) a.put(k, slot(a.optInt(k), 0)) }
+        fun config(c: JSONObject?) {
+            if (c == null) return
+            for (key in OWN_SLOT_KEYS) {
+                val v = c.optString(key).toIntOrNull() ?: continue
+                if (v == i + 1) c.remove(key) else if (v > i + 1) c.put(key, (v - 1).toString())
+            }
+        }
+        fun configs(a: JSONArray?, inner: Boolean) { if (a != null) for (k in 0 until a.length()) a.optJSONObject(k)?.let { config(if (inner) it.optJSONObject("config") else it) } }
+        var changed = false
+        for (k in plates.indices) {
+            if (k == plateAt) continue
+            val a = runCatching { JSONArray(plates[k].objects) }.getOrNull() ?: continue
+            if (a.length() == 0) continue
+            for (n in 0 until a.length()) {
+                val o = a.optJSONObject(n) ?: continue
+                // a model that used it goes back to the first filament; a part or a painted colour that did, to what its model prints with
+                o.put("filament", slot(o.optInt("filament", 1), 1))
+                renumber(o.optJSONArray("parts")); renumber(o.optJSONArray("paint"))
+                config(o.optJSONObject("config")); configs(o.optJSONArray("partConfig"), false)
+                configs(o.optJSONArray("extras"), true); configs(o.optJSONArray("shapes"), true); configs(o.optJSONArray("ranges"), true)
+            }
+            plates[k] = plates[k].copy(objects = a.toString()); changed = true
+        }
+        if (changed) savePlates()
+    }
+
+    /** The bed moved by ([dx], [dy]): what stands on the plates that aren't on screen moves with it. */
+    private fun shiftParked(dx: Float, dy: Float) {
+        if (dx == 0f && dy == 0f) return
+        var changed = false
+        for (k in plates.indices) {
+            if (k == plateAt) continue
+            val p = plates[k]
+            val a = runCatching { JSONArray(p.objects) }.getOrNull() ?: continue
+            for (n in 0 until a.length()) {
+                val o = a.optJSONObject(n) ?: continue
+                o.put("x", o.optDouble("x", 0.0) + dx); o.put("y", o.optDouble("y", 0.0) + dy)
+                o.optJSONArray("box")?.takeIf { it.length() == 4 }?.let { b -> for (c in 0 until 4) b.put(c, b.optDouble(c, 0.0) + if (c % 2 == 0) dx else dy) }
+            }
+            val t = p.tower?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 2 }?.let { "${it[0] + dx},${it[1] + dy}" }
+            if (a.length() == 0 && t == p.tower) continue
+            plates[k] = p.copy(objects = a.toString(), tower = t); changed = true
+        }
+        if (changed) savePlates()
     }
 
     // ---------------- editing the selected object ----------------
@@ -1810,10 +2112,13 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /**
      * One object as the engine takes it, which is also how the plate is saved. Slots go out 1-based, 0 standing for
-     * "the model's own filament" (a part) or "not painted" (a painted colour); `names` is only read back by the app.
+     * "the model's own filament" (a part) or "not painted" (a painted colour); `names` and `box` are only read back
+     * by the app.
      */
     private fun objectJson(o: PlacedObject) = JSONObject().put("name", o.name).put("path", o.sources.first())
         .put("x", o.x.toDouble()).put("y", o.y.toDouble())
+        // where it stands, for the app alone: a model can be given a free spot on a plate whose models aren't loaded
+        .put("box", JSONArray().apply { o.footprint().forEach { put(it.toDouble()) } })
         .put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } })
         .put("filament", o.filament.coerceIn(0, slots.size - 1) + 1)
         .apply {
@@ -1854,6 +2159,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private suspend fun restorePlate() {
         val a = JSONArray(prefs.getString("plate", "[]"))
         val whole = HashMap<String, List<Loaded?>>()
+        // models that came to this plate while it wasn't on screen and found no spot then: they get one once the others stand
+        val later = ArrayList<PlacedObject>()
         for (i in 0 until a.length()) {
             val o = a.getJSONObject(i)
             // a model whose paint file went missing still comes back, unpainted
@@ -1898,10 +2205,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
             } ?: emptyList()
             val partSettings = o.optJSONArray("partConfig")?.let { a -> List(parts.size) { k -> map(a.optJSONObject(k)) } } ?: emptyList()
             val ranges = o.optJSONArray("ranges")?.let { a -> (0 until a.length()).mapNotNull { k -> a.optJSONObject(k)?.let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("config"))) } } } ?: emptyList()
-            objects.add(PlacedObject(nextId++, o.getString("name"), files.map { it.absolutePath }, pick, m.mesh, o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), xf,
+            val back = PlacedObject(nextId++, o.getString("name"), files.map { it.absolutePath }, pick, m.mesh, o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), xf,
                 (o.optInt("filament", 1) - 1).coerceIn(0, slots.size - 1), layers, parts, partSlots, m.paints, paintSlots, marks = m.marks,
-                settings = map(o.optJSONObject("config")), partSettings = partSettings, extras = extras + shapes, extraMesh = m.extraMesh, ranges = ranges))
+                settings = map(o.optJSONObject("config")), partSettings = partSettings, extras = extras + shapes, extraMesh = m.extraMesh, ranges = ranges)
+            if (o.optBoolean("place")) later.add(back) else objects.add(back)
         }
+        if (later.isNotEmpty()) { later.forEach { place(it) }; persistPlate() }
         // copies left behind by objects that are no longer on the plate (imports wait for this, so none is in flight)
         dropUnused(modelsDir.listFiles()?.map { it.absolutePath } ?: emptyList())
     }
@@ -1928,7 +2237,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (i < 0) return
         val state = plateState()
         if (state == projectWritten) return
-        val info = projects[i].copy(modified = System.currentTimeMillis(), models = objects.size, printer = printerPreset, filaments = slots.size, files = ProjectStore.filesOf(state["plate"]))
+        val info = projects[i].copy(modified = System.currentTimeMillis(), models = ProjectStore.modelCount(state), printer = printerPreset, filaments = slots.size,
+            files = ProjectStore.filesOfState(state), plates = ProjectStore.plateCount(state))
         try { store.write(info, state) } catch (e: Exception) { toast = "The project couldn't be saved. Is the phone's storage full?"; return }
         projects[i] = info; projectWritten = state; pictureStale = true
     }
@@ -1949,10 +2259,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val id = projectId ?: return
         if (!pictureStale || !plateReady || !coreReady) return
         pictureStale = false
-        // the plate as it stands now: it may have changed, or made way for another, by the time the engine gets to it
-        val req = if (objects.isEmpty()) null else JSONObject()
+        // The first plate that has something on it, as it stands now: it may have changed, or made way for another
+        // project, by the time the engine gets to it.
+        val first = plates.indices.firstOrNull { plateModels(it) > 0 }
+        val shown = when (first) {
+            null -> null
+            plateAt -> JSONArray().apply { for (o in objects) put(objectJson(o)) }
+            else -> runCatching { JSONArray(plates[first].objects) }.getOrNull()
+        }
+        val req = if (shown == null) null else JSONObject()
             .put("filaments", JSONArray().apply { for (f in slots) put(JSONObject().put("color", colorHex(f.color))) })
-            .put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) }).toString()
+            .put("objects", shown).toString()
         val before = pictureJob
         pictureJob = viewModelScope.launch {
             before?.join()
@@ -1996,7 +2313,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         settleProject()
         val now = System.currentTimeMillis()
         val state = plateState()
-        val info = ProjectInfo(newProjectId(), n, now, now, objects.size, printerPreset, slots.size, ProjectStore.filesOf(state["plate"]))
+        val info = ProjectInfo(newProjectId(), n, now, now, ProjectStore.modelCount(state), printerPreset, slots.size, ProjectStore.filesOfState(state), ProjectStore.plateCount(state))
         try { store.write(info, state) } catch (e: Exception) { toast = "The project couldn't be saved. Is the phone's storage full?"; return false }
         projects.add(0, info)
         projectId = info.id; projectWritten = state; pictureStale = true
@@ -2064,7 +2381,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
         projectId = null; projectWritten = null
         prefs.edit().remove("project_id").apply()
         leavePreview()
+        // one empty plate: the others go with what was on them
+        val parked = plates.filterIndexed { i, _ -> i != plateAt }.flatMap { it.files }.map { File(modelsDir, it).absolutePath }
+        plates.clear(); plates.add(PlateTab(nextPlateId++, "")); plateAt = 0
+        savePlates()
         clearPlate()
+        dropUnused(parked)
         sheet = Sheet.None; layFlatMode = false; towerSelected = false; focusPart = null; focusPaint = null
     }
 
@@ -2117,20 +2439,37 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * The plate as a 3MF project file, the kind OrcaSlicer on a computer saves and opens: the models where they
-     * stand, the filaments and every setting. Null (and a word about it) when it can't be written.
+     * The project as a 3MF project file, the kind OrcaSlicer on a computer saves and opens: every plate with its
+     * models where they stand, the filaments and every setting. Null (and a word about it) when it can't be written.
      */
     suspend fun exportProject(): File? {
-        if (objects.isEmpty()) { toast = "Add a model first"; return null }
+        if (modelsTotal == 0) { toast = "Add a model first"; return null }
         if (!coreReady) { toast = coreStatus; return null }
         if (slicing) { toast = "Wait for the slice to finish first"; return null }
         if (busy != null) return null
         infoJob?.join()
         settleTower()
-        val title = project?.name ?: objects.first().name
+        val title = project?.name ?: objects.firstOrNull()?.name ?: plates.firstNotNullOfOrNull { p -> runCatching { JSONArray(p.objects).optJSONObject(0)?.optString("name") }.getOrNull()?.takeIf { it.isNotBlank() } } ?: "Project"
         val out = File(File(getApplication<Application>().cacheDir, "projects").apply { mkdirs() }, ProjectStore.fileName(title) + ".3mf")
-        val req = configJson().put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) }).put("output", out.absolutePath).put("title", title)
-        tower?.let { req.put("tower", JSONObject().put("x", it.x.toDouble()).put("y", it.y.toDouble())) }
+        val req = configJson().put("output", out.absolutePath).put("title", title)
+        fun at(x: Double, y: Double) = JSONObject().put("x", x).put("y", y)
+        if (plates.size == 1 && plates[0].name.isBlank()) {
+            req.put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) })
+            tower?.let { req.put("tower", at(it.x.toDouble(), it.y.toDouble())) }
+        } else req.put("plates", JSONArray().apply {
+            // every plate of the project, in its order: the desktop lays them out side by side
+            plates.forEachIndexed { i, p ->
+                put(JSONObject().put("name", p.name).apply {
+                    if (i == plateAt) {
+                        put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) })
+                        tower?.let { put("tower", at(it.x.toDouble(), it.y.toDouble())) }
+                    } else {
+                        put("objects", runCatching { JSONArray(p.objects) }.getOrDefault(JSONArray()))
+                        p.tower?.split(',')?.mapNotNull { it.toDoubleOrNull() }?.takeIf { it.size == 2 }?.let { put("tower", at(it[0], it[1])) }
+                    }
+                })
+            }
+        })
         busy = "Writing ${out.name}"
         try {
             val r = withContext(engine) { JSONObject(OrcaCore.saveProject(req.toString())) }
@@ -2161,7 +2500,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val base = plain(first.name) ?: first.sources.firstOrNull()?.let { plain(File(it).nameWithoutExtension.substringAfter('_')) } ?: "plate"
         val req = configJson().put("mixTemps", mixTemps).put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) })
         tower?.let { req.put("tower", JSONObject().put("x", it.x.toDouble()).put("y", it.y.toDouble())) }
-        runSlice(req, if (objects.size == 1) "$base.gcode" else "${base}_and_${objects.size - 1}_more.gcode", null)
+        // with several plates the file says which one it is: two plates may well start with the same model
+        val which = if (plates.size > 1) "_plate_${plateAt + 1}" else ""
+        runSlice(req, if (objects.size == 1) "$base$which.gcode" else "${base}_and_${objects.size - 1}_more$which.gcode", null)
     }
 
     /** A calibration test being sliced: enough to note down what its result will be worked out from. */
@@ -2253,6 +2594,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             prefs.edit().putString("calib_${job.test.id}", rec.toJson().toString()).apply()
         }
         slicing = false; dirtySinceSlice = false; calibSliced = calib?.test?.id
+        resultPlate = if (calib == null) plates.getOrNull(plateAt)?.id else null
         showPreview()
         jobOver()
         Work.end(app, "${out.name} is sliced",
@@ -2405,6 +2747,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     companion object {
         const val MAX_SLOTS = 16
+        /** As many plates as a project of the desktop can have. */
+        const val MAX_PLATES = 36
         /** What was painted on a model in the app is kept in a file of this kind, among the model's own files. */
         const val PAINT_EXT = ".orcapaint"
         /** Past this many triangles a model is more than a phone can paint on smoothly. */
