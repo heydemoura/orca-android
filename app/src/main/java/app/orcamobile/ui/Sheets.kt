@@ -67,6 +67,7 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
                 Sheet.ModelSettings -> ModelSettingsSheet(s)
                 Sheet.Shape -> ShapeSheet(s)
                 Sheet.Calibration -> CalibrationSheet(s)
+                Sheet.Projects -> ProjectsSheet(s)
                 Sheet.None -> {}
             }
             // what the app has to say while a sheet is open is said on the sheet: the screen's own place for it is behind it

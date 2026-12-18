@@ -224,9 +224,16 @@ fun TopBar(s: AppState) {
         dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
     )
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Orca Mobile", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-            Text(s.coreStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        // The title is the open project's name, and the way to the projects. While the engine is still loading, or
+        // has something to say, the line under it says that.
+        val project = s.project
+        Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(onClickLabel = "Projects") { s.sheet = Sheet.Projects }.padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f, fill = false)) {
+                Text(project?.name ?: "Orca Mobile", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(if (project != null && s.coreReady) "Project · saved as you go" else s.coreStatus, style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Icon(Icons.Filled.ArrowDropDown, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         val connected = s.host.configured
         // a printer that can be asked what it is doing gets its page; any other, the settings of its connection
@@ -237,6 +244,7 @@ fun TopBar(s: AppState) {
         Box {
             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("Projects") }, leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) }, onClick = { menu = false; s.sheet = Sheet.Projects })
                 DropdownMenuItem(text = { Text("Arrange plate") }, leadingIcon = { Icon(Icons.Outlined.GridView, null) }, onClick = { menu = false; s.arrange() })
                 // one model is quick to add again; a plate of several is asked about first, as nothing brings it back
                 DropdownMenuItem(text = { Text("Clear plate") }, leadingIcon = { Icon(Icons.Outlined.DeleteSweep, null) }, enabled = s.objects.isNotEmpty(),

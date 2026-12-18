@@ -48,6 +48,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         Work.onScreen = false
+        // the open project is written as it stands: the app may not be looked at again before Android closes it
+        state.settleProject()
         super.onStop()
     }
 

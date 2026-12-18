@@ -49,6 +49,7 @@
 #include "libslic3r/TriangleMeshSlicer.hpp"
 #include "libslic3r/GCode/WipeTowerEstimate.hpp"
 #include "libslic3r/miniz_extension.hpp"
+#include "libslic3r/Format/bbs_3mf.hpp"
 #include "libslic3r/AABBTreeIndirect.hpp"
 #include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/Flow.hpp"
@@ -1928,6 +1929,9 @@ FN(init)(JNIEnv* env, jobject, jstring resources, jstring data)
         fs::path res = jstr(env, resources), dat = jstr(env, data);
         set_resources_dir(res.string());
         set_data_dir(dat.string());
+        // what reading and writing files left behind in the scratch folder goes when the engine starts
+        boost::system::error_code gone;
+        fs::remove_all(dat / "tmp", gone);
         fs::create_directories(dat / "tmp");
         set_temporary_dir((dat / "tmp").string());
         g_profiles = res / "profiles";
@@ -3304,6 +3308,176 @@ FN(layerProfile)(JNIEnv* env, jobject, jstring jreq)
     } catch (const std::exception& e) {
         LOGE("layerProfile: %s", e.what());
         return out(env, err(e.what()));
+    }
+}
+
+// ---------------------------------------------------------------- projects
+
+// The plate of a slice request as the model a slice starts from: every object where it stands with
+// what it has of its own, and the layer heights of those that follow a recipe, worked out the way
+// a slice works them out.
+void plate_model(Model& model, const json& req, const Setup& setup)
+{
+    const DynamicPrintConfig& config = setup.config;
+    const json& objects = req.at("objects");
+    {
+        FileCache files;
+        for (auto& o : objects) add_plate_object(model, o, setup.filaments, files, config.opt_float("layer_height"));
+    }
+    bool recipes = false;
+    for (size_t i = 0; i < model.objects.size() && i < objects.size(); ++i)
+        recipes |= objects[i].contains("layers") && objects[i]["layers"].is_object();
+    if (!recipes) return;
+    // the recipe needs the slicing parameters of an applied print, as in a slice
+    Print print;
+    print.is_BBL_printer() = is_bbl(config);
+    print.set_plate_origin(Vec3d::Zero());
+    Model::setExtruderParams(config, (int)setup.filaments);
+    print.apply(model, setup.for_print);
+    for (size_t i = 0; i < model.objects.size() && i < objects.size(); ++i) {
+        const json& o = objects[i];
+        if (!o.contains("layers") || !o["layers"].is_object()) continue;
+        std::vector<double> profile = variable_profile(config, *model.objects[i], print.shrinkage_compensation(), o["layers"]);
+        if (!profile.empty()) model.objects[i]->layer_height_profile.set(std::move(profile));
+    }
+}
+
+// With several filaments their edits go onto the assembled settings (see build_config), so the
+// list Orca keeps of what each filament changes on its preset doesn't have them. Whoever reads a
+// project puts the preset's own value back for everything such a list leaves out, once the list
+// names anything at all: the edited settings are added to it here.
+void note_slot_edits(DynamicPrintConfig& project, const json& req, size_t n)
+{
+    if (n < 2 || !req.contains("filaments")) return;
+    std::vector<std::string> lists;
+    if (const auto* have = project.option<ConfigOptionStrings>("different_settings_to_system")) lists = have->values;
+    lists.resize(n + 2);   // the process, each filament, the printer
+    bool any = false;
+    for (size_t i = 0; i < n && i < req["filaments"].size(); ++i) {
+        const json& f = req["filaments"][i];
+        if (!f.contains("overrides") || !f["overrides"].is_object() || f["overrides"].empty()) continue;
+        std::vector<std::string> keys;
+        unescape_strings_cstyle(lists[i + 1], keys);
+        for (auto& [k, v] : f["overrides"].items())
+            if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+        lists[i + 1] = escape_strings_cstyle(keys);
+        any = true;
+    }
+    if (any) project.set_key_value("different_settings_to_system", new ConfigOptionStrings(lists));
+}
+
+// The plate as a project file of OrcaSlicer's own kind (3MF), the way the desktop writes one with
+// "Save project": the models where they stand with their parts, their paint and what they have of
+// their own, the plate with its picture, and every setting in use with the edits made on the
+// presets. The desktop opens it as a project; any other slicer reads the models out of it.
+// Request: the settings and objects of a slice request plus {output, title?}. Answer: {ok, path, objects}.
+FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
+{
+    json result;
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        json req = json::parse(jstr(env, jreq));
+        const std::string output = req.at("output").get<std::string>();
+        Setup setup = build_config(req);
+
+        Model model;
+        // The writer keeps its scratch files in a folder that belongs to the model. A model that
+        // still has one when it goes hands it to Orca's backup thread, which this app doesn't run:
+        // the folder is cleared away here, whatever happens.
+        struct Scratch {
+            Model& model;
+            ~Scratch() { try { model.remove_backup_path_if_exist(); } catch (...) {} }
+        } scratch{model};
+        plate_model(model, req, setup);
+        if (model.objects.empty()) throw Slic3r::RuntimeError("There is nothing on the plate to save");
+        // A part out of a plain mesh file is called after that file, and the app keeps its copies
+        // under a time stamp ("1797554230334_cube20.stl"): the stamp is no part of the name.
+        for (ModelObject* o : model.objects)
+            for (ModelVolume* v : o->volumes) {
+                const size_t digits = v->name.find_first_not_of("0123456789");
+                if (digits != std::string::npos && digits >= 10 && v->name[digits] == '_' && digits + 1 < v->name.size())
+                    v->name.erase(0, digits + 1);
+            }
+        model.set_backup_path(output + ".work");
+        const std::string title = req.value("title", std::string());
+        if (!title.empty()) {
+            model.model_info = std::make_shared<ModelInfo>();
+            model.model_info->model_name = title;
+        }
+
+        // every setting as the desktop stores them: all of them but how the printer is reached
+        DynamicPrintConfig project = setup.for_print;
+        for (const char* key : {"print_host", "print_host_webui", "printhost_apikey", "printhost_cafile", "printhost_user", "printhost_password", "printhost_port"})
+            project.erase(key);
+        note_slot_edits(project, req, setup.filaments);
+
+        std::vector<Rgba> colours;
+        for (const std::string& c : texts_of(setup.config, "filament_colour")) colours.push_back(parse_colour(c));
+        ThumbnailData picture = draw_picture(picture_meshes(model, colours), 512, 512);   // the desktop's size
+
+        PlateData plate;
+        plate.plate_index = 0;
+        for (size_t i = 0; i < model.objects.size(); ++i) plate.objects_and_instances.emplace_back(int(i), 0);
+        if (picture.is_valid()) plate.plate_thumbnail = picture;
+
+        StoreParams params;
+        params.path = output;
+        params.model = &model;
+        params.plate_data_list = {&plate};
+        params.config = &project;
+        if (picture.is_valid()) params.thumbnail_data = {&picture};
+        params.strategy = SaveStrategy::Silence | SaveStrategy::SplitModel | SaveStrategy::ShareMesh | SaveStrategy::Zip64;
+        boost::system::error_code ec;
+        fs::remove(output, ec);
+        if (!store_bbs_3mf(params) || !fs::exists(output)) throw Slic3r::RuntimeError("The project file couldn't be written");
+        result = json{{"ok", true}, {"path", output}, {"objects", model.objects.size()}};
+    } catch (const std::exception& e) {
+        LOGE("saveProject: %s", e.what());
+        result = err(e.what());
+    }
+#ifdef M_PURGE
+    mallopt(M_PURGE, 0);
+#endif
+    return out(env, result);
+}
+
+// The plate's picture as a PNG, `size` pixels square on a clear background: what the list of
+// projects shows. Request: {filaments:[{color}…], objects:[…]} as in a slice request; no preset has
+// to exist for it, and a model whose file is gone is left out. Null when there is nothing to draw.
+extern "C" JNIEXPORT jbyteArray JNICALL Java_app_orcamobile_core_OrcaCore_platePicture(JNIEnv* env, jobject, jstring jreq, jint size)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        json req = json::parse(jstr(env, jreq));
+        std::vector<Rgba> colours;
+        if (req.contains("filaments") && req["filaments"].is_array())
+            for (auto& f : req["filaments"]) colours.push_back(parse_colour(f.value("color", std::string("#F2F2F2"))));
+        const size_t n = std::max<size_t>(1, colours.size());
+        Model model;
+        {
+            FileCache files;
+            if (req.contains("objects") && req["objects"].is_array())
+                for (auto& o : req["objects"]) {
+                    const size_t before = model.objects.size();
+                    try { add_plate_object(model, o, n, files); }
+                    catch (const std::exception&) { while (model.objects.size() > before) model.delete_object(model.objects.size() - 1); }
+                }
+        }
+        if (model.objects.empty() || size <= 0) return nullptr;
+        const std::vector<PictureMesh> meshes = picture_meshes(model, colours);
+        const ThumbnailData picture = draw_picture(meshes, unsigned(size), unsigned(size));
+        if (!picture.is_valid()) return nullptr;
+        size_t len = 0;
+        // rows from the bottom up, as Orca's own pictures: the encoder turns them over
+        void* png = tdefl_write_image_to_png_file_in_memory_ex(picture.pixels.data(), int(picture.width), int(picture.height), 4, &len, MZ_DEFAULT_COMPRESSION, 1);
+        if (!png) return nullptr;
+        jbyteArray bytes = env->NewByteArray(jsize(len));
+        if (bytes) env->SetByteArrayRegion(bytes, 0, jsize(len), reinterpret_cast<const jbyte*>(png));
+        mz_free(png);
+        return bytes;
+    } catch (const std::exception& e) {
+        LOGE("platePicture: %s", e.what());
+        return nullptr;
     }
 }
 
