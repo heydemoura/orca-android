@@ -1,4 +1,7 @@
-# Orca Mobile
+<p align="center">
+  <img src="docs/orca-mobile.svg" width="104" height="104" alt="An orca rising from 3D print layers">
+</p>
+<h1 align="center">Orca Mobile</h1>
 
 An Android port of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (v2.5.4) built for phones. It uses
 Orca's real slicing engine (`libslic3r`) and its bundled printer, filament and process profiles,
