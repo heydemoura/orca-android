@@ -354,4 +354,9 @@ K1 Max over the network and printed several objects that way (their report); the
 tried on a real phone as well. From the test setup that printer was only found, identified and asked for its
 state, read-only: no file has been sent to a real printer from there.
 
-License: AGPL-3.0, same as OrcaSlicer.
+## License
+
+Orca Mobile is free software under the [GNU Affero General Public License v3.0](LICENSE), the same license as
+OrcaSlicer, whose engine and profiles it is built on. Credits, the changes made to OrcaSlicer and the licenses of
+every library inside the app are in [NOTICE.md](NOTICE.md); the app shows them under More → About Orca Mobile,
+with a link to this source.
