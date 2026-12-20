@@ -258,6 +258,7 @@ fun TopBar(s: AppState) {
                     onClick = { menu = false; s.openCalibration() })
                 DropdownMenuItem(text = { Text("Change printer") }, leadingIcon = { Icon(Icons.Outlined.Print, null) }, onClick = { menu = false; s.sheet = Sheet.Setup })
                 DropdownMenuItem(text = { Text("Bring in presets") }, leadingIcon = { Icon(Icons.Outlined.FileOpen, null) }, enabled = s.coreReady, onClick = { menu = false; presetPicker.launch(arrayOf("*/*")) })
+                DropdownMenuItem(text = { Text("About Orca Mobile") }, leadingIcon = { Icon(Icons.Outlined.Info, null) }, onClick = { menu = false; s.sheet = Sheet.About })
             }
         }
     }

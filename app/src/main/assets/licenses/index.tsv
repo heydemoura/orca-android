@@ -1,0 +1,38 @@
+OrcaSlicer (libslic3r and printer, filament and process profiles)	2.5.4	AGPL-3.0	AGPL-3.0.txt	https://github.com/OrcaSlicer/OrcaSlicer	SoftFever and the OrcaSlicer contributors; based on Bambu Studio (Bambu Lab), PrusaSlicer (Prusa Research) and Slic3r (Alessandro Ranellucci and contributors)
+Boost	1.84.0	BSL-1.0	BSL-1.0.txt	https://www.boost.org	The Boost authors
+oneTBB	2021.5.0	Apache-2.0	Apache-2.0.txt	https://github.com/oneapi-src/oneTBB	Intel Corporation
+CGAL	6.2.1	GPL-3.0-or-later / LGPL-3.0-or-later	cgal.txt	https://www.cgal.org	The CGAL Project and its member institutions
+GMP	6.3.0	LGPL-3.0-or-later	LGPL-3.0.txt	https://gmplib.org	Free Software Foundation, Inc.
+MPFR	4.2.2	LGPL-3.0-or-later	LGPL-3.0.txt	https://www.mpfr.org	Free Software Foundation, Inc.
+Open CASCADE Technology	8.0.1	LGPL-2.1 with the Open CASCADE exception	LGPL-2.1.txt	https://github.com/Open-Cascade-SAS/OCCT	Open CASCADE SAS
+Open CASCADE exception	8.0.1	OCCT exception 1.0	occt-exception.txt	https://github.com/Open-Cascade-SAS/OCCT	Open CASCADE SAS
+OpenCV	4.14.0	Apache-2.0	Apache-2.0.txt	https://opencv.org	The OpenCV authors
+Open Asset Import Library (assimp)	5.4.3	BSD-3-Clause	assimp.txt	https://github.com/assimp/assimp	The assimp team
+Draco	1.5.7	Apache-2.0	Apache-2.0.txt	https://github.com/google/draco	Google LLC
+Eigen	5.0.1	MPL-2.0	MPL-2.0.txt	https://eigen.tuxfamily.org	The Eigen authors
+libigl	(bundled with OrcaSlicer)	MPL-2.0	MPL-2.0.txt	https://libigl.github.io	The libigl authors
+Expat	2.10.0	MIT	expat.txt	https://libexpat.github.io	Thai Open Source Software Center Ltd, Clark Cooper and the Expat maintainers
+libjpeg-turbo	3.2.0	IJG / BSD-3-Clause / Zlib	libjpeg-turbo.txt	https://libjpeg-turbo.org	The libjpeg-turbo Project and the Independent JPEG Group
+libpng	1.6.59	libpng-2.0	libpng.txt	http://www.libpng.org	The libpng authors
+zlib	1.2.13	Zlib	zlib.txt	https://zlib.net	Jean-loup Gailly and Mark Adler
+cereal	1.3.0	BSD-3-Clause	cereal.txt	https://uscilab.github.io/cereal	Randolph Voorhies, Shane Grant
+Qhull	8.0.2	Qhull	qhull.txt	http://www.qhull.org	C.B. Barber and The Geometry Center
+libnoise	1.0 (Orca fork)	LGPL-2.1-or-later	LGPL-2.1.txt	https://github.com/SoftFever/Orca-deps-libnoise	Jason Bevins
+OpenSSL	3.0.15	Apache-2.0	Apache-2.0.txt	https://www.openssl.org	The OpenSSL Project Authors
+ADMesh	(bundled with OrcaSlicer)	GPL-2.0-or-later	GPL-3.0.txt	https://github.com/admesh/admesh	Anthony D. Martin and contributors
+libnest2d	(bundled with OrcaSlicer)	LGPL-3.0	LGPL-3.0.txt	https://github.com/tamasmeszaros/libnest2d	Tamás Mészáros
+MCUT	(bundled with OrcaSlicer)	GPL-3.0	mcut.txt	https://github.com/cutdigital/mcut	Floyd M. Chitalu
+Clipper2	(bundled with OrcaSlicer)	BSL-1.0	BSL-1.0.txt	https://github.com/AngusJohnson/Clipper2	Angus Johnson
+Anti-Grain Geometry	2.4 (bundled with OrcaSlicer)	BSD-3-Clause	agg.txt	https://agg.sourceforge.net	Maxim Shemanarev
+GLU tessellator	(bundled with OrcaSlicer)	SGI Free Software License B 2.0	sgi-free-b.txt	https://gitlab.freedesktop.org/mesa/glu	Silicon Graphics, Inc.
+miniz	(bundled with OrcaSlicer)	MIT	miniz.txt	https://github.com/richgel999/miniz	Rich Geldreich, RAD Game Tools, Valve Software
+nlohmann/json	(bundled with OrcaSlicer)	MIT	nlohmann-json.txt	https://github.com/nlohmann/json	Niels Lohmann
+NanoSVG	(bundled with OrcaSlicer)	Zlib	nanosvg.txt	https://github.com/memononen/nanosvg	Mikko Mononen
+earcut.hpp	(bundled with OrcaSlicer)	ISC	earcut.txt	https://github.com/mapbox/earcut.hpp	Mapbox
+fast_float	(bundled with OrcaSlicer)	MIT	fast_float.txt	https://github.com/fastfloat/fast_float	The fast_float authors
+ankerl::unordered_dense	(bundled with OrcaSlicer)	MIT	ankerl.txt	https://github.com/martinus/unordered_dense	Martin Leitner-Ankerl
+semver.c	(bundled with OrcaSlicer)	MIT	semver.txt	https://github.com/h2non/semver.c	Tomás Aparicio
+QOI	(bundled with OrcaSlicer)	MIT	qoi.txt	https://github.com/phoboslab/qoi	Dominic Szablewski
+stb_dxt	(bundled with OrcaSlicer)	BSD-2-Clause	stb_dxt.txt	https://github.com/nothings/stb	Fabian Giesen, Yann Collet
+Android Jetpack (Compose, Activity, Lifecycle)	see app/build.gradle.kts	Apache-2.0	Apache-2.0.txt	https://developer.android.com/jetpack	The Android Open Source Project
+kotlinx.coroutines	1.10.2	Apache-2.0	Apache-2.0.txt	https://github.com/Kotlin/kotlinx.coroutines	JetBrains s.r.o. and contributors
