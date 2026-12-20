@@ -1,28 +1,23 @@
-# Orca Mobile
+<p align="center">
+  <img src="docs/orca-mobile.svg" width="128" height="128" alt="Orca Mobile icon: an orca leaping out of 3D print layers">
+</p>
+<h1 align="center">Orca Mobile</h1>
+<p align="center"><b>OrcaSlicer in your pocket.</b> Slice, paint and send 3D prints from an Android phone.</p>
+<p align="center">
+  <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-2ED9C7"></a>
+  <a href="https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/v2.5.4"><img alt="OrcaSlicer 2.5.4" src="https://img.shields.io/badge/OrcaSlicer-2.5.4-0C1D2D"></a>
+  <img alt="Android 9+" src="https://img.shields.io/badge/Android-9%2B-00AAAC">
+</p>
 
-An Android port of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (v2.5.4) built for phones. It uses
-Orca's real slicing engine (`libslic3r`) and its bundled printer, filament and process profiles,
-with a touch-first Jetpack Compose UI and a GLES 3 viewer.
+Orca Mobile is an Android port of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (v2.5.4) built for phones.
+It is not a remote control for a desktop: it runs Orca's real slicing engine (`libslic3r`) on the phone, with
+Orca's bundled printer, filament and process profiles, behind a touch-first Jetpack Compose UI and a GLES 3 viewer.
 
-* `app/` – Kotlin + Compose app: plates (3D view, model tools, filament slots), projects, preset pickers and
-  settings editors, G-code preview with a layer slider, network upload/print
-  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what a Klipper printer is doing.
-* `native/` – how `liborcacore.so` is built:
-  * `docker/Dockerfile` – build container (Debian trixie + cmake/ninja/autotools), used with NDK r27d.
-  * `toolchains/<abi>.cmake` – NDK toolchain wrappers (API 28, c++_static).
-  * `scripts/deps.sh <abi> <deps…>` – Orca's own `deps/` superbuild, cross-compiled.
-  * `scripts/openssl.sh <abi>` – OpenSSL 3.0 (libslic3r only uses MD5 from it).
-  * `patch_orca.py <OrcaSlicer checkout>` – CMake patches so the tree configures for Android
-    (skips OpenGL/GLFW/curl/Python and everything past libslic3r), and the one change to the engine's own
-    code: the G-code processor's list of moves gets its room up front (see "Memory" below).
-  * `scripts/build_core.sh <abi>` – builds libslic3r + `jni/orcacore.cpp` into `dist/<abi>/liborcacore.so`.
-* `app/src/main/assets/resources.zip` – Orca's `resources/profiles` (JSON only) and the models of its
-  calibration tests (`resources/calib`), unpacked on first run.
-
-Layout expected by the scripts (mounted at `/w` in the container): `src/OrcaSlicer`, `android-ndk-r27d`,
-`tc/`, `scripts/`, `jni/`, `dl/`, `build/`, `out/`, `dist/`.
-
-Copy `dist/<abi>/liborcacore.so` to `app/src/main/jniLibs/<abi>/` and run `./gradlew assembleDebug`.
+* **Open models** (STL, OBJ, 3MF, AMF) from the phone or straight from another app, and lay out several plates.
+* **Edit and paint**: move, rotate, scale, cut, arrange; paint filament colours, supports, seams and fuzzy skin.
+* **Slice with Orca's own presets**, multi-material included, and check the G-code layer by layer.
+* **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch a
+  Klipper printer work.
 
 ## What works
 
@@ -194,6 +189,28 @@ Copy `dist/<abi>/liborcacore.so` to `app/src/main/jniLibs/<abi>/` and run `./gra
   the print shows (the block, the tile, a height measured from the plate, or the number beside the best line)
   into the setting's value, and one tap puts it on that filament as an edit, to be saved as a preset like any
   other edit.
+
+## Building
+
+* `app/` – Kotlin + Compose app: plates (3D view, model tools, filament slots), projects, preset pickers and
+  settings editors, G-code preview with a layer slider, network upload/print
+  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what a Klipper printer is doing.
+* `native/` – how `liborcacore.so` is built:
+  * `docker/Dockerfile` – build container (Debian trixie + cmake/ninja/autotools), used with NDK r27d.
+  * `toolchains/<abi>.cmake` – NDK toolchain wrappers (API 28, c++_static).
+  * `scripts/deps.sh <abi> <deps…>` – Orca's own `deps/` superbuild, cross-compiled.
+  * `scripts/openssl.sh <abi>` – OpenSSL 3.0 (libslic3r only uses MD5 from it).
+  * `patch_orca.py <OrcaSlicer checkout>` – CMake patches so the tree configures for Android
+    (skips OpenGL/GLFW/curl/Python and everything past libslic3r), and the one change to the engine's own
+    code: the G-code processor's list of moves gets its room up front (see "Memory" below).
+  * `scripts/build_core.sh <abi>` – builds libslic3r + `jni/orcacore.cpp` into `dist/<abi>/liborcacore.so`.
+* `app/src/main/assets/resources.zip` – Orca's `resources/profiles` (JSON only) and the models of its
+  calibration tests (`resources/calib`), unpacked on first run.
+
+Layout expected by the scripts (mounted at `/w` in the container): `src/OrcaSlicer`, `android-ndk-r27d`,
+`tc/`, `scripts/`, `jni/`, `dl/`, `build/`, `out/`, `dist/`.
+
+Copy `dist/<abi>/liborcacore.so` to `app/src/main/jniLibs/<abi>/` and run `./gradlew assembleDebug`.
 
 ## Memory
 
