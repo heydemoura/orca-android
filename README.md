@@ -7,6 +7,8 @@
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-2ED9C7"></a>
   <a href="https://github.com/OrcaSlicer/OrcaSlicer/releases/tag/v2.5.4"><img alt="OrcaSlicer 2.5.4" src="https://img.shields.io/badge/OrcaSlicer-2.5.4-0C1D2D"></a>
   <img alt="Android 9+" src="https://img.shields.io/badge/Android-9%2B-00AAAC">
+  <img alt="Status: early preview" src="https://img.shields.io/badge/status-early%20preview-F2A93B">
+  <img alt="Tested on Creality K1 Max with CFS" src="https://img.shields.io/badge/tested%20on-K1%20Max%20%2B%20CFS-163446">
 </p>
 
 Orca Mobile is an Android port of [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer) (v2.5.4) built for phones.
@@ -18,6 +20,40 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **Slice with Orca's own presets**, multi-material included, and check the G-code layer by layer.
 * **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch a
   Klipper printer work.
+
+## Status
+
+> [!NOTE]
+> **Early preview (0.12.0).** It works end to end, from opening a model to a finished print, but it is young:
+> there is no store listing or signed release yet, and the APK is built from this repo.
+
+> [!TIP]
+> **Tested on a real printer: a Creality K1 Max with the CFS** (Creality Filament System), driven from a
+> Samsung Galaxy Z Fold 6. Models were sliced on the phone, sent from the app and printed.
+>
+> Because the app runs OrcaSlicer's own engine with all of its bundled profiles, it **should work with any
+> printer OrcaSlicer supports**. Only the K1 Max has been tried on real hardware so far, so reports from other
+> printers are welcome.
+
+**Supported**
+
+| | |
+|---|---|
+| Phones | Android 9 or newer, arm64 (an x86_64 build exists for emulators). Upright phones; tablets also rotate. |
+| Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
+| Model files | STL, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
+| Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink and Duet, over the local network. |
+| Printer page | Klipper/Moonraker only: status, progress, pause, resume, cancel, and the spools in a CFS or similar unit. |
+| Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
+| Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
+
+**Not supported yet**
+
+* STEP files.
+* Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
+* Live camera video, temperature and motion controls, and a notification when a print ends.
+* Slicing every plate in one go, and a few desktop tools (connectors on cuts, text and SVG, hand-edited layer
+  heights). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
