@@ -24,8 +24,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.12.0).** It works end to end, from opening a model to a finished print, but it is young:
-> there is no store listing or signed release yet, and the APK is built from this repo.
+> **Early preview (0.12.1).** It works end to end, from opening a model to a finished print, but it is young:
+> there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
+> (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
 > [!TIP]
 > **Tested on a real printer: a Creality K1 Max with the CFS** (Creality Filament System), driven from a
