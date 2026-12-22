@@ -121,6 +121,12 @@ object OrcaCore {
      */
     external fun splitMesh(requestJson: String): String
     /**
+     * Text in a font, or the drawing of an SVG file, as a solid lying in x and y, written to `out`: {text, font, gap?, align?,
+     * bold? | svg, out, size?:[x, y, z]} -> {ok, path, w, h, triangles, missing}. Without `size` it is one unit across each
+     * way; w and h say how wide and tall it is in mm with text 10 mm high, or as the drawing's file has it.
+     */
+    external fun artMesh(requestJson: String): String
+    /**
      * Meshes the solids of a STEP file as the desktop does, one file each: {path, out, most?} -> {ok, parts:[{path, name}],
      * triangles, deflection}. The app works with those files from then on.
      */

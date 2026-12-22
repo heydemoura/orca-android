@@ -354,7 +354,8 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     if (o.extras.isNotEmpty() || o.ranges.isNotEmpty()) {
         val lost = listOfNotNull(
             if (o.extras.any { it.isModifier }) "modifiers" else null,
-            if (o.extras.any { !it.isModifier }) "cut-outs and support shapes" else null,
+            if (o.extras.any { !it.isModifier && it.shape?.art == null }) "cut-outs and support shapes" else null,
+            if (o.extras.any { it.shape?.art != null }) "text and drawings" else null,
             if (o.ranges.isEmpty()) null else "height ranges",
         )
         Hint("The pieces keep this model's own settings, but not its " + (if (lost.size > 1) lost.dropLast(1).joinToString(", ") + " or " else "") + lost.last() + ".")

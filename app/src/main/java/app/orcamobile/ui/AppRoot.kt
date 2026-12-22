@@ -249,6 +249,7 @@ fun TopBar(s: AppState) {
             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
             DropdownMenu(menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(text = { Text("Projects") }, leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) }, onClick = { menu = false; s.sheet = Sheet.Projects })
+                DropdownMenuItem(text = { Text("Add text") }, leadingIcon = { Icon(Icons.Outlined.TextFields, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.openText(null) })
                 DropdownMenuItem(text = { Text("Arrange plate") }, leadingIcon = { Icon(Icons.Outlined.GridView, null) }, onClick = { menu = false; s.arrange() })
                 // one model is quick to add again; a plate of several is asked about first, as nothing brings it back
                 DropdownMenuItem(text = { Text("Clear plate") }, leadingIcon = { Icon(Icons.Outlined.DeleteSweep, null) }, enabled = s.objects.isNotEmpty(),
@@ -321,7 +322,7 @@ fun EmptyHint(onAdd: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column {
                 Text("Your plate is empty", style = MaterialTheme.typography.titleSmall)
-                Text("Add an STL, STEP, 3MF or OBJ from your phone, Drive or Downloads. Drag with one finger to orbit, pinch to zoom, two fingers to pan.",
+                Text("Add an STL, STEP, 3MF, OBJ or SVG from your phone, Drive or Downloads. Drag with one finger to orbit, pinch to zoom, two fingers to pan.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -361,6 +362,15 @@ fun ObjectToolbar(s: AppState, o: PlacedObject) {
         modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 480.dp).fillMaxWidth()
     ) {
         Column(Modifier.padding(horizontal = 6.dp, vertical = 6.dp)) {
+            if (s.artToPlace != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 10.dp)) {
+                    Icon(Icons.Outlined.TouchApp, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Tap the place on the model where it goes", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                    TextButton(onClick = { s.cancelArt() }) { Text("Cancel") }
+                }
+                return@Column
+            }
             if (s.layFlatMode) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 10.dp)) {
                     Icon(Icons.Outlined.TouchApp, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)

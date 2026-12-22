@@ -309,7 +309,7 @@ data class ModelPart(val name: String, val triangles: Int, val fileSlot: Int = 0
 /**
  * A volume of a model that isn't printed itself. [kind] says what it is to the model: a "modifier" (where it overlaps
  * the model, its own [settings] apply), a "negative" part (cut out of the model), a support "blocker" or "enforcer",
- * or a "seam" shape (where the seam goes). It comes with the model's files, or was made in the app ([shape]: those
+ * a "seam" shape (where the seam goes), or a "part": text or a drawing raised on the model, which is printed. It comes with the model's files, or was made in the app ([shape]: those
  * come after the files' in a model's list); [on] says whether this one is used.
  */
 data class ModelExtra(
@@ -317,8 +317,20 @@ data class ModelExtra(
     val shape: MadeShape? = null,
 ) {
     val isModifier: Boolean get() = kind == "modifier"
+    /** Whether it can have settings of its own: a modifier, or text and drawings that are printed. */
+    val hasSettings: Boolean get() = isModifier || kind == "part"
     val made: Boolean get() = shape != null
 }
+
+/** How much deeper than it shows text goes into a model, or stands out of the cut it makes (mm): nothing is left between the two. */
+const val ART_SINK = 0.4f
+
+/**
+ * Text or a drawing, as the form of a [MadeShape] ("art"): its mesh in [file], one unit across each way, and what it was
+ * made from, to change it later. [text] is null for a drawing; [ratio] is its width over its height, [gap] the room
+ * between letters (% of their height), [align] 0 left, 1 middle, 2 right.
+ */
+data class Art(val file: String, val name: String, val ratio: Float, val text: String? = null, val font: String = "", val gap: Float = 0f, val align: Int = 1, val bold: Boolean = false)
 
 /**
  * A shape made in the app to be a modifier, a cut-out or a support shape of a model: a "box", a "cylinder" standing
@@ -327,7 +339,7 @@ data class ModelExtra(
  * model like a volume of the model's file; when it is made it is set square to the plate, as the desktop does.
  * Everything here that takes the model's transform [xf] speaks in millimetres as printed.
  */
-class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: Float = 0f, val z: Float = 0f) {
+class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: Float = 0f, val z: Float = 0f, val art: Art? = null) {
     /** Its length along each of its own axes: a box's three sides; a cylinder's diameter, twice, and height; a sphere's diameter, three times. */
     fun size(xf: FloatArray): FloatArray {
         val w = Mat3.mulRaw(xf, m)
@@ -340,7 +352,7 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
         val axes = when { form == "sphere" -> intArrayOf(0, 1, 2); form == "cylinder" && axis < 2 -> intArrayOf(0, 1); else -> intArrayOf(axis) }
         val n = m.copyOf()
         for (c in axes) { val f = if (now[c] > 1e-6f) mm / now[c] else 1f; for (r in 0..2) n[r * 3 + c] *= f }
-        return MadeShape(form, n, x, y, z)
+        return MadeShape(form, n, x, y, z, art)
     }
 
     /** [sized], its underside staying at the height it has: it grows upwards, and sideways from its middle. */
@@ -348,6 +360,42 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
         val low = place(xf)[2] - reach(xf)[2]
         val n = sized(xf, axis, mm)
         return n.placed(xf, 2, low + n.reach(xf)[2])
+    }
+
+    /**
+     * Text or a drawing ([art]) with [mm] along its axis [axis]. Its width and height keep their proportion and its middle
+     * its place on the face; along its depth it keeps the side that is in the model ([kind] "part") or outside it.
+     */
+    fun artSized(xf: FloatArray, axis: Int, mm: Float, kind: String): MadeShape {
+        val now = size(xf)
+        if (now[axis] < 1e-6f) return this
+        val f = mm / now[axis]
+        val n = m.copyOf()
+        for (c in if (axis < 2) intArrayOf(0, 1) else intArrayOf(2)) for (r in 0..2) n[r * 3 + c] *= f
+        val s = MadeShape(form, n, x, y, z, art)
+        return if (axis < 2) s else s.artMoved(xf, 2, (mm - now[2]) / 2 * if (kind == "part") 1f else -1f)
+    }
+
+    /** Moved [mm] along its own axis [axis]: to its right, up, or out of the face it is on. */
+    fun artMoved(xf: FloatArray, axis: Int, mm: Float): MadeShape {
+        val inv = Mat3.inverse(xf) ?: return this
+        val w = Mat3.mulRaw(xf, m); val l = size(xf)[axis].coerceAtLeast(1e-9f)
+        val p = place(xf)
+        val a = Mat3.apply(inv, p[0] + w[axis] / l * mm, p[1] + w[3 + axis] / l * mm, p[2] + w[6 + axis] / l * mm)
+        return MadeShape(form, m, a[0], a[1], a[2], art)
+    }
+
+    /** Turned on the face it is on, about its own middle. */
+    fun artSpun(xf: FloatArray, deg: Float): MadeShape {
+        val w = Mat3.mulRaw(xf, m); val l = size(xf)[2].coerceAtLeast(1e-9f)
+        return turned(xf, Mat3.axisAngle(w[2] / l, w[5] / l, w[8] / l, deg))
+    }
+
+    /** The same place, height, depth and turn with another [art]: as wide as that one is for its height. */
+    fun artChanged(art: Art): MadeShape {
+        val f = art.ratio / (this.art?.ratio ?: art.ratio)
+        val n = m.copyOf(); for (r in 0..2) n[r * 3] *= f
+        return MadeShape(form, n, x, y, z, art)
     }
 
     /** Where its middle is, measured from the middle of the model's mesh along the axes of the plate. */
@@ -358,11 +406,11 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
         val inv = Mat3.inverse(xf) ?: return this
         val p = place(xf); p[axis] = mm
         val a = Mat3.apply(inv, p[0], p[1], p[2])
-        return MadeShape(form, m, a[0], a[1], a[2])
+        return MadeShape(form, m, a[0], a[1], a[2], art)
     }
 
     /** The same shape moved by a distance in the frame of the model's mesh. */
-    fun shifted(dx: Float, dy: Float, dz: Float) = MadeShape(form, m, x + dx, y + dy, z + dz)
+    fun shifted(dx: Float, dy: Float, dz: Float) = MadeShape(form, m, x + dx, y + dy, z + dz, art)
 
     /** Another form in its place. A cylinder is as wide as the narrower of the two sides it makes round, a sphere as the shortest of the three. */
     fun formed(xf: FloatArray, to: String): MadeShape {
@@ -375,13 +423,13 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
         }
         val n = m.copyOf()
         for (c in 0..2) { val f = if (now[c] > 1e-6f) next[c] / now[c] else 1f; for (r in 0..2) n[r * 3 + c] *= f }
-        return MadeShape(to, n, x, y, z)
+        return MadeShape(to, n, x, y, z, art)
     }
 
     /** Turned about its own middle by [world], a rotation in the plate's axes. */
     fun turned(xf: FloatArray, world: FloatArray): MadeShape {
         val inv = Mat3.inverse(xf) ?: return this
-        return MadeShape(form, Mat3.mulRaw(inv, Mat3.mulRaw(world, Mat3.mulRaw(xf, m))), x, y, z)
+        return MadeShape(form, Mat3.mulRaw(inv, Mat3.mulRaw(world, Mat3.mulRaw(xf, m))), x, y, z, art)
     }
 
     /**
@@ -416,7 +464,7 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
         val s = size(xf); val own = along(xf)
         val p = FloatArray(9)
         for (r in 0..2) p[r * 3 + own[r]] = s[own[r]]
-        return MadeShape(form, Mat3.mulRaw(inv, p), x, y, z)
+        return MadeShape(form, Mat3.mulRaw(inv, p), x, y, z, art)
     }
 
     /** How far it reaches from its middle along the plate's axes: half the box around it, whichever way it is turned. */
@@ -451,7 +499,39 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
             }
         }
 
+        /**
+         * Text or a drawing of [size] (width, height, depth in mm) on the face at [at] that looks along [n] (both in the
+         * plate's axes, from the middle of the model), upright as seen from in front of it: up is up, or the back of the
+         * plate on a level face. Its middle is [out] mm out of the face.
+         */
+        fun onFace(xf: FloatArray, size: FloatArray, at: FloatArray, n: FloatArray, out: Float, art: Art): MadeShape {
+            val inv = Mat3.inverse(xf) ?: Mat3.IDENTITY
+            val up = if (abs(n[2]) > 0.9f) floatArrayOf(0f, 1f, 0f) else floatArrayOf(0f, 0f, 1f)
+            val d = up[0] * n[0] + up[1] * n[1] + up[2] * n[2]
+            val y = FloatArray(3) { up[it] - d * n[it] }
+            val l = sqrt(y[0] * y[0] + y[1] * y[1] + y[2] * y[2])
+            for (i in 0..2) y[i] /= l
+            val x = floatArrayOf(y[1] * n[2] - y[2] * n[1], y[2] * n[0] - y[0] * n[2], y[0] * n[1] - y[1] * n[0])
+            val p = FloatArray(9)
+            for (r in 0..2) { p[r * 3] = x[r] * size[0]; p[r * 3 + 1] = y[r] * size[1]; p[r * 3 + 2] = n[r] * size[2] }
+            val a = Mat3.apply(inv, at[0] + n[0] * out, at[1] + n[1] * out, at[2] + n[2] * out)
+            return MadeShape("art", Mat3.mulRaw(inv, p), a[0], a[1], a[2], art)
+        }
+
         private val drawn = HashMap<String, FloatArray>()
+
+        /** What the viewer draws text or a drawing from; nothing when its file is gone. */
+        fun vertexData(art: Art): FloatArray = synchronized(drawn) {
+            if (drawn.size > 40) drawn.clear()
+            drawn.getOrPut(art.file) {
+                runCatching {
+                    val b = java.nio.ByteBuffer.wrap(java.io.File(art.file).readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    val t = FloatArray(b.getInt(80) * 9)
+                    for (i in t.indices) t[i] = b.getFloat(84 + i / 9 * 50 + 12 + i % 9 * 4)
+                    Mesh(t).toVertexData()
+                }.getOrDefault(FloatArray(0))
+            }
+        }
 
         /** What the viewer draws a shape from: its form one unit across, as position + normal for every corner of every triangle. */
         fun vertexData(form: String): FloatArray = synchronized(drawn) {
@@ -555,7 +635,7 @@ data class PlacedObject(
     val hasOwn: Boolean get() = settings.isNotEmpty() || partSettings.any { it.isNotEmpty() } || extras.any { it.on } || ranges.isNotEmpty()
 
     /** Every set of settings of its own that is in effect: the model's first, then its parts', modifiers' and ranges'. */
-    fun ownScopes(): List<Map<String, String>> = listOf(settings) + partSettings + extras.filter { it.on && it.isModifier }.map { it.settings } + ranges.map { it.settings }
+    fun ownScopes(): List<Map<String, String>> = listOf(settings) + partSettings + extras.filter { it.on && it.hasSettings }.map { it.settings } + ranges.map { it.settings }
 
     /** Something is painted on it: colours, or where supports, the seam or fuzzy skin go. */
     val painted: Boolean get() = paints.isNotEmpty() || marks != 0

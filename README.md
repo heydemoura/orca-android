@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.15.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.16.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,8 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* A few desktop tools (text and SVG, hand-edited layer heights, cuts at an
-  angle). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (hand-edited layer heights, cuts at an angle). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -117,6 +116,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   measured up from the plate, and a typed number is taken as it is. Afterwards it belongs to the model: it turns,
   resizes and is copied with it, and stays where it is when a part is added. Adding an enforcer to a model that
   prints without supports switches them on for that model alone, only where they are asked for.
+* **Text and drawings**: words in any font of the phone, or one you bring in (TTF, OTF), and SVG drawings, raised on
+  a model, engraved in it, or as a model of their own. Choose the words and the size, then tap the face where they go:
+  they stand upright on it, and can be moved, turned, resized and reworded later. Raised ones can print in a filament
+  of their own. The height of text is that of a capital letter, in millimetres. An SVG opened like a model becomes a
+  2 mm thick plate of the drawing. Letters are shaped by Orca's own emboss code (`artMesh`, `add_made_shape`).
 * **Profiles**: every printer, filament and process preset OrcaSlicer ships (`PresetBundle`), bed types included.
   Each preset has a short list of the settings people change on a phone, and "All settings" for the rest;
   changes are kept as overrides on top of the preset, are used for slicing as they are, and can come along
@@ -308,7 +312,10 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 * Cut: snap connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
-  (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view, text and SVG tools.
+  (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view.
+* Text and drawings: they stay flat, so on a round surface they don't follow the curve. The colours of an SVG are not
+  told apart, and text inside one has to be turned into paths first. A cut drops them. In a 3MF they travel as shapes:
+  the words can't be changed after opening it.
 * From 3MF projects: layer heights edited by hand are counted and named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
@@ -391,7 +398,11 @@ model) and a broken one, one of them sliced to G-code; none of them is a large a
 eight models (blocks turned, stretched and mirrored, a twisted vase, a tube, two parts in one model, blocks with a hidden cavity, a
 ball of 357,000 triangles) across X, Y and Z: every piece closed, the volumes of pegs and holes within 2 % of what
 was asked for, and places too near a side, a cavity or each other refused. No connector has been printed, so the gap
-that fits best is not known yet: 0.15 mm on every side is a guess to start from. Taking apart was checked with a box, its lid and two pins
+that fits best is not known yet: 0.15 mm on every side is a guess to start from.
+Text and drawings were checked with several fonts, accented letters, letters a font lacks, and filled, outlined and broken SVG
+files: every mesh closed and of the size asked for; in the G-code of a block, the raised letters print in their own
+filament on their own layers only and the engraved ones are left out of its top. None has been printed yet.
+Taking apart was checked with a box, its lid and two pins
 in one file, turned by 45°. Slicing all plates: three plates, one of them refused, one cancelled midway, and a change
 to one plate leaving the others sliced.
 Long jobs were checked on the VM with the app sent to the background: the service, its wake lock and the

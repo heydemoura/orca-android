@@ -66,6 +66,7 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
                 Sheet.Object -> ObjectSheet(s)
                 Sheet.ModelSettings -> ModelSettingsSheet(s)
                 Sheet.Shape -> ShapeSheet(s)
+                Sheet.Art -> ArtSheet(s)
                 Sheet.Calibration -> CalibrationSheet(s)
                 Sheet.Projects -> ProjectsSheet(s)
                 Sheet.About -> AboutSheet(s)

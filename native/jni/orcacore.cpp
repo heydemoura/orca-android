@@ -25,6 +25,7 @@
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/log/core.hpp>
+#include <boost/nowide/convert.hpp>
 #include <boost/log/expressions.hpp>
 #include <boost/log/trivial.hpp>
 #include <nlohmann/json.hpp>
@@ -57,6 +58,8 @@
 #include "libslic3r/calib.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/Triangulation.hpp"
+#include "libslic3r/Emboss.hpp"
+#include "libslic3r/NSVGUtils.hpp"
 
 using json = nlohmann::json;
 using namespace Slic3r;
@@ -902,13 +905,14 @@ std::vector<std::string> file_colours(const std::string& path)
     return colours;
 }
 
-// A shape made in the app, as one more volume of `mo` that isn't printed itself:
-// {kind, form, m[9], at[3], use, name?, config?:{}}. `form` is a "box", a "cylinder" standing on its
+// A shape made in the app, as one more volume of `mo`:
+// {kind, form, m[9], at[3], use, name?, config?:{}, file?}. `form` is a "box", a "cylinder" standing on its
 // own Z or a "sphere", one unit across and centred on its middle; `m` (row-major 3×3) takes that
 // into the frame of the model's mesh (the one merge_objects leaves the model in) and `at` is where
 // its middle goes there. So it turns and resizes with the model, like a volume of the model's file.
 // `kind` says what it is to the model in the words of extra_kind: a "modifier" (with `config`, its
-// settings), a "negative" part, a support "blocker" or "enforcer".
+// settings), a "negative" part, a support "blocker" or "enforcer". The form "art" is the mesh in `file`
+// (see artMesh), and the kind "part" is printed like a part of the model, with `config` as its settings.
 void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
 {
     if (!sh.is_object() || !sh.value("use", true)) return;
@@ -929,13 +933,17 @@ void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
     TriangleMesh mesh;
     if (form == "cylinder")    { mesh = make_cylinder(0.5, 1., 2. * PI / 120.); mesh.translate(0.f, 0.f, -0.5f); }
     else if (form == "sphere")   mesh = make_sphere(0.5, 2. * PI / 72.);
+    else if (form == "art") {
+        const std::string file = sh.value("file", std::string());
+        if (!mesh.ReadSTLFile(file.c_str()) || mesh.empty()) throw Slic3r::RuntimeError("Couldn't read " + sh.value("name", std::string("a text or drawing")));
+    }
     else                       { mesh = make_cube(1., 1., 1.); mesh.translate(-0.5f, -0.5f, -0.5f); }
     mesh.transform(t, det < 0.);
-    const ModelVolumeType type = kind == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : kind == "blocker" ? ModelVolumeType::SUPPORT_BLOCKER
+    const ModelVolumeType type = kind == "part" ? ModelVolumeType::MODEL_PART : kind == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : kind == "blocker" ? ModelVolumeType::SUPPORT_BLOCKER
                                : kind == "enforcer" ? ModelVolumeType::SUPPORT_ENFORCER : ModelVolumeType::PARAMETER_MODIFIER;
     ModelVolume* v = mo.add_volume(std::move(mesh), type);
     v->name = sh.value("name", std::string());
-    if (v->is_modifier() && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
+    if ((v->is_modifier() || v->is_model_part()) && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
 }
 
 // One plate object from its request entry:
@@ -4147,6 +4155,81 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
         LOGE("splitMesh: %s", e.what());
         boost::system::error_code ec;
         for (auto& path : written) fs::remove(path, ec);
+        return out(env, err(e.what()));
+    }
+}
+
+// Text in a font, or the drawing of an SVG file, as a solid: the outlines are the desktop's own (its emboss tools), made
+// into a mesh of even thickness. It lies in x and y, to be read from above, centred on its middle; one unit across each
+// way (like the forms of add_made_shape, so that a transform gives it its size), or `size` mm when that is given.
+// Everything in a drawing is one outline: its colours don't matter, only what is filled or has a line round it.
+// Request: {text, font:"<path>", gap?: room between letters in % of their height, align?: 0 left, 1 middle, 2 right,
+//  bold?: mm added all round, out} or {svg:"<path>", out}, either with size?:[x, y, z]
+// Answer: {path, w, h, triangles, missing}: how wide and tall it is in mm (text 10 mm high; a drawing as its file says),
+// and the characters the font doesn't have.
+FN(artMesh)(JNIEnv* env, jobject, jstring jreq)
+{
+    std::string path;
+    try {
+        json req = json::parse(jstr(env, jreq));
+        ExPolygons shape;
+        double scale = 1;
+        std::string missing;
+        if (req.contains("svg")) {
+            NSVGimage_ptr image = nsvgParseFromFile(req["svg"].get<std::string>());
+            if (!image || !image->shapes) return out(env, err("There is nothing to draw in this file. Text in it has to be turned into paths first."));
+            Vec2f lo, hi;
+            bounds(*image, lo, hi);
+            const double across = std::max<double>(std::max(hi.x() - lo.x(), hi.y() - lo.y()), 1e-3);
+            // curves to 1/1500 of the drawing, whatever unit it was made in
+            const double fine = across / 1500. / SCALING_FACTOR;
+            NSVGLineParams params{fine * fine};
+            for (ExPolygonsWithId& s : create_shape_with_ids(*image, params)) append(shape, std::move(s.expoly));
+            shape = union_ex(shape);
+            Emboss::heal_expolygons(shape);
+            scale = SCALING_FACTOR;
+        } else {
+            const std::string text = req.at("text").get<std::string>();
+            std::unique_ptr<Emboss::FontFile> file = Emboss::create_font_file(req.at("font").get<std::string>().c_str());
+            if (!file || file->infos.empty()) return out(env, err("This font can't be read"));
+            Emboss::FontFileWithCache font(std::move(file));
+            FontProp prop(10.f);
+            const int align = req.value("align", 1);
+            prop.align.first = align == 0 ? FontProp::HorizontalAlign::left : align == 2 ? FontProp::HorizontalAlign::right : FontProp::HorizontalAlign::center;
+            const double gap = std::clamp(req.value("gap", 0.), -50., 300.);
+            if (gap != 0) prop.char_gap = int(std::lround(gap / 100. * font.font_file->infos.front().unit_per_em));
+            const std::wstring known = boost::nowide::widen(Emboss::create_range_text(text, *font.font_file, 0));
+            std::wstring lacks;
+            for (wchar_t c : boost::nowide::widen(text))
+                if (c > L' ' && known.find(c) == std::wstring::npos && lacks.find(c) == std::wstring::npos) lacks += c;
+            missing = boost::nowide::narrow(lacks);
+            shape = Emboss::text2shapes(font, text.c_str(), prop).expolygons;
+            scale = Emboss::get_text_shape_scale(prop, *font.font_file);
+            // heavier letters, for a font that comes in one weight
+            const double bold = std::clamp(req.value("bold", 0.), 0., 2.);
+            if (bold > 0 && !shape.empty()) { shape = union_ex(offset_ex(shape, float(bold / scale))); Emboss::heal_expolygons(shape); }
+        }
+        if (shape.empty())
+            return out(env, json{{"ok", false}, {"missing", missing}, {"error", missing.empty() ? "There is nothing to print in this" : "This font doesn't have these characters: " + missing}});
+        const BoundingBox bb = get_extents(shape);
+        const double w = bb.size().x() * scale, h = bb.size().y() * scale;
+        if (!(w > 1e-6) || !(h > 1e-6)) return out(env, err("There is nothing to print in this"));
+        for (ExPolygon& e : shape) e.translate(-bb.center());
+        indexed_triangle_set its = Emboss::polygons2model(shape, Emboss::ProjectZ(1.));
+        const auto box = bounding_box(its);
+        const Vec3f lo = box.min.cast<float>(), hi = box.max.cast<float>();
+        Vec3f to(1.f, 1.f, 1.f);
+        if (req.contains("size")) for (int i = 0; i < 3; ++i) to[i] = std::max(0.01f, req["size"].at(i).get<float>());
+        for (Vec3f& v : its.vertices) v = ((v - lo).cwiseQuotient(hi - lo) - Vec3f(0.5f, 0.5f, 0.5f)).cwiseProduct(to);
+        its_remove_degenerate_faces(its);
+        if (its.indices.size() > 400000) return out(env, err("This drawing is too detailed for a phone"));
+        path = req.at("out").get<std::string>();
+        if (!its_write_stl_binary(path.c_str(), "art", its)) throw Slic3r::RuntimeError("Couldn't write " + path);
+        return out(env, json{{"ok", true}, {"path", path}, {"w", w}, {"h", h}, {"triangles", its.indices.size()}, {"missing", missing}});
+    } catch (const std::exception& e) {
+        LOGE("artMesh: %s", e.what());
+        boost::system::error_code ec;
+        if (!path.empty()) fs::remove(path, ec);
         return out(env, err(e.what()));
     }
 }
