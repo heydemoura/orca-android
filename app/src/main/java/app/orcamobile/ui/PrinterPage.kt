@@ -3,7 +3,9 @@ package app.orcamobile.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
@@ -53,14 +55,17 @@ import app.orcamobile.PrintWatch
 import app.orcamobile.Sheet
 import app.orcamobile.SpoolOffer
 import app.orcamobile.SpoolPlan
+import app.orcamobile.net.CameraTurn
 import app.orcamobile.net.Can
 import app.orcamobile.net.FilamentBox
+import app.orcamobile.net.Film
 import app.orcamobile.net.Heat
 import app.orcamobile.net.JobFile
 import app.orcamobile.net.Printer
 import app.orcamobile.net.PrinterStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -413,13 +418,26 @@ private fun CameraCard(moon: Printer) {
     var frame by remember(moon) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(moon) { mutableStateOf(false) }
     var live by remember(moon) { mutableStateOf(true) }
+    var lastWide by remember(moon) { mutableFloatStateOf(16f / 9) }
     // pictures that didn't come in a row: after a few, the one on screen is old and is shown as such
     var missed by remember(moon) { mutableIntStateOf(0) }
     val owner = LocalLifecycleOwner.current
+    // video for a browser's engine: null until the printer was asked, and given up for plain pictures when it doesn't come
+    var film by remember(moon) { mutableStateOf<Film?>(null) }
+    var asked by remember(moon) { mutableStateOf(false) }
+    var news by remember(moon) { mutableStateOf<FilmNews?>(null) }
+    var seen by remember { mutableStateOf(true) }
+    if (on) LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { seen = true; try { awaitCancellation() } finally { seen = false } }
+    }
     if (on) LaunchedEffect(moon) {
+        film = withContext(Dispatchers.IO) { runCatching { moon.film() }.getOrNull() }; asked = true
+    }
+    val plain = asked && (film == null || news == FilmNews.Failed)
+    if (on && plain) LaunchedEffect(moon) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
-                val picture = withContext(Dispatchers.IO) { moon.snapshot()?.let { decodeFrame(it) } }
+                val picture = withContext(Dispatchers.IO) { moon.snapshot()?.let { decodeFrame(it, moon.turn) } }
                 if (picture != null && live) {
                     frame = picture; failed = false; missed = 0
                     // moving pictures for as long as the camera sends them; one that only gives single ones is asked for those from then on
@@ -429,7 +447,7 @@ private fun CameraCard(moon: Printer) {
                         moon.stream { bytes ->
                             val now = System.currentTimeMillis()
                             // more than ten pictures a second only warm the phone
-                            if (now - last >= 100) decodeFrame(bytes)?.let { last = now; frame = it }
+                            if (now - last >= 100) decodeFrame(bytes, moon.turn)?.let { last = now; frame = it }
                             job?.isActive != false
                         }
                     }
@@ -446,11 +464,20 @@ private fun CameraCard(moon: Printer) {
             Icon(Icons.Outlined.Videocam, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(10.dp))
             Text("Camera", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-            Switch(on, { on = it; if (!it) { frame = null; failed = false; missed = 0 } }, Modifier.semantics { contentDescription = "Show the camera" })
+            Switch(on, { on = it; if (!it) { frame = null; failed = false; missed = 0; film = null; asked = false; news = null } }, Modifier.semantics { contentDescription = "Show the camera" })
         }
         if (on) {
             val picture = frame
             val old = missed >= 3
+            val now = film
+            if (now != null && news != FilmNews.Failed) {
+                val wide = (news as? FilmNews.Playing)?.wide ?: lastWide
+                if (news is FilmNews.Playing) lastWide = wide
+                if (seen) FilmView(now, moon.turn, Modifier.padding(top = 10.dp).fillMaxWidth().aspectRatio(wide).clip(RoundedCornerShape(12.dp)).semantics { contentDescription = "The printer's camera" }) { news = it }
+                if (news !is FilmNews.Playing) Text(if (news == null) "Waiting for the first picture" else "The camera stopped answering. Trying to reach it again.", Modifier.padding(top = 8.dp),
+                    style = MaterialTheme.typography.bodySmall, color = if (news == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+                return@Card
+            }
             if (picture != null) {
                 Image(picture, "The printer's camera", Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).alpha(if (old) 0.45f else 1f), contentScale = ContentScale.FillWidth)
                 if (old) Text("The camera stopped answering. This is the last picture it sent.", Modifier.padding(top = 8.dp),
@@ -462,13 +489,16 @@ private fun CameraCard(moon: Printer) {
     }
 }
 
-/** A camera frame no wider than a phone needs it. */
-private fun decodeFrame(bytes: ByteArray): ImageBitmap? = runCatching {
+/** A camera frame no wider than a phone needs it, turned the way the camera is mounted. */
+private fun decodeFrame(bytes: ByteArray, turn: CameraTurn): ImageBitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     var sample = 1
     while (bounds.outWidth / (sample * 2) >= 960) sample *= 2
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    val b = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    if (turn.none) return b.asImageBitmap()
+    val m = Matrix().apply { postRotate(turn.degrees.toFloat()); postScale(if (turn.mirrored) -1f else 1f, if (turn.upsideDown) -1f else 1f) }
+    Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true).asImageBitmap()
 }.getOrNull()
 
 @Composable

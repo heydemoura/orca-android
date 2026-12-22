@@ -319,6 +319,12 @@ class PrintHost(private val cfg: HostConfig) {
         finally { c.disconnect() }
     }
 
+    /** Whether anything but "not found" answers at [address], whatever it makes of being asked. */
+    internal fun exists(address: String): Boolean = try {
+        val c = (URL(address).openConnection() as HttpURLConnection).also { it.connectTimeout = 2500; it.readTimeout = 4000 }
+        try { c.responseCode !in setOf(404, 502, 503) } finally { c.disconnect() }
+    } catch (e: java.io.IOException) { false }
+
     /**
      * A small file as it is: a picture the printer keeps. [address] is a path on this printer, or a whole address.
      * Null when there is none there or it is larger than [limit].
@@ -328,7 +334,8 @@ class PrintHost(private val cfg: HostConfig) {
             it.connectTimeout = 4000; it.readTimeout = 8000
         } else open(address, "GET", 8000)
         try {
-            if (c.responseCode !in 200..299) null
+            // an endless stream is no picture
+            if (c.responseCode !in 200..299 || c.contentType?.startsWith("multipart", true) == true) null
             else c.inputStream.use { inp ->
                 val out = java.io.ByteArrayOutputStream()
                 val buf = ByteArray(32 * 1024)

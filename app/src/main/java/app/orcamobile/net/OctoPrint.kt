@@ -115,6 +115,9 @@ class OctoPrint(cfg: HostConfig) : Printer(cfg) {
     override fun cameraSaid(): String? {
         val w = settings().optJSONObject("webcam") ?: return null
         if (!w.optBoolean("webcamEnabled", true)) return null
+        // OctoPrint mirrors first and then turns to the left, the other way round from here
+        val h = w.optBoolean("flipH"); val v = w.optBoolean("flipV")
+        turn = if (w.optBoolean("rotate90")) CameraTurn(v, h, 270) else CameraTurn(h, v)
         // the stream's address is the one meant for browsers; the snapshot's is often one only the server itself can use
         w.text("streamUrl").takeIf { it.contains("action=stream") }?.let { return it.replace("action=stream", "action=snapshot") }
         return w.text("snapshotUrl").ifBlank { null }

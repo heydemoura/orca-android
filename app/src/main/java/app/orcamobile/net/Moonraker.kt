@@ -315,9 +315,18 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
         if (boxes == 0) null else FilamentBox(FilamentBox.CFS, boxes * 4, spools)
     }.getOrNull()
 
-    override fun cameraSaid(): String? {
+    /** The first camera in use, as it is set up in Mainsail or Fluidd. */
+    private fun webcam(): JSONObject? {
         val cams = result("/server/webcams/list").optJSONArray("webcams") ?: return null
-        return (0 until cams.length()).map { cams.getJSONObject(it) }.firstOrNull { it.optBoolean("enabled", true) && it.optString("snapshot_url").isNotBlank() }?.optString("snapshot_url")
+        return (0 until cams.length()).map { cams.getJSONObject(it) }.firstOrNull { it.optBoolean("enabled", true) && (it.text("snapshot_url").isNotBlank() || Film.of(it.text("service"), "/") != null) }
+            ?.also { turn = CameraTurn(it.optBoolean("flip_horizontal"), it.optBoolean("flip_vertical"), it.optInt("rotation")) }
+    }
+    override fun hasCamera(): Boolean = runCatching { webcam() != null }.getOrDefault(false)
+    override fun cameraSaid(): String? = webcam()?.text("snapshot_url")?.ifBlank { null }
+    override fun film(): Film? {
+        val cam = webcam() ?: return null
+        val url = cam.text("stream_url").trim()
+        return if (url.isEmpty() || Film.of(cam.text("service"), "/") == null) null else Film.of(cam.text("service"), whole(url))
     }
 
     companion object {

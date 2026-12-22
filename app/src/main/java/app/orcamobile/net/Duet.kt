@@ -204,6 +204,33 @@ class Duet(cfg: HostConfig) : Printer(cfg) {
     override fun macros(): List<Macro> = list(MACROS) { true }.map { Macro(it.name.removeSuffix(".g"), "", it.name) }.sortedBy { it.name.lowercase() }
     override fun run(macro: Macro, values: Map<String, String>) = gcode("M98 P\"${MACROS + macro.path}\"")
 
+    // ---------------- the camera ----------------
+    /**
+     * The board knows nothing of a camera: its web page keeps one in its own settings, a file on the board. An
+     * address with "[HOSTNAME]" in it means the board.
+     */
+    private fun webcam(): JSONObject? = runCatching {
+        val o = session { JSONObject(http.get(if (alone) "/rr_download?name=" + http.enc(PAGE) else "/machine/file/" + http.enc(PAGE), quick = true)) }
+        val w = (o.optJSONObject("main") ?: o).optJSONObject("webcam") ?: return null
+        val url = w.text("url").trim().replace("[HOSTNAME]", java.net.URL(http.hostAddress).host)
+        if (url.isEmpty() || !w.optBoolean("enabled", true)) return null
+        val flip = w.text("flip").lowercase()
+        turn = CameraTurn(flip == "x" || flip == "both", flip == "y" || flip == "both", w.optInt("rotation"))
+        w.put("url", whole(url))
+    }.getOrNull()
+    private var eye: JSONObject? = null
+    override fun hasCamera(): Boolean { eye = webcam(); return eye != null }
+    override fun film(): Film? = (webcam() ?: eye)?.takeIf { it.optBoolean("embedded") }?.let { Film(Film.Kind.Page, it.text("url")) }
+    /** One address for both: it gives single pictures when the page is set to ask again and again, else an endless stream. */
+    override fun snapshot(): ByteArray? {
+        val w = eye ?: webcam().also { eye = it } ?: return null
+        val url = w.text("url")
+        fun one() = http.bytes(url)?.takeIf { isPicture(it) }
+        fun first(): ByteArray? { var got: ByteArray? = null; http.stream(url) { got = it; false }; return got?.takeIf { isPicture(it) } }
+        return if (w.optInt("updateInterval", 5000) > 0) one() ?: first() else first() ?: one()
+    }
+    override fun stream(onFrame: (ByteArray) -> Boolean): Boolean = eye?.let { http.stream(it.text("url"), onFrame) } ?: false
+
     // The board keeps no record of its console: this one is the app's own, for as long as the page is open.
     private val talk = ArrayList<ConsoleLine>()
     private fun note(text: String, sent: Boolean = false) = synchronized(talk) {
@@ -257,6 +284,7 @@ class Duet(cfg: HostConfig) : Printer(cfg) {
     companion object {
         private const val ROOT = "0:/gcodes/"
         private const val MACROS = "0:/macros/"
+        private const val PAGE = "0:/sys/dwc-settings.json"
         private val PARTS = listOf("heat", "move", "job", "fans", "tools", "network", "state")
         private fun short(file: String) = file.removePrefix("0:").removePrefix("/").removePrefix("gcodes/")
         /** The board's clock, without a time zone (a Raspberry Pi adds one, which is left out: both mean the printer's own time). */

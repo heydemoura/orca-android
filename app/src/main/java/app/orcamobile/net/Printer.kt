@@ -153,6 +153,11 @@ abstract class Printer(protected val cfg: HostConfig) {
     private var cameraSought = 0L
     /** The camera's address for single pictures as the printer gives it, or null when it has none. */
     protected open fun cameraSaid(): String? = null
+    /** The camera's video where it isn't made of single pictures; null when [snapshot] and [stream] are all there is. */
+    open fun film(): Film? = null
+    /** How the camera's picture has to be turned. Known once [film] or [snapshot] has asked for the camera. */
+    var turn = CameraTurn()
+        protected set
     open fun hasCamera(): Boolean = runCatching { cameraSaid() != null }.getOrDefault(false)
 
     /**
@@ -168,8 +173,7 @@ abstract class Printer(protected val cfg: HostConfig) {
         cameraSought = now
         val said = runCatching { cameraSaid() }.getOrNull() ?: return null
         val tries = if (said.startsWith("http://") || said.startsWith("https://")) {
-            // an address written for the printer itself ("http://127.0.0.1:8080/…") means the printer, seen from here
-            val own = runCatching { java.net.URL(said) }.getOrNull()?.takeIf { it.host in setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]") }
+            val own = own(said)
             listOf(if (own == null) said else http.hostAddress + (if (own.port > 0) ":${own.port}" else "") + own.file) +
                 (if (own != null) listOf(http.hostAddress + "/webcam" + own.file) else emptyList())
         } else {
@@ -190,6 +194,17 @@ abstract class Printer(protected val cfg: HostConfig) {
     open fun stream(onFrame: (ByteArray) -> Boolean): Boolean {
         val url = camera?.takeIf { it.contains("action=snapshot") }?.replace("action=snapshot", "action=stream") ?: return false
         return http.stream(url, onFrame)
+    }
+
+    /** An address written for the printer itself ("http://127.0.0.1:8080/…"), which means the printer, seen from here. */
+    private fun own(address: String) = runCatching { java.net.URL(address) }.getOrNull()?.takeIf { it.host in setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]") }
+
+    /** A whole address for a camera's as its settings have it; one without a host is on the printer's web page, wherever that is found to answer. */
+    protected fun whole(said: String): String {
+        if (said.startsWith("http://") || said.startsWith("https://"))
+            return own(said)?.let { http.hostAddress + (if (it.port > 0) ":${it.port}" else "") + it.file } ?: said
+        val path = if (said.startsWith("/")) said else "/$said"
+        return listOf("", ":4408", ":4409").map { http.hostAddress + it + path }.let { all -> all.firstOrNull { http.exists(it) } ?: all[0] }
     }
 
     companion object {

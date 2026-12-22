@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.20.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.21.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -44,7 +44,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink and Duet, over the local network. |
-| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all four. Temperatures, fan, speed, flow, moving the head and emergency stop on Klipper, OctoPrint and Duet; the camera on Klipper, OctoPrint and PrusaLink; macros and the console on Klipper and Duet; values for a macro, the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all four. Temperatures, fan, speed, flow, moving the head and emergency stop on Klipper, OctoPrint and Duet; the camera for all four; macros and the console on Klipper and Duet; values for a macro, the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
@@ -224,6 +224,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     move the head. OctoPrint doesn't say how fast the fan turns, which speed is set or whether the axes are homed: a dash
     stands for what isn't known. A Duet needs RepRapFirmware 3; on its own (without a Raspberry Pi) it doesn't say
     whether the last print was finished or stopped, and the page and the notification say so.
+  * **Camera**: MJPEG and single pictures, turned and mirrored as the printer's web page has it, for all four systems (a
+    Duet's comes from the settings its web page saves on the board). On Klipper also WebRTC from camera-streamer, go2rtc
+    and MediaMTX, and a page of its own, as they are named in Mainsail and Fluidd (`net/Film.kt`, `ui/FilmView.kt`). Android
+    plays WebRTC in its browser engine only, so that part is a web view with a page of the app's in it; it speaks to the
+    camera and to no server elsewhere. A camera whose video doesn't come falls back to its single pictures, if it has any.
   * **Macros** (Klipper and Duet): those in the printer's configuration, run after a second tap. On Klipper the values a
     macro takes are read from its own text (`net/Klipper.kt`) and can be filled in, each with the default it goes by when
     left empty. Klipper's helpers (a name starting with `_`) and its replacements for standard commands are left out.
@@ -356,8 +361,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   values a page opens with are the last ones sliced, also after a change of printer ("Back to Orca's values"
   brings that printer's).
 * The printer's page: values for a Duet's macro, a console for OctoPrint (it gives its answers only to its own page),
-  a Duet's camera, PrusaLink with a user name and password (it takes the API key), and webcams that only offer WebRTC
-  (those show as still pictures).
+  a second camera (the first one is shown), WebRTC through Janus, and PrusaLink with a user name and password (it takes
+  the API key).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
 * Bambu Lab LAN printing, Creality Print on
@@ -463,6 +468,10 @@ two-model plate and for the plate with own settings, shapes and edits; the plate
 a prime tower is refused by both in the same words. The moves themselves are not the same line for line (where
 some paths start differs between the two builds). Not tried: a desktop older than the engine here (the file says
 2.5.4), Bambu Studio, and the desktop of the phone's owner.
+Cameras were checked on the VM (0.21.0): the real go2rtc 1.11 and MediaMTX, a stand-in for camera-streamer written after its
+source, both kinds of Duet, every way of turning the picture, a camera that dies and comes back, and one that never
+plays. The VM can't decode H.264, which most such cameras send: that was seen to play with the same page in Chromium on
+a computer, not yet on a phone.
 The console, the values of macros and Spoolman were checked on the VM (0.20.0) with stand-ins for a Klipper printer and for
 both kinds of Duet, and Spoolman also with the real Moonraker and Spoolman 0.27.1, without a printer behind them. None of
 it has been tried on a real printer yet.
