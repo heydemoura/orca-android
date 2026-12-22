@@ -15,7 +15,7 @@ Orca Mobile is an Android port of [OrcaSlicer](https://github.com/OrcaSlicer/Orc
 It is not a remote control for a desktop: it runs Orca's real slicing engine (`libslic3r`) on the phone, with
 Orca's bundled printer, filament and process profiles, behind a touch-first Jetpack Compose UI and a GLES 3 viewer.
 
-* **Open models** (STL, OBJ, 3MF, AMF) from the phone or straight from another app, and lay out several plates.
+* **Open models** (STL, STEP, OBJ, 3MF, AMF) from the phone or straight from another app, and lay out several plates.
 * **Edit and paint**: move, rotate, scale, cut, arrange; paint filament colours, supports, seams and fuzzy skin.
 * **Slice with Orca's own presets**, multi-material included, and check the G-code layer by layer.
 * **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch a
@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.12.1).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.13.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -42,23 +42,22 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 |---|---|
 | Phones | Android 9 or newer, arm64 (an x86_64 build exists for emulators). Upright phones; tablets also rotate. |
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
-| Model files | STL, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
+| Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink and Duet, over the local network. |
-| Printer page | Klipper/Moonraker only: status, progress, pause, resume, cancel, and the spools in a CFS or similar unit. |
+| Printer page | Klipper/Moonraker only: status, progress, pause, resume, cancel, temperatures, fan, speed, flow, nozzle height, moving the head, live camera, the files on the printer, a notification when a print ends, and the spools in a CFS or similar unit. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
 **Not supported yet**
 
-* STEP files.
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* Live camera video, temperature and motion controls, and a notification when a print ends.
-* Slicing every plate in one go, and a few desktop tools (connectors on cuts, text and SVG, hand-edited layer
+* The printer page for OctoPrint, PrusaLink and Duet (they are sent to, not watched).
+* A few desktop tools (connectors on cuts, text and SVG, hand-edited layer
   heights). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
-* **Models**: STL, OBJ, 3MF and AMF; several per plate. Tap to select, long-press and drag to move. Files can be
+* **Models**: STL, STEP, OBJ, 3MF and AMF; several per plate. Tap to select, long-press and drag to move. Files can be
   added from inside the app or opened from another one ("Open with", "Share"): they land on the plate that is
   already there. A file that holds several models gives one model each; G-code files open straight into the preview.
 * **Editing a model** (the tool row under a selected model): move, rotate (steps, any angle about X/Y/Z, lay a
@@ -66,6 +65,15 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   square to X, Y or Z (keep either or both halves), duplicate, arrange. Auto-orient is Orca's own, except that
   faces hidden between the parts of one model are left out, so a part resting on another is not taken for an
   overhang (`outer_mesh` in `native/jni/orcacore.cpp`).
+* **STEP files**: read by the desktop's own reader and meshed once, when they come in, with the desktop's default
+  fineness (0.003 mm); each solid is a part. A file that would come to more than 1.5 million triangles is meshed
+  more coarsely until it doesn't (`importStep`).
+* **Taking a model apart** (Cut, Take apart): into models of their own (its parts, or the pieces that don't touch each
+  other) or into parts of the same model. Every piece stays where it was; one that stood on another is put beside it.
+  Up to 60 pieces (`splitMesh`).
+* **Slice all plates** (More): every plate that isn't sliced yet, one after the other, with what came of each on one
+  list and all of them uploaded with one button (never started). A plate stays sliced until it or a setting changes.
+  A plate with a model that doesn't fit the printer isn't sliced, as on the desktop.
 * **Several filaments**: up to 16 filament slots, each with its own Orca preset, colour and edits. A model prints
   with one slot, and each of its **parts** can have its own. Parts come from the file (multi-part 3MF) or from
   joining files drawn to fit together (pick them together and answer "One model", or "Add a part from a file").
@@ -186,10 +194,18 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **The printer's page** (Klipper/Moonraker, `ui/PrinterPage.kt`, `net/Moonraker.kt`): the desktop's Device tab
   cut down to what is looked at from a phone. The Wi-Fi icon of the plate, and "Watch" after a print was sent,
   open it: the job with its picture, how far it is, the layer, the time left and when it will be done; nozzle,
-  bed and chamber temperatures with what they are set to; pause, resume and cancel (asked first); the camera as
-  a picture every second and a half, switched on by hand; Klipper's own words when it is starting, shut down or
-  in error, and a plain message when nothing answers; a link to the printer's own web page. The printer is
-  asked every two seconds while the page is on screen and not at all otherwise.
+  bed and chamber temperatures, set with a tap (up to the limit in the printer's own configuration); pause,
+  resume and cancel (asked first); live video from the camera, or a picture every second and a half where there is
+  none, switched on by hand; Klipper's own words when it is starting, shut down or in error, with a button to
+  restart it, and a plain message when nothing answers; a link to the printer's own web page. The printer is
+  asked every two seconds while the page is on screen.
+  * **Controls** (`ui/PrinterControls.kt`), folded away until wanted: fan, light and the emergency stop (asked
+    first); speed, flow and the nozzle's height in 0.02 mm steps while it prints; homing, moving the head and letting
+    go of the motors while it doesn't.
+  * **Files on the printer**: the G-code it holds, newest first, to start again or delete.
+  * **"Tell me when it ends"** (`PrintWatch.kt`): a notification when the print ends, pauses or fails, also with the
+    app closed. No service stays running: the phone looks when the print should be done and every ten minutes at
+    most, so a pause can be told up to about ten minutes late, and only on the printer's own network.
 * **The printer's filaments**: a Creality CFS, a Happy Hare MMU or filament lanes (AFC and others that keep
   `lane_data`) are read the way the desktop reads them, with the material and colour of each place. "Use them
   on the plate" (on the printer's page, and "From the printer" in the filament sheet) makes each place the
@@ -280,8 +296,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 * Cut: connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
-  (they can be switched off), renaming, and changing what a shape is once it is made. Split to objects/parts,
-  assembly view, text and SVG tools.
+  (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view, text and SVG tools.
 * From 3MF projects: layer heights edited by hand are counted and named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
@@ -289,7 +304,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   or back up projects itself, so a project leaves the phone as a 3MF file. That file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe is not found again (the
   heights it gave are in the file, and are counted as "edited by hand").
-* Several plates: slicing all of them in one go (each is sliced and sent on its own), the plates side by side on
+* Several plates: the plates side by side on
   screen and dragging a model from one to the next, changing their order, and what the desktop sets per plate
   (plate type, print sequence, a locked plate). Plates from a file are always added after the ones there. A
   model moved to a plate with no room left stands in its middle until that plate is shown, also in an export.
@@ -303,11 +318,11 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the page). The
   values a page opens with are the last ones sliced, also after a change of printer ("Back to Orca's values"
   brings that printer's).
-* The printer's page: OctoPrint, PrusaLink and Duet printers (they are sent to, not watched); setting
-  temperatures, moving the head, fan and speed, macros and the console, the files and the history on the
-  printer (its own web page is one tap away); live video (the camera is shown as still pictures); a
-  notification when a print ends; a spool manager (Spoolman).
-* STEP import (the OCCT reader is not linked into the Android engine), Bambu Lab LAN printing, Creality Print on
+* The printer's page: OctoPrint, PrusaLink and Duet printers (they are sent to, not watched); macros and the console,
+  the print history, webcams that only offer WebRTC (those show as still pictures), and a spool manager (Spoolman).
+* The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
+  on its own network. Android may add some minutes while the phone sleeps.
+* Bambu Lab LAN printing, Creality Print on
   stock firmware, ElegooLink, and a layout for a phone held sideways (phones stay upright; tablets rotate).
 
 ## Checked on
@@ -351,6 +366,14 @@ a print whose filaments the printer does not hold. The pictures in the G-code we
 Moonraker software: PNG at 96 and 300 px for a Creality profile, QOI and PNG at five sizes for a Prusa one, for
 a plain model, one in parts and a painted one. No real printer's page has been looked at from the app: where a
 K1's camera answers (ports 4408, 4409 or 8080) is taken from its firmware's layout, not tried.
+What the page can change was checked against the same simulator, extended to carry the commands out: temperatures set
+and turned off, fan, speed, flow, nozzle height, light, homing, moving the head, letting go of the motors, starting and
+deleting a file it holds, the emergency stop and the restart after it, live video, and the notifications that a print
+ended or was paused arriving with the app closed. None of these commands was sent to a real printer.
+STEP files were checked with four from Orca's own sources (a bracket, an assembly of three solids, a cone, a surface
+model) and a broken one, one of them sliced to G-code; none of them is a large assembly. Taking apart was checked with a box, its lid and two pins
+in one file, turned by 45°. Slicing all plates: three plates, one of them refused, one cancelled midway, and a change
+to one plate leaving the others sliced.
 Long jobs were checked on the VM with the app sent to the background: the service, its wake lock and the
 progress notification while a slice runs, Stop from the notification, the notice that a slice ended (and none
 after a stop, and none while the app is on screen), an upload slowed down by the simulator finishing after the

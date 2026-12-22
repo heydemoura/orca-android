@@ -32,6 +32,17 @@ data class PrinterStatus(
     val fan: Float?,
     /** The speed the print runs at against what was sliced: 1 = as sliced. */
     val speed: Float?,
+    /** The plastic pushed out against what was sliced: 1 = as sliced. */
+    val flow: Float? = null,
+    /** How far the nozzle was moved up or down from where the printer thinks the bed is, mm. */
+    val zOffset: Float? = null,
+    /** The axes the printer knows the place of ("xyz" once homed), and where the head is. */
+    val homed: String = "",
+    val position: List<Float>? = null,
+    /** The printer's light, on or off; null when it has none the app knows. */
+    val light: Boolean? = null,
+    /** The chamber has a heater of its own, not only a sensor or a fan. */
+    val chamberHeats: Boolean = false,
 ) {
     val ready: Boolean get() = klippy == "ready"
     val printing: Boolean get() = ready && job == "printing"
@@ -41,6 +52,12 @@ data class PrinterStatus(
 
 /** What the printer knows of a G-code file it holds: the slicer's own figures, and the picture inside the file. */
 class JobFile(val name: String, val estimate: Double?, val layers: Int?, val picture: ByteArray?)
+
+/** How hot the printer lets its nozzle and its bed get, as its own configuration says it. */
+class HeatLimits(val nozzle: Int, val bed: Int, val chamber: Int?)
+
+/** A G-code file on the printer. [name] is its path from the folder prints are kept in; [modified] in seconds. */
+data class RemoteFile(val name: String, val size: Long, val modified: Double)
 
 /** A spool in a printer's filament box: its place (the tool number it prints as, from 0), and what the printer knows of it. */
 data class Spool(val place: Int, val label: String, val material: String, val color: Int?)
@@ -66,7 +83,7 @@ class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>) {
 /**
  * A Klipper printer as its Moonraker server shows it: what it is doing, the job's controls and the spools it
  * holds. This is the phone's share of what the desktop's Device tab does for such a printer
- * (`MoonrakerPrinterAgent`): it asks, nothing more, apart from [pause], [resume] and [cancel].
+ * (`MoonrakerPrinterAgent`) and its web page. What changes something on the printer is under "commands".
  * Blocking; call off the main thread.
  */
 class Moonraker(cfg: HostConfig) {
@@ -113,8 +130,8 @@ class Moonraker(cfg: HostConfig) {
             return PrinterStatus(name ?: "", klippy, why.trim(), "standby", "", "", null, 0.0, 0.0, null, null, null, null, null, null, null)
         }
         val all = objects()
-        val chamber = chamberKey(all); val fan = fanKey(all)
-        val asked = listOfNotNull("print_stats", "virtual_sdcard", "display_status", "extruder", "heater_bed", "gcode_move", chamber, fan)
+        val chamber = chamberKey(all); val fan = fanKey(all); val light = lightKey(all)
+        val asked = listOfNotNull("print_stats", "virtual_sdcard", "display_status", "extruder", "heater_bed", "gcode_move", "toolhead", chamber, fan, light)
         val st = result("/printer/objects/query?" + asked.joinToString("&") { http.enc(it) }).getJSONObject("status")
         val job = st.optJSONObject("print_stats") ?: JSONObject()
         val card = st.optJSONObject("virtual_sdcard") ?: JSONObject()
@@ -130,11 +147,16 @@ class Moonraker(cfg: HostConfig) {
             layer = if (layers != null) card.intOrNull("layer") else null
         }
         val fanNow = st.optJSONObject(fan ?: "")?.let { f -> listOf("speed", "value").map { f.optDouble(it, Double.NaN) }.firstOrNull { !it.isNaN() } }
+        val moves = st.optJSONObject("gcode_move"); val head = st.optJSONObject("toolhead")
+        fun JSONObject.number(key: String) = optDouble(key, Double.NaN).takeIf { !it.isNaN() }?.toFloat()
         return PrinterStatus(
             name ?: "", klippy, "", state, job.optString("message").trim(), job.optString("filename"),
             progress?.toFloat()?.coerceIn(0f, 1f), job.optDouble("print_duration", 0.0), job.optDouble("total_duration", 0.0),
             layer, layers?.takeIf { it > 0 }, heat(st.optJSONObject("extruder")), heat(st.optJSONObject("heater_bed")), heat(st.optJSONObject(chamber ?: "")),
-            fanNow?.toFloat()?.coerceIn(0f, 1f), st.optJSONObject("gcode_move")?.optDouble("speed_factor", Double.NaN)?.takeIf { !it.isNaN() }?.toFloat(),
+            fanNow?.toFloat()?.coerceIn(0f, 1f), moves?.number("speed_factor"),
+            moves?.number("extrude_factor"), moves?.optJSONArray("homing_origin")?.optDouble(2, Double.NaN)?.takeIf { !it.isNaN() }?.toFloat(),
+            head?.optString("homed_axes").orEmpty(), moves?.optJSONArray("gcode_position")?.takeIf { it.length() >= 3 }?.let { a -> List(3) { a.optDouble(it, 0.0).toFloat() } },
+            st.optJSONObject(light ?: "")?.number("value")?.let { it > 0f }, chamber?.startsWith("heater_generic ") == true,
         )
     }
 
@@ -153,9 +175,57 @@ class Moonraker(cfg: HostConfig) {
         JobFile(name, m.optDouble("estimated_time", Double.NaN).takeIf { !it.isNaN() && it > 0 }, m.optInt("layer_count", 0).takeIf { it > 0 }, picture)
     }.getOrNull()
 
+    /** A pin the printer's configuration names after a light: Creality's is "LED", others are "caselight" and the like. */
+    private fun lightKey(all: Set<String>): String? = all.firstOrNull { it.startsWith("output_pin ") && LIGHT.containsMatchIn(it.substringAfter(' ')) }
+
+    private var limits: HeatLimits? = null
+
+    /** What the heaters may be set to. Asked once: it only changes with the printer's configuration. */
+    fun limits(): HeatLimits = limits ?: runCatching {
+        val all = objects()
+        val cfg = result("/printer/objects/query?configfile=settings").getJSONObject("status").getJSONObject("configfile").getJSONObject("settings")
+        fun top(key: String?) = key?.let { cfg.optJSONObject(it.lowercase()) ?: cfg.optJSONObject(it) }?.optDouble("max_temp", Double.NaN)?.takeIf { !it.isNaN() && it > 0 }?.toInt()
+        // Klipper stops the printer when a heater goes past its limit: a target keeps clear of it
+        HeatLimits((top("extruder") ?: 270) - 10, (top("heater_bed") ?: 110) - 5, top(chamberKey(all)?.takeIf { it.startsWith("heater_generic ") })?.minus(5))
+    }.getOrNull()?.also { limits = it } ?: HeatLimits(260, 100, null)
+
+    // ---------------- commands: each changes something on the printer, and returns once it has been carried out ----------------
     fun pause() { http.post("/printer/print/pause") }
     fun resume() { http.post("/printer/print/resume") }
     fun cancel() { http.post("/printer/print/cancel") }
+
+    private fun run(gcode: String) { http.post("/printer/gcode/script?script=" + http.enc(gcode)) }
+
+    fun setNozzle(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=$degrees")
+    fun setBed(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=$degrees")
+    /** Only a chamber with a heater can be set; one that is merely measured can't. */
+    fun setChamber(degrees: Int) { chamberKey(objects())?.takeIf { it.startsWith("heater_generic ") }?.let { run("SET_HEATER_TEMPERATURE HEATER=${it.substringAfter(' ')} TARGET=$degrees") } }
+    /** Through M106, which every printer has or maps to the fans it really has. */
+    fun setFan(share: Float) = run(if (share <= 0f) "M107" else "M106 S${(share * 255).toInt().coerceIn(1, 255)}")
+    fun setSpeed(percent: Int) = run("M220 S$percent")
+    fun setFlow(percent: Int) = run("M221 S$percent")
+    /** Moves the nozzle nearer to the bed or away from it while it prints, by [mm]. */
+    fun nudgeZ(mm: Float) = run("SET_GCODE_OFFSET Z_ADJUST=${plain(mm)} MOVE=1")
+    fun setLight(on: Boolean) { lightKey(objects())?.let { run("SET_PIN PIN=${it.substringAfter(' ')} VALUE=${if (on) 1 else 0}") } }
+    /** [axes] "" homes all of them. */
+    fun home(axes: String = "") = run(("G28 " + axes.uppercase().toList().joinToString(" ")).trim())
+    /** Moves the head by [mm] along one axis and leaves the printer's own state (absolute or relative, speed) as it was. */
+    fun move(axis: Char, mm: Float) =
+        run("SAVE_GCODE_STATE NAME=orca_mobile\nG91\nG1 ${axis.uppercaseChar()}${plain(mm)} F${if (axis == 'z') 600 else 6000}\nRESTORE_GCODE_STATE NAME=orca_mobile")
+    fun motorsOff() = run("M84")
+    /** Stops everything at once, heaters too. Klipper has to be restarted after it. */
+    fun emergencyStop() { http.post("/printer/emergency_stop") }
+    fun restartKlipper() { http.post("/printer/firmware_restart") }
+
+    /** The G-code files on the printer, the newest first. */
+    fun files(): List<RemoteFile> {
+        val a = JSONObject(http.get("/server/files/list?root=gcodes", quick = true)).getJSONArray("result")
+        return (0 until a.length()).map { a.getJSONObject(it) }
+            .map { RemoteFile(it.optString("path").ifEmpty { it.optString("filename") }, it.optLong("size"), it.optDouble("modified", 0.0)) }
+            .filter { it.name.isNotEmpty() && !it.name.startsWith(".") && !it.name.contains("/.") }.sortedByDescending { it.modified }
+    }
+    fun start(file: String) { http.post("/printer/print/start?filename=" + http.enc(file)) }
+    fun delete(file: String) { http.delete("/server/files/gcodes/" + file.split('/').joinToString("/") { http.enc(it) }) }
 
     /**
      * The spools the printer holds, from whichever kind of box it has; null for a printer without one. The same
@@ -259,7 +329,22 @@ class Moonraker(cfg: HostConfig) {
         return null
     }
 
+    /**
+     * The camera as moving pictures: every frame goes to [onFrame] until it answers false. The camera servers of
+     * Klipper printers that give single pictures ("action=snapshot") give the same ones as an endless stream. Returns
+     * false when this one doesn't, for the caller to go on with single pictures. Call [snapshot] first: it finds the camera.
+     */
+    fun stream(onFrame: (ByteArray) -> Boolean): Boolean {
+        val url = camera?.takeIf { it.contains("action=snapshot") }?.replace("action=snapshot", "action=stream") ?: return false
+        return http.stream(url, onFrame)
+    }
+
     companion object {
+        private val LIGHT = Regex("(^|_)(led|light|lights|caselight|case_light|chamber_light)$", RegexOption.IGNORE_CASE)
+
+        /** A length for a command: never in the "1.0E-2" form Klipper can't read. */
+        private fun plain(mm: Float) = String.format(java.util.Locale.US, "%.3f", mm)
+
         /** Whether these bytes start like a JPEG, PNG, GIF, WebP or BMP file. */
         internal fun isPicture(b: ByteArray): Boolean {
             if (b.size < 16) return false

@@ -167,6 +167,10 @@ class WorkService : Service() {
         private const val CHANNEL_DONE = "done"
         private const val ONGOING = 1
         private const val DONE = 2
+        private const val CHANNEL_PRINT = "print"
+        private const val PRINT = 3
+        /** On the intent of a print's notification: it opens the printer's page. */
+        const val OPEN_PRINTER = "app.orcamobile.OPEN_PRINTER"
 
         private fun channels(ctx: Context) {
             val manager = ctx.getSystemService(NotificationManager::class.java)
@@ -176,6 +180,9 @@ class WorkService : Service() {
             })
             manager.createNotificationChannel(NotificationChannel(CHANNEL_DONE, "Finished jobs", NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "A slice or an upload that ended while the app was not on screen"
+            })
+            manager.createNotificationChannel(NotificationChannel(CHANNEL_PRINT, "Prints", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "A print that ended, stopped or waits for you, when you asked to be told"
             })
         }
 
@@ -194,6 +201,21 @@ class WorkService : Service() {
                 .setContentIntent(open(ctx))
                 .build()
             runCatching { ctx.getSystemService(NotificationManager::class.java).notify(DONE, n) }
+        }
+
+        /** What became of a print on the printer (see [PrintWatch]). It stays until it is tapped or wiped away. */
+        fun tellPrint(ctx: Context, title: String, text: String) {
+            channels(ctx)
+            val page = PendingIntent.getActivity(ctx, 2, Intent(ctx, MainActivity::class.java).setAction(OPEN_PRINTER)
+                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val n = NotificationCompat.Builder(ctx, CHANNEL_PRINT)
+                .setSmallIcon(R.drawable.ic_stat_work)
+                .setContentTitle(title).setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setAutoCancel(true).setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(page)
+                .build()
+            runCatching { ctx.getSystemService(NotificationManager::class.java).notify(PRINT, n) }
         }
 
         /** The app is being looked at: what the last notification said is on the screen. */

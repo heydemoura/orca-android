@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -120,7 +121,15 @@ fun ObjectSheet(s: AppState) {
                 ObjectTab.Move -> MoveTool(s, o)
                 ObjectTab.Rotate -> RotateTool(s)
                 ObjectTab.Scale -> ScaleTool(s, o)
-                ObjectTab.Cut -> CutTool(s, o)
+                ObjectTab.Cut -> {
+                    var apart by rememberSaveable { mutableStateOf(false) }
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                        listOf("Cut with a plane", "Take apart").forEachIndexed { i, label ->
+                            SegmentedButton(selected = apart == (i == 1), onClick = { apart = i == 1 }, shape = SegmentedButtonDefaults.itemShape(i, 2), icon = {}) { Text(label, maxLines = 1) }
+                        }
+                    }
+                    if (apart) TakeApart(s, o) else CutTool(s, o)
+                }
                 ObjectTab.Layers -> LayersTool(s, o)
                 ObjectTab.Filament -> FilamentTool(s, o)
             }
@@ -340,6 +349,20 @@ private fun CutTool(s: AppState, o: PlacedObject) {
         )
         Hint("The pieces keep this model's own settings, but not its " + (if (lost.size > 1) lost.dropLast(1).joinToString(", ") + " or " else "") + lost.last() + ".")
     }
+}
+
+/** Pieces that came in one file, separated: as models of their own, or as parts that stay together. */
+@Composable
+private fun TakeApart(s: AppState, o: PlacedObject) {
+    SectionLabel("Separate its pieces")
+    Text(if (o.parts.size > 1) "Its ${o.parts.size} parts become models of their own, or every loose piece in it becomes a part." else "For a file with several loose pieces in it, or an assembly.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilledTonalButton(onClick = { s.splitSelected(true) }, Modifier.weight(1f), contentPadding = PaddingValues(vertical = 12.dp, horizontal = 8.dp)) { Text("Into models") }
+        FilledTonalButton(onClick = { s.splitSelected(false) }, Modifier.weight(1f), contentPadding = PaddingValues(vertical = 12.dp, horizontal = 8.dp)) { Text("Into parts") }
+    }
+    Hint("Models can be moved and printed separately. Parts stay together as one model, each with a filament of its own if you like.")
+    if (o.painted) Hint("What is painted on this model doesn't come along.")
 }
 
 @Composable

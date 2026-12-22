@@ -253,6 +253,42 @@ class PrintHost(private val cfg: HostConfig) {
         return check(c)
     }
 
+    internal fun delete(path: String): String = check(open(path, "DELETE", 20000))
+
+    /**
+     * Reads a camera's endless stream (`multipart/x-mixed-replace`), one JPEG after the other, until [onFrame]
+     * answers false or the camera stops. False when there is no such stream at [address].
+     */
+    internal fun stream(address: String, onFrame: (ByteArray) -> Boolean): Boolean {
+        val c = (URL(address).openConnection() as HttpURLConnection).also { it.connectTimeout = 4000; it.readTimeout = 8000 }
+        var frames = 0
+        try {
+            if (c.responseCode !in 200..299 || c.contentType?.contains("multipart", true) != true) return false
+            val inp = java.io.BufferedInputStream(c.inputStream, 64 * 1024)
+            fun line(): String? {
+                val b = StringBuilder()
+                while (true) { val ch = inp.read(); if (ch < 0) return null; if (ch == '\n'.code) return b.toString().trimEnd('\r'); if (b.length < 512) b.append(ch.toChar()) }
+            }
+            while (true) {
+                // a frame: its boundary, a few header lines with its length, an empty line, the picture
+                var length = -1; var headers = 0
+                while (true) {
+                    val l = line() ?: return frames > 0
+                    if (l.isEmpty()) { if (headers > 0) break else continue }
+                    if (!l.startsWith("--")) headers++
+                    if (l.startsWith("Content-Length", true)) length = l.substringAfter(':').trim().toIntOrNull() ?: -1
+                }
+                // a stream that doesn't say how long its pictures are is left to the single pictures
+                if (length !in 1..(8 shl 20)) return frames > 0
+                val frame = ByteArray(length); var at = 0
+                while (at < length) { val n = inp.read(frame, at, length - at); if (n < 0) return frames > 0; at += n }
+                frames++
+                if (!onFrame(frame)) return true
+            }
+        } catch (e: java.io.IOException) { return frames > 0 }
+        finally { c.disconnect() }
+    }
+
     /**
      * A small file as it is: a picture the printer keeps. [address] is a path on this printer, or a whole address.
      * Null when there is none there or it is larger than [limit].
@@ -295,8 +331,17 @@ class PrintHost(private val cfg: HostConfig) {
             throw PrintHostException(if (cfg.apiKey.isBlank()) "The printer asks for an API key" else "The printer refused the API key", code)
         }
         if (code == 404) throw PrintHostException("That address answered, but not as ${cfg.type.label}. Check the connection type.", code)
+        if (cfg.type == HostType.Moonraker && code >= 400) klipperSays(body)?.let { throw PrintHostException(it, code) }
         if (code !in 200..299) throw PrintHostException("The printer answered with an error ($code) ${body.take(160)}".trim(), code)
         return body
+    }
+
+    /** Why Klipper refused a command, in its own words ("Must home axis first"), out of the wrapping they come in. */
+    private fun klipperSays(body: String): String? {
+        val said = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull()?.trim().orEmpty()
+        // some versions put the answer of Klipper in there as it is: {'error': 'WebRequestError', 'message': 'Must home axis first'}
+        val inner = Regex("['\"]message['\"]\\s*:\\s*(['\"])(.*?)\\1\\s*[,}]").find(said)?.groupValues?.get(2)
+        return (inner ?: said).replace("\\n", " ").trim().takeIf { it.isNotEmpty() }?.let { "The printer says: $it" }
     }
 
     internal fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")

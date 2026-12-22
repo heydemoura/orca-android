@@ -66,7 +66,7 @@ fun AppRoot(s: AppState) {
     // watched the screen stays lit, and Android (13 on) is asked, once, whether the app may show how far the job
     // is and how it ended as notifications.
     val view = LocalView.current
-    val working = s.slicing || s.uploading
+    val working = s.slicing || s.slicingAll != null || s.uploading
     DisposableEffect(working) { view.keepScreenOn = working; onDispose { view.keepScreenOn = false } }
     val context = LocalContext.current
     val mayNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -89,7 +89,7 @@ fun AppRoot(s: AppState) {
                 Screen.Preview -> PreviewScreen(s)
                 Screen.Device -> PrinterScreen(s)
             }
-            if (s.slicing) SlicingOverlay(s)
+            if (s.slicing || s.slicingAll != null) SlicingOverlay(s)
             s.busy?.let { BusyOverlay(it) }
         }
     }
@@ -253,6 +253,8 @@ fun TopBar(s: AppState) {
                 // one model is quick to add again; a plate of several is asked about first, as nothing brings it back
                 DropdownMenuItem(text = { Text("Clear plate") }, leadingIcon = { Icon(Icons.Outlined.DeleteSweep, null) }, enabled = s.objects.isNotEmpty(),
                     onClick = { menu = false; if (s.objects.size > 1) confirmClear = true else s.clearPlate() })
+                if (s.plates.size > 1) DropdownMenuItem(text = { Text("Slice all plates") }, leadingIcon = { Icon(Icons.Outlined.DynamicFeed, null) },
+                    enabled = s.coreReady && s.printerPreset.isNotEmpty() && s.modelsTotal > 0, onClick = { menu = false; s.sliceAll() })
                 DropdownMenuItem(text = { Text("Add a plate") }, leadingIcon = { Icon(Icons.Outlined.LibraryAdd, null) }, enabled = s.coreReady, onClick = { menu = false; s.addPlate() })
                 DropdownMenuItem(text = { Text("Calibration") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.printerPreset.isNotEmpty(),
                     onClick = { menu = false; s.openCalibration() })
@@ -319,7 +321,7 @@ fun EmptyHint(onAdd: () -> Unit) {
             Spacer(Modifier.width(12.dp))
             Column {
                 Text("Your plate is empty", style = MaterialTheme.typography.titleSmall)
-                Text("Add an STL, 3MF or OBJ from your phone, Drive or Downloads. Drag with one finger to orbit, pinch to zoom, two fingers to pan.",
+                Text("Add an STL, STEP, 3MF or OBJ from your phone, Drive or Downloads. Drag with one finger to orbit, pinch to zoom, two fingers to pan.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -420,7 +422,9 @@ fun SlicingOverlay(s: AppState) {
     Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.55f)).clickable(enabled = true) {}, contentAlignment = Alignment.Center) {
         Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.padding(32.dp)) {
             Column(Modifier.padding(24.dp).widthIn(min = 260.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(if (s.sliceStopping) "Stopping" else "Slicing", style = MaterialTheme.typography.titleMedium)
+                val all = s.slicingAll
+                Text(if (s.sliceStopping) "Stopping" else if (all != null) "Slicing ${all.name}" else "Slicing", style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (all != null && all.of > 1) Text("Plate ${all.at} of ${all.of}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(16.dp))
                 if (s.sliceStopping) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 else LinearProgressIndicator(progress = { s.sliceProgress / 100f }, modifier = Modifier.fillMaxWidth())
