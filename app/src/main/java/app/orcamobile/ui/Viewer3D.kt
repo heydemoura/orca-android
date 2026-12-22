@@ -7,6 +7,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import app.orcamobile.AppState
 import app.orcamobile.Bed
+import app.orcamobile.CutPlan
+import app.orcamobile.JointSpots
 import app.orcamobile.PaintKind
 import app.orcamobile.PaintTool
 import app.orcamobile.Sheet
@@ -16,6 +18,7 @@ import app.orcamobile.model.MadeShape
 import app.orcamobile.model.Mesh
 import app.orcamobile.model.PlacedObject
 import app.orcamobile.viewer.SceneGhost
+import app.orcamobile.viewer.SceneMark
 import app.orcamobile.viewer.SceneObject
 import app.orcamobile.viewer.SceneRenderer
 import app.orcamobile.viewer.SceneTower
@@ -64,6 +67,8 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
     val tower = s.tower
     val towerSelected = s.towerSelected && sel == null
     val cut = s.cutPlan
+    val jointsOn = s.jointPlan != null
+    val joints = s.jointSpots.takeIf { s.jointPlan != null && cut != null && it?.of == s.selectedId && it?.cut?.axis == cut.axis }
     val focusPart = s.focusPart
     val focusPaint = s.focusPaint
     val byFilament = s.colorByFilament
@@ -153,8 +158,8 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             // what covers the bottom of the view: the tool sheet on the plate, the result panel in the preview
             renderer.centerShift = if (preview) (if (multiUse) 0.26f else 0.14f) else if (paint != null) 0.28f else if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) 0.41f else 0f
             v.screenPan = paint != null
-            // while a shape of the selected model is sized and placed the camera closes in on the model, and steps back after
-            s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { s.sheet == Sheet.Shape && !preview }?.let { worldBox(it, bed) })
+            // while a shape of the selected model, or the connectors of a cut, are sized and placed the camera closes in on the model, and steps back after
+            s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { (s.sheet == Sheet.Shape || cut != null && jointsOn) && !preview }?.let { worldBox(it, bed) })
             renderer.toolpaths = tp
             renderer.colorByTool = byFilament
             renderer.maxLayer = maxLayer
@@ -171,7 +176,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     else SceneObject(o.id, NO_VERTICES, modelMatrix(o, bed.originX, bed.originY), false,
                         palette = paintPalette(paintKind, colors, dark), stride = 7, normal = normal, mirrored = o.mirrored, live = paintMesh)
                 })
-                renderer.tower = null; renderer.cutPlane = null; renderer.ghosts = emptyList()
+                renderer.tower = null; renderer.cutPlane = null; renderer.marks = emptyList(); renderer.ghosts = emptyList()
                 v.requestRender()
                 return@AndroidView
             }
@@ -216,6 +221,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             renderer.tower = tower?.let { SceneTower(towerBox(it, bed, objs), it.brim, towerSelected) }
             val cutObject = if (cut != null) objs.firstOrNull { it.id == sel } else null
             renderer.cutPlane = if (cut != null && cutObject != null) cutQuad(worldBox(cutObject, bed), cut.axis, cut.pos) else null
+            renderer.marks = if (joints != null && cut != null && cutObject != null) jointMarks(cutObject, bed, cut, joints, dark) else emptyList()
             v.requestRender()
         }
     )
@@ -311,6 +317,23 @@ private fun cutQuad(b: FloatArray, axis: Int, pos: Float): FloatArray {
         1 -> floatArrayOf(x0, c, z0, x1, c, z0, x1, c, z1, x0, c, z1)
         else -> floatArrayOf(x0, y0, c, x1, y0, c, x1, y1, c, x0, y1, c)
     }
+}
+
+/** The outline of the cut face and the connectors on it; those that don't fit where they are in red. */
+private fun jointMarks(o: PlacedObject, bed: Bed, cut: CutPlan, spots: JointSpots, dark: Boolean): List<SceneMark> {
+    val level = o.rb[cut.axis] + cut.pos
+    fun loop(uv: FloatArray): FloatArray {
+        val out = FloatArray(uv.size / 2 * 3)
+        for (i in 0 until uv.size / 2) {
+            // u and v are the two axes after the cut axis
+            val p = FloatArray(3); p[cut.axis] = level; p[(cut.axis + 1) % 3] = uv[i * 2]; p[(cut.axis + 2) % 3] = uv[i * 2 + 1]
+            out[i * 3] = p[0] + o.x - bed.originX; out[i * 3 + 1] = p[1] + o.y - bed.originY; out[i * 3 + 2] = p[2] + o.lift
+        }
+        return out
+    }
+    val good = SceneRenderer.accentColor(dark); val bad = SceneRenderer.displayColor(PaintColors.OFF, dark)
+    return spots.face.map { SceneMark(loop(it), good, false) } +
+        spots.at.indices.map { SceneMark(loop(spots.outline(it)), if (spots.fits.getOrElse(it) { true }) good else bad, true) }
 }
 
 private sealed interface Hit {

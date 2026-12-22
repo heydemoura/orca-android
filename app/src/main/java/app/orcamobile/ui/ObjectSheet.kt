@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -31,8 +32,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -45,6 +48,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.orcamobile.AppState
 import app.orcamobile.CutPlan
+import app.orcamobile.JointKind
+import app.orcamobile.JointPlan
+import app.orcamobile.JointShape
+import app.orcamobile.JointSpots
 import app.orcamobile.ObjectTab
 import app.orcamobile.PaintKind
 import app.orcamobile.Sheet
@@ -304,7 +311,7 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     var pos by remember(o.id, axis) { mutableFloatStateOf(len / 2f) }
     var keepLow by remember { mutableStateOf(true) }
     var keepHigh by remember { mutableStateOf(true) }
-    var flip by remember { mutableStateOf(true) }
+    var flip by remember { mutableStateOf(false) }
     // the plane the 3D view draws through the model while this tool is open
     val at = pos.coerceIn(0f, len)
     LaunchedEffect(o.id, axis, at) { s.cutPlan = CutPlan(axis, at) }
@@ -332,9 +339,12 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     SectionLabel("Keep")
     CheckRow("The ${parts.first} part", keepLow) { keepLow = it }
     CheckRow("The ${parts.second} part", keepHigh) { keepHigh = it }
-    if (axis == 2 && keepHigh) CheckRow("Turn the top part over, cut face down", flip) { flip = it }
+    if (axis == 2 && keepHigh) CheckRow("Turn the top part over, cut face up", flip) { flip = it }
+    Connectors(s, o, CutPlan(axis, at))
     Spacer(Modifier.height(8.dp))
-    Button(onClick = { s.cutSelected(axis, at, keepLow, keepHigh, flip) }, enabled = keepLow || keepHigh, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
+    val plan = s.jointPlan
+    val spots = s.jointSpots?.takeIf { plan != null && it.of == o.id && it.plan == plan && it.cut == CutPlan(axis, at) }
+    Button(onClick = { s.cutSelected(axis, at, keepLow, keepHigh, flip, spots) }, enabled = (keepLow || keepHigh) && (plan == null || spots != null && spots.fits.all { it }), modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
         Icon(Icons.Outlined.HorizontalSplit, null); Spacer(Modifier.width(8.dp)); Text("Cut", fontWeight = FontWeight.SemiBold)
     }
     if (!keepLow && !keepHigh) Hint("Keep at least one of the two parts.")
@@ -348,6 +358,123 @@ private fun CutTool(s: AppState, o: PlacedObject) {
             if (o.ranges.isEmpty()) null else "height ranges",
         )
         Hint("The pieces keep this model's own settings, but not its " + (if (lost.size > 1) lost.dropLast(1).joinToString(", ") + " or " else "") + lost.last() + ".")
+    }
+}
+
+/** The connectors of a cut: what they are, how big, how many. Where they go is shown on the model, and changed on a drawing of the cut face. */
+@Composable
+private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
+    val plan = s.jointPlan
+    LaunchedEffect(o.id, o.xf, o.sources, cut, plan) {
+        if (plan == null) { s.jointSpots = null; return@LaunchedEffect }
+        if (s.jointSpots?.let { it.of == o.id && it.cut == cut && it.plan == plan } == true) return@LaunchedEffect
+        delay(120)   // a slider on the move
+        s.findJoints(o, cut, plan)
+    }
+    // places chosen by hand belong to this cut face
+    LaunchedEffect(o.id, o.xf, cut.axis) { s.jointPlan?.let { if (it.own != null && s.jointSpots?.let { j -> j.of == o.id && j.cut.axis == cut.axis } != true) s.jointPlan = it.copy(own = null) } }
+    SectionLabel("Connectors")
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        (listOf<JointKind?>(null) + JointKind.entries).forEachIndexed { i, k ->
+            SegmentedButton(selected = plan?.kind == k, onClick = {
+                s.jointPlan = when {
+                    k == null -> null
+                    plan != null -> plan.copy(kind = k)
+                    else -> {
+                        // something in proportion to the face and to the thinner of the two pieces
+                        val size = o.size()
+                        val wide = minOf(size[(cut.axis + 1) % 3], size[(cut.axis + 2) % 3])
+                        val deep = minOf(cut.pos, size[cut.axis] - cut.pos)
+                        JointPlan(k, (wide / 5).roundToInt().coerceIn(2, 8).toFloat(), (deep / 3).roundToInt().coerceIn(2, 8).toFloat(), guess = true)
+                    }
+                }
+            }, shape = SegmentedButtonDefaults.itemShape(i, 3), icon = {}) { Text(k?.label ?: "None") }
+        }
+    }
+    if (plan == null) return
+    fun set(p: JointPlan) { s.jointPlan = p.copy(guess = false) }
+    Text(if (plan.kind == JointKind.Pegs) "Pegs on one part go into holes in the other." else "Both parts get holes. The dowels are put on the plate as models of their own.",
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        JointShape.entries.forEach { FilterChip(selected = plan.shape == it, onClick = { set(plan.copy(shape = it)) }, label = { Text(it.label) }) }
+        if (plan.kind == JointKind.Pegs) FilterChip(selected = plan.taper, onClick = { set(plan.copy(taper = !plan.taper)) }, label = { Text("Tapered") })
+    }
+    LabeledSlider("Size", plan.size, 2f..30f, "mm", step = 0.5f) { set(plan.copy(size = it.coerceIn(1f, 100f))) }
+    LabeledSlider("Depth", plan.depth, 2f..30f, "mm", step = 0.5f) { set(plan.copy(depth = it.coerceIn(1f, 100f))) }
+    LabeledSlider("Gap", plan.gap, 0f..0.5f, "mm", step = 0.05f, format = { "%.2f".format(it) }) { set(plan.copy(gap = it.coerceIn(0f, 1f))) }
+    val spots = s.jointSpots?.takeIf { it.of == o.id && it.cut.axis == cut.axis }
+    val count = plan.own?.size ?: plan.count
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (count == 1) "1 connector" else "$count connectors", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        if (plan.own != null) TextButton(onClick = { set(plan.copy(own = null, count = plan.own.size.coerceIn(1, 12))) }) { Text("Place for me") }
+        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count - 1)) }, enabled = count > 1) { Icon(Icons.Outlined.Remove, "One connector less") }
+        Spacer(Modifier.width(8.dp))
+        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count + 1)) }, enabled = count < 12) { Icon(Icons.Filled.Add, "One connector more") }
+    }
+    if (spots != null) CutFace(spots) { u, v, reach -> s.tapJoint(u, v, reach) }
+    val bad = spots?.fits?.count { !it } ?: 0
+    val warn = when {
+        spots == null || spots.plan != plan || spots.cut != cut -> null
+        bad > 0 -> (if (bad == 1) "The connector in red doesn't" else "The $bad connectors in red don't") + " fit there. Tap to take away, or make them smaller."
+        plan.own == null && spots.at.isEmpty() -> "There is no room for connectors like this here. Make them smaller or less deep, or move the cut."
+        plan.own == null && spots.at.size < plan.count -> "There is only room for ${spots.at.size} like this."
+        else -> null
+    }
+    if (spots == null || spots.plan != plan || spots.cut != cut) Hint("Looking for solid places on the cut face…")
+    else if (warn != null) Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 6.dp))
+    else Hint("Tap the cut face to add a connector, or a connector to take it away.")
+    if (plan.kind == JointKind.Pegs && cut.axis != 2) Hint("These pegs stick out sideways. Turn that part before printing, or use dowels.")
+}
+
+/** The cut face seen square on, filling the width, with the connectors on it. [onTap] gets the place on the face and how far (mm) a finger reaches. */
+@Composable
+private fun CutFace(spots: JointSpots, onTap: (Float, Float, Float) -> Unit) {
+    // the way it is looked at: from above, from the right, or from the front, so that up on the plate is up here
+    val swap = spots.cut.axis == 1
+    val h = if (swap) 1 else 0
+    val box = remember(spots.face) {
+        val b = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+        for (ring in spots.face) for (i in 0 until ring.size / 2) {
+            val x = ring[i * 2 + h]; val y = ring[i * 2 + 1 - h]
+            b[0] = minOf(b[0], x); b[1] = minOf(b[1], y); b[2] = max(b[2], x); b[3] = max(b[3], y)
+        }
+        b
+    }
+    if (box[2] <= box[0] || box[3] <= box[1]) return
+    val face = MaterialTheme.colorScheme.secondaryContainer
+    val line = MaterialTheme.colorScheme.onSurfaceVariant
+    val good = MaterialTheme.colorScheme.primary
+    val bad = MaterialTheme.colorScheme.error
+    val now by rememberUpdatedState(spots)
+    val tap by rememberUpdatedState(onTap)
+    fun scale(w: Float, height: Float, pad: Float) = minOf((w - 2 * pad) / (box[2] - box[0]), (height - 2 * pad) / (box[3] - box[1]))
+    Canvas(
+        Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .semantics { contentDescription = "The cut face with ${spots.at.size} connectors" }
+            .pointerInput(box, swap) {
+                detectTapGestures { p ->
+                    val k = scale(size.width.toFloat(), size.height.toFloat(), 12.dp.toPx())
+                    val x = (p.x - size.width / 2f) / k + (box[0] + box[2]) / 2; val y = (size.height / 2f - p.y) / k + (box[1] + box[3]) / 2
+                    if (now.cut.axis == 1) tap(y, x, 16.dp.toPx() / k) else tap(x, y, 16.dp.toPx() / k)
+                }
+            }
+    ) {
+        val k = scale(size.width, size.height, 12.dp.toPx())
+        fun at(x: Float, y: Float) = Offset(size.width / 2 + (x - (box[0] + box[2]) / 2) * k, size.height / 2 - (y - (box[1] + box[3]) / 2) * k)
+        val path = Path().apply { fillType = PathFillType.EvenOdd }
+        for (ring in spots.face) {
+            for (i in 0 until ring.size / 2) at(ring[i * 2 + h], ring[i * 2 + 1 - h]).let { if (i == 0) path.moveTo(it.x, it.y) else path.lineTo(it.x, it.y) }
+            path.close()
+        }
+        drawPath(path, face); drawPath(path, line, style = Stroke(1.5.dp.toPx()))
+        spots.at.forEachIndexed { i, _ ->
+            val ring = spots.outline(i)
+            val peg = Path()
+            for (n in 0 until ring.size / 2) at(ring[n * 2 + h], ring[n * 2 + 1 - h]).let { if (n == 0) peg.moveTo(it.x, it.y) else peg.lineTo(it.x, it.y) }
+            peg.close()
+            val c = if (spots.fits.getOrElse(i) { true }) good else bad
+            drawPath(peg, c.copy(alpha = 0.55f)); drawPath(peg, c, style = Stroke(2.dp.toPx()))
+        }
     }
 }
 

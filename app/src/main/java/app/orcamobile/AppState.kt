@@ -46,6 +46,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.hypot
 import kotlin.math.max
 
 data class PrinterModel(val vendor: String, val model: String, val name: String, val nozzles: List<String>, val presets: List<String>)
@@ -192,6 +196,31 @@ enum class ShapeTab(val label: String) { Form("Form"), Size("Size"), Place("Plac
 /** A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object. */
 data class CutPlan(val axis: Int, val pos: Float)
 
+/** How the two pieces of a cut find each other: pegs on one and holes in the other, or holes in both and loose dowels. */
+enum class JointKind(val label: String, val id: String) { Pegs("Pegs", "plug"), Dowels("Dowels", "dowel") }
+enum class JointShape(val label: String, val id: String, val sides: Int) { Round("Round", "round", 48), Square("Square", "square", 4), Hexagon("Hexagon", "hexagon", 6) }
+
+/**
+ * The connectors asked for on a cut. [size] is their width across the flats, [depth] how far they go into a piece, [gap] the
+ * room on every side of them. [own]: where the person put them (u, v of the cut face), or null to have [count] placed.
+ */
+data class JointPlan(
+    val kind: JointKind, val size: Float, val depth: Float, val shape: JointShape = JointShape.Round, val taper: Boolean = false,
+    val gap: Float = 0.15f, val count: Int = 2, val own: List<Pair<Float, Float>>? = null,
+    /** Size and depth are the app's own first guess, which may be made smaller until there is room. */
+    val guess: Boolean = false,
+)
+
+/** What the engine found for a [plan] on a [cut]: where the connectors go, which of them fit there, and the outline of the cut face. */
+class JointSpots(val of: Long, val cut: CutPlan, val plan: JointPlan, val at: List<Pair<Float, Float>>, val fits: List<Boolean>, val face: List<FloatArray>) {
+    /** The outline of connector [i] on the cut face, as u, v pairs. */
+    fun outline(i: Int): FloatArray {
+        val n = plan.shape.sides
+        val r = plan.size / 2 / cos(PI / n)
+        return FloatArray(n * 2) { k -> val a = 2 * PI * (k / 2 + 0.5) / n; (if (k % 2 == 0) at[i].first + r * cos(a) else at[i].second + r * sin(a)).toFloat() }
+    }
+}
+
 /** What can be painted on a model, in the engine's order. */
 enum class PaintKind(val label: String) { Colour("Colour"), Supports("Supports"), Seam("Seam"), Fuzzy("Fuzzy skin") }
 enum class PaintTool(val label: String) { Brush("Brush"), Fill("Fill") }
@@ -310,6 +339,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var layFlatMode by mutableStateOf(false)
     /** The cut plane to show on the selected object while the cut tool is open. */
     var cutPlan by mutableStateOf<CutPlan?>(null)
+    var jointPlan by mutableStateOf<JointPlan?>(null)
+    var jointSpots by mutableStateOf<JointSpots?>(null)
     /** Where the sheet of the selected model's own settings opens: on the model, or straight at one of its parts, modifiers or ranges. */
     var ownStart by mutableStateOf<OwnTarget>(OwnTarget.Model)
         private set
@@ -1862,18 +1893,69 @@ class AppState(app: Application) : AndroidViewModel(app) {
         JSONObject(OrcaCore.layerProfile(configJson().put("objects", JSONArray().put(objectJson(o.copy(layers = recipe)))).toString()))
     }
 
+    private fun cutRequest(o: PlacedObject, c: CutPlan) = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick)
+        .put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } }).put("axis", c.axis).put("pos", (o.rb[c.axis] + c.pos).toDouble())
+
+    private fun jointJson(p: JointPlan, at: List<Pair<Float, Float>>?) = JSONObject().put("type", p.kind.id).put("shape", p.shape.id).put("taper", p.taper)
+        .put("size", p.size.toDouble()).put("depth", p.depth.toDouble()).put("gap", p.gap.toDouble()).apply {
+            if (at == null) put("count", p.count)
+            else put("points", JSONArray().also { a -> at.forEach { a.put(JSONArray().put(it.first.toDouble()).put(it.second.toDouble())) } })
+        }
+
+    private suspend fun askJoints(o: PlacedObject, cut: CutPlan, plan: JointPlan): JointSpots? {
+        val r = withContext(engine) { JSONObject(OrcaCore.cutJoints(cutRequest(o, cut).put("joints", jointJson(plan, plan.own)).toString())) }
+        if (!r.optBoolean("ok")) return null
+        fun numbers(a: JSONArray) = FloatArray(a.length()) { a.getDouble(it).toFloat() }
+        val at = r.getJSONArray("points"); val fits = r.getJSONArray("fits"); val face = r.getJSONArray("face")
+        return JointSpots(o.id, cut, plan, List(at.length()) { i -> numbers(at.getJSONArray(i)).let { it[0] to it[1] } },
+            List(fits.length()) { fits.getBoolean(it) }, List(face.length()) { numbers(face.getJSONArray(it)) })
+    }
+
+    /** Finds the places for the connectors of [plan] on [cut], for the 3D view to show. */
+    suspend fun findJoints(o: PlacedObject, cut: CutPlan, plan: JointPlan) {
+        try {
+            var p = plan; var r = askJoints(o, cut, p)
+            while (p.guess && r != null && r.at.size < p.count && (p.size > 2f || p.depth > 2f)) {
+                p = p.copy(size = max(2f, p.size - 1f), depth = max(2f, p.depth - 1f)); r = askJoints(o, cut, p)
+            }
+            // no size will do: the first guess says so as well as the smallest
+            if (p != plan && r != null && r.at.isEmpty()) { p = plan; r = askJoints(o, cut, p) }
+            if (jointPlan != plan) return
+            jointSpots = r; if (p != plan) jointPlan = p
+        } catch (e: org.json.JSONException) { jointSpots = null }
+    }
+
+    /** A tap on the cut face at [u], [v]: takes away the connector within [reach] mm of it, or puts one there if it fits. */
+    fun tapJoint(u: Float, v: Float, reach: Float) {
+        val spots = jointSpots ?: return
+        val o = selected?.takeIf { it.id == spots.of } ?: return
+        if (spots.plan != jointPlan || spots.cut != cutPlan) return   // still being worked out
+        val near = spots.at.minByOrNull { hypot(it.first - u, it.second - v) }
+        if (near != null && hypot(near.first - u, near.second - v) <= max(spots.plan.size / 2, reach)) {
+            jointPlan = spots.plan.copy(own = spots.at - near); return
+        }
+        val plan = spots.plan.copy(own = spots.at + (u to v))
+        viewModelScope.launch {
+            val r = askJoints(o, spots.cut, plan) ?: return@launch
+            if (jointPlan != spots.plan || cutPlan != spots.cut) return@launch
+            if (r.fits.last()) { jointSpots = r; jointPlan = plan }
+            else toast = "A connector doesn't fit there: it needs solid material all round it"
+        }
+    }
+
     /**
      * Cuts the selected object with a plane square to [axis] (0 = X, 1 = Y, 2 = Z), [pos] mm up from its low side.
-     * The low part stays where it is; the other one is put down beside it, on its cut face when [flip] is on.
+     * The low part stays where it is; the other one is put down beside it. The top part of a level cut
+     * stands on its cut face, or is turned over with [flip].
      */
-    fun cutSelected(axis: Int, pos: Float, keepLow: Boolean, keepHigh: Boolean, flip: Boolean) = viewModelScope.launch {
+    fun cutSelected(axis: Int, pos: Float, keepLow: Boolean, keepHigh: Boolean, flip: Boolean, joints: JointSpots? = null) = viewModelScope.launch {
         val o = selected ?: return@launch
         if (!keepLow && !keepHigh) { toast = "Keep at least one of the two parts"; return@launch }
         busy = "Cutting ${o.name}"
         try {
             val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
-            val req = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick).put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } })
-                .put("axis", axis).put("pos", (o.rb[axis] + pos).toDouble()).put("out", prefix)
+            val req = cutRequest(o, CutPlan(axis, pos)).put("out", prefix)
+            if (joints != null && joints.at.isNotEmpty()) req.put("joints", jointJson(joints.plan, joints.at))
             val r = withContext(engine) { JSONObject(OrcaCore.cutMesh(req.toString())) }
             if (!r.optBoolean("ok")) { toast = r.optString("error", "The cut didn't work"); return@launch }
             val sides = r.getJSONArray("parts")
@@ -1894,15 +1976,21 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     filament = o.filament, layers = o.layers, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
                     partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
                     settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) })
-                // the upper part of a level cut has nothing flat under it until it is turned over
+                // the upper part of a level cut stands on its cut face as it is
                 if (!low && axis == 2 && flip) n = n.withXf(Mat3.axisAngle(1f, 0f, 0f, 180f))
                 made.add(n)
             }
-            if (made.isEmpty()) { toast = "The cut didn't leave anything to keep"; return@launch }
+            val dowel = r.optString("dowel").takeIf { it.isNotEmpty() }?.let { File(it) }
+            if (made.isEmpty()) { dowel?.delete(); toast = "The cut didn't leave anything to keep"; return@launch }
+            val loose = dowel?.let { withContext(engine) { loadModel(listOf(it)) } }
             objects.removeAll { it.id == o.id }
             // the first part stays in place; a second one would sit on or against it, so it goes to the nearest free spot
             objects.add(made[0])
             if (made.size > 1) place(made[1], near = made[0])
+            if (loose != null) repeat(r.optInt("dowels")) {
+                place(PlacedObject(nextId++, "${o.name} dowel", listOf(dowel.absolutePath), -1, loose.mesh, 0f, 0f, filament = o.filament,
+                    parts = loose.parts.map { it.copy(name = "${o.name} dowel") }, settings = o.settings), near = made.last())
+            }
             // the sheet steps aside so the parts can be seen; the first one stays selected for whatever comes next
             selectedId = made[0].id; cutPlan = null; if (sheet == Sheet.Object) sheet = Sheet.None
             settleTower(); persistPlate(); plateDirty(); dropUnused(o.sources)

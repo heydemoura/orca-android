@@ -55,6 +55,8 @@
 #include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/calib.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Triangulation.hpp"
 
 using json = nlohmann::json;
 using namespace Slic3r;
@@ -3594,12 +3596,411 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_app_orcamobile_core_OrcaCore_plateP
     }
 }
 
+// ---------------------------------------------------------------- connectors on a cut
+//
+// Pegs on one cut face with holes for them in the other, or holes in both for dowels printed on their own. The desktop
+// adds them as solids and negative volumes that are resolved while slicing; here the cut face itself is made
+// again with the holes in it, so each piece stays one closed mesh that can be cut, split, saved and sliced like any
+// other. That is exact as long as a connector stands in solid material, which joint_fits checks.
+//
+// Everything below is in the turned frame of the cut: the plane is level at height z, positions are x, y on it.
+
+constexpr double JOINT_WALL = 0.8;    // what has to be left around a hole, and between two connectors
+constexpr double JOINT_FLOOR = 0.6;   // … and past its end
+constexpr double JOINT_GAP_END = 0.2; // a hole is this much deeper than its peg, so that the faces meet
+
+struct Joints {
+    bool dowel = false, taper = false;
+    int sides = 48;
+    double size = 5, depth = 5, gap = 0.15;   // width across the flats, how far it goes into a piece, room on every side
+    std::vector<Vec2d> at;
+
+    double corner() const { return 1. / std::cos(PI / sides); }
+    double peg() const { return size / 2 * corner(); }                 // to the corners
+    double hole() const { return (size / 2 + gap) * corner(); }
+    double hole_depth() const { return depth + JOINT_GAP_END; }
+    double apart() const { return 2 * hole() + JOINT_WALL; }
+    // how wide it still is `h` from the cut face, against its width on it
+    double narrowing(double h) const { return taper ? size / 2 * corner() * 0.5 * h / depth : 0.; }
+};
+
+static Joints read_joints(const json& j)
+{
+    Joints n;
+    n.dowel = j.value("type", std::string("plug")) == "dowel";
+    n.taper = !n.dowel && j.value("taper", false);
+    const std::string shape = j.value("shape", std::string("round"));
+    n.sides = shape == "square" ? 4 : shape == "hexagon" ? 6 : 48;
+    n.size = std::clamp(j.value("size", 5.), 1., 200.);
+    n.depth = std::clamp(j.value("depth", 5.), 0.5, 200.);
+    n.gap = std::clamp(j.value("gap", 0.15), 0., 2.);
+    if (j.contains("points") && j["points"].is_array())
+        for (auto& p : j["points"]) n.at.emplace_back(p.at(0).get<double>(), p.at(1).get<double>());
+    return n;
+}
+
+static std::vector<Vec2d> joint_ring(const Joints& j, const Vec2d& c, double r)
+{
+    std::vector<Vec2d> ring;
+    for (int i = 0; i < j.sides; ++i) {
+        const double a = 2 * PI * (i + 0.5) / j.sides;
+        ring.emplace_back(c.x() + r * std::cos(a), c.y() + r * std::sin(a));
+    }
+    return ring;
+}
+
+// The parts of a model in the turned frame, and their outlines just below and above the plane.
+struct CutParts {
+    std::vector<indexed_triangle_set> its;
+    std::vector<ExPolygons> below, above;
+    float z = 0;
+    void outline()
+    {
+        for (auto& m : its) {
+            auto s = slice_mesh_ex(m, {z - 0.01f, z + 0.01f});
+            below.push_back(std::move(s[0]));
+            above.push_back(std::move(s[1]));
+        }
+    }
+};
+
+static double to_outline(const ExPolygons& area, const Point& p)
+{
+    double best = std::numeric_limits<double>::max();
+    for (const ExPolygon& e : area)
+        for (const Line& l : to_lines(e)) best = std::min(best, l.distance_to(p));
+    return unscaled(best);
+}
+
+// The one part that has solid material around p on this side of the plane; -1 when there is none, or two overlap.
+static int part_around(const std::vector<ExPolygons>& side, const Vec2d& p, double r)
+{
+    const Point at = Point::new_scale(p.x(), p.y());
+    int found = -1;
+    for (size_t i = 0; i < side.size(); ++i) {
+        if (side[i].empty()) continue;
+        bool in = false;
+        for (const ExPolygon& e : side[i]) if (e.contains(at)) { in = true; break; }
+        if (in) { if (found >= 0) return -1; found = int(i); }
+        if (to_outline(side[i], at) < r) return -1;
+    }
+    return found;
+}
+
+// Whether any surface comes closer than r to the upright axis through c between the heights lo and hi.
+static bool surface_near(const indexed_triangle_set& its, const Vec2d& c, double r, double lo, double hi)
+{
+    for (const Vec3i32& t : its.indices) {
+        const Vec3f &a = its.vertices[t[0]], &b = its.vertices[t[1]], &d = its.vertices[t[2]];
+        if (std::min({a.z(), b.z(), d.z()}) > hi || std::max({a.z(), b.z(), d.z()}) < lo) continue;
+        if (std::min({a.x(), b.x(), d.x()}) > c.x() + r || std::max({a.x(), b.x(), d.x()}) < c.x() - r) continue;
+        if (std::min({a.y(), b.y(), d.y()}) > c.y() + r || std::max({a.y(), b.y(), d.y()}) < c.y() - r) continue;
+        // the triangle between the two heights, seen from above
+        std::vector<Vec3d> poly{a.cast<double>(), b.cast<double>(), d.cast<double>()};
+        for (int side = 0; side < 2 && !poly.empty(); ++side) {
+            const double h = side == 0 ? lo : hi, s = side == 0 ? 1. : -1.;
+            std::vector<Vec3d> cut;
+            for (size_t i = 0; i < poly.size(); ++i) {
+                const Vec3d &p = poly[i], &q = poly[(i + 1) % poly.size()];
+                const double dp = s * (p.z() - h), dq = s * (q.z() - h);
+                if (dp >= 0) cut.push_back(p);
+                if ((dp > 0 && dq < 0) || (dp < 0 && dq > 0)) cut.push_back(p + (q - p) * (dp / (dp - dq)));
+            }
+            poly = std::move(cut);
+        }
+        if (poly.empty()) continue;
+        bool left = false, right = false;
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const Vec2d p = poly[i].head<2>() - c, q = poly[(i + 1) % poly.size()].head<2>() - c, e = q - p;
+            const double l = e.squaredNorm();
+            const double t01 = l > 0 ? std::clamp(-p.dot(e) / l, 0., 1.) : 0.;
+            if ((p + e * t01).norm() < r) return true;
+            const double cross = p.x() * q.y() - p.y() * q.x();
+            if (cross > 0) left = true;
+            if (cross < 0) right = true;
+        }
+        if (left != right) return true;   // the axis goes through the middle of it
+    }
+    return false;
+}
+
+struct JointPlace { int below = -1, above = -1; };
+
+// Where a connector at p would stand, if there is solid material all round it: its hole may neither come out of the
+// model nor meet a cavity in it, however thin.
+static bool joint_fits(const CutParts& m, const Joints& j, const Vec2d& p, JointPlace* place = nullptr)
+{
+    const double r = j.hole() + JOINT_WALL, far = j.hole_depth() + JOINT_FLOOR;
+    JointPlace at{part_around(m.below, p, j.dowel ? r : j.peg() + 0.3), part_around(m.above, p, r)};
+    if (at.below < 0 || at.above < 0) return false;
+    for (const auto& its : m.its) {
+        if (surface_near(its, p, r, m.z + 0.02, m.z + far)) return false;
+        if (j.dowel && surface_near(its, p, r, m.z - far, m.z - 0.02)) return false;
+    }
+    if (place) *place = at;
+    return true;
+}
+
+// `count` places for connectors: as far from each other as the cut face lets them be, not right at its edge when there
+// is room, or a single one in its middle.
+static std::vector<Vec2d> suggest_joints(const CutParts& m, const Joints& j, size_t count)
+{
+    const double r = j.hole() + JOINT_WALL, far = j.hole_depth() + JOINT_FLOOR;
+    // where there is material at every depth the holes go to; what lies between those depths is checked for each place
+    auto solid = [&](const indexed_triangle_set& its, double from, double to) {
+        const int n = std::clamp(int(std::ceil(std::abs(to - from) / 0.8)), 1, 24);
+        std::vector<float> zs;
+        for (int i = 0; i <= (from == to ? 0 : n); ++i) zs.push_back(float(m.z + from + (to - from) * i / n));
+        std::sort(zs.begin(), zs.end());
+        std::vector<ExPolygons> s = slice_mesh_ex(its, zs);
+        ExPolygons all = std::move(s[0]);
+        for (size_t i = 1; i < s.size() && !all.empty(); ++i) all = intersection_ex(all, s[i]);
+        return all;
+    };
+    auto grown = [](ExPolygons a, double d) { return offset_ex(a, float(scale_(d))); };
+    ExPolygons low, high;
+    for (const auto& its : m.its) {
+        append(low, grown(j.dowel ? solid(its, -0.01, -far) : solid(its, -0.01, -0.01), -(j.dowel ? r : j.peg() + 0.3)));
+        append(high, grown(solid(its, 0.01, far), -r));
+    }
+    const ExPolygons room = intersection_ex(union_ex(low), union_ex(high));
+    if (room.empty() || count == 0) return {};
+
+    double full = 0;
+    for (const auto& e : room) full += e.area();
+    ExPolygons area = room;
+    for (double inset : {2 * j.size, j.size, j.size / 2}) {
+        ExPolygons in = grown(room, -inset);
+        double a = 0;
+        for (const auto& e : in) a += e.area();
+        if (a > 0.3 * full) { area = std::move(in); break; }
+    }
+
+    auto choose = [&](const ExPolygons& area) {
+        const BoundingBox bb = get_extents(area);
+        const Point mid = bb.center();
+        const double step = std::max<double>(std::max(bb.size().x(), bb.size().y()) / 60., scale_(0.05));
+        std::vector<Point> spots;
+        const int nx = int(bb.size().x() / 2 / step), ny = int(bb.size().y() / 2 / step);
+        for (int iy = -ny; iy <= ny; ++iy)
+            for (int ix = -nx; ix <= nx; ++ix) {
+                const Point p(mid.x() + coord_t(ix * step), mid.y() + coord_t(iy * step));
+                for (const ExPolygon& e : area) if (e.contains(p)) { spots.push_back(p); break; }
+            }
+        // a strip thinner than the grid still has its corners
+        for (const ExPolygon& e : area) for (const Point& p : e.contour.points) if (spots.size() < 6000) spots.push_back(p);
+
+        std::vector<Vec2d> found;
+        int tries = 0;
+        std::vector<double> clear(spots.size(), std::numeric_limits<double>::max());   // to the nearest one chosen
+        for (size_t i = 0; i < spots.size(); ++i) {
+            const double d = unscaled((spots[i] - mid).cast<double>().norm());
+            // the first of several stands far out, a single one as close to the middle as it can
+            clear[i] = count == 1 ? 1e6 - d : 1e6 + d;
+        }
+        while (found.size() < count && tries++ < 150) {
+            const auto best = std::max_element(clear.begin(), clear.end());
+            if (best == clear.end() || *best < j.apart()) break;
+            const Vec2d p = unscaled(spots[best - clear.begin()]);
+            if (!joint_fits(m, j, p)) { *best = -1; continue; }
+            found.push_back(p);
+            for (size_t i = 0; i < spots.size(); ++i) if (clear[i] >= 0) clear[i] = std::min(clear[i], (unscaled(spots[i]) - p).norm());
+        }
+        return found;
+    };
+    std::vector<Vec2d> found = choose(area);
+    // well inside the face there isn't room for all of them: use it up to the edge
+    if (found.size() < count) { std::vector<Vec2d> more = choose(room); if (more.size() > found.size()) found = std::move(more); }
+    return found;
+}
+
+// Gives the piece below the plane its pegs (up) or holes (down): the cut face is taken off and made again with
+// their outlines in it. False when the face can't be made again.
+static bool add_joints(indexed_triangle_set& its, float z, const Joints& j, const std::vector<Vec2d>& at, bool peg)
+{
+    if (at.empty()) return true;
+    its_merge_vertices(its);
+    auto on = [&](int v) { return std::abs(its.vertices[v].z() - z) < 1e-4f; };
+    std::vector<Vec3i32> rest;
+    std::map<std::pair<int, int>, int> edges;   // each edge of the face, less the ones two of its triangles share
+    double before = 0;
+    std::map<std::pair<coord_t, coord_t>, int> known;
+    std::vector<int> same(its.vertices.size());
+    for (size_t i = 0; i < same.size(); ++i) {
+        same[i] = int(i);
+        if (!on(int(i))) continue;
+        const Point p = Point::new_scale(its.vertices[i].x(), its.vertices[i].y());
+        same[i] = known.emplace(std::make_pair(p.x(), p.y()), int(i)).first->second;
+    }
+    for (Vec3i32 t : its.indices) {
+        for (int k = 0; k < 3; ++k) t[k] = same[t[k]];
+        if (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) continue;
+        bool face = on(t[0]) && on(t[1]) && on(t[2]);
+        if (face) {
+            const Vec2d a = its.vertices[t[0]].head<2>().cast<double>(), b = its.vertices[t[1]].head<2>().cast<double>(), c = its.vertices[t[2]].head<2>().cast<double>();
+            const double s = ((b - a).x() * (c - a).y() - (b - a).y() * (c - a).x()) / 2;
+            face = s > 0;
+            if (face) before += s;
+        }
+        if (!face) { rest.push_back(t); continue; }
+        for (int k = 0; k < 3; ++k) {
+            const int a = t[k], b = t[(k + 1) % 3];
+            auto back = edges.find({b, a});
+            if (back != edges.end()) { if (--back->second == 0) edges.erase(back); }
+            else ++edges[{a, b}];
+        }
+    }
+    if (edges.empty()) return false;
+
+    Points points;
+    std::vector<int> vertex;          // of the mesh, by point of the face
+    std::map<int, uint32_t> index;    // … and the other way round
+    auto point_of = [&](int v) {
+        auto [it, fresh] = index.emplace(v, uint32_t(points.size()));
+        if (fresh) { points.push_back(Point::new_scale(its.vertices[v].x(), its.vertices[v].y())); vertex.push_back(v); }
+        return it->second;
+    };
+    Triangulation::HalfEdges outline;
+    for (auto& [e, n] : edges) outline.emplace_back(point_of(e.first), point_of(e.second));
+
+    const double r = peg ? j.peg() : j.hole(), depth = peg ? j.depth : j.hole_depth();
+    const double tip = std::max(0.2, r - j.narrowing(depth));
+    double taken = 0;
+    for (const Vec2d& c : at) {
+        const std::vector<Vec2d> mouth = joint_ring(j, c, r), end = joint_ring(j, c, tip);
+        const int n = int(mouth.size()), base = int(its.vertices.size());
+        const float ze = float(z + (peg ? depth : -depth));
+        for (const Vec2d& p : mouth) its.vertices.emplace_back(float(p.x()), float(p.y()), z);
+        for (const Vec2d& p : end) its.vertices.emplace_back(float(p.x()), float(p.y()), ze);
+        its.vertices.emplace_back(float(c.x()), float(c.y()), ze);
+        for (int i = 0; i < n; ++i) {
+            const int k = (i + 1) % n, a = base + i, b = base + k;
+            outline.emplace_back(point_of(b), point_of(a));   // the face lies outside of it
+            rest.emplace_back(a, b, b + n);
+            rest.emplace_back(a, b + n, a + n);
+            rest.emplace_back(base + 2 * n, a + n, b + n);
+            taken += (mouth[i] - c).x() * (mouth[k] - c).y() / 2 - (mouth[i] - c).y() * (mouth[k] - c).x() / 2;
+        }
+    }
+    std::sort(outline.begin(), outline.end());
+    double after = 0;
+    for (const Vec3i32& t : Triangulation::triangulate(points, outline)) {
+        for (int k = 0; k < 3; ++k) if (t[k] < 0 || size_t(t[k]) >= vertex.size()) return false;
+        const Vec2d a = unscaled(points[t[0]]), b = unscaled(points[t[1]]), c = unscaled(points[t[2]]);
+        after += ((b - a).x() * (c - a).y() - (b - a).y() * (c - a).x()) / 2;
+        rest.emplace_back(vertex[t[0]], vertex[t[1]], vertex[t[2]]);
+    }
+    if (std::abs(before - taken - after) > 1e-3 * before + 1e-3) {
+        LOGE("add_joints: the face was %.4f mm2, less %.4f, and came out as %.4f", before, taken, after);
+        return false;
+    }
+    its.indices = std::move(rest);
+    return true;
+}
+
+static void flip_over(indexed_triangle_set& its, float z)
+{
+    for (Vec3f& v : its.vertices) v.z() = 2 * z - v.z();
+    for (Vec3i32& t : its.indices) std::swap(t[1], t[2]);
+}
+
+// A dowel on its own, standing on the plate.
+static indexed_triangle_set make_dowel(const Joints& j)
+{
+    indexed_triangle_set its;
+    const std::vector<Vec2d> ring = joint_ring(j, Vec2d::Zero(), j.peg());
+    const int n = int(ring.size());
+    for (float h : {0.f, float(2 * j.depth)}) for (const Vec2d& p : ring) its.vertices.emplace_back(float(p.x()), float(p.y()), h);
+    its.vertices.emplace_back(0.f, 0.f, 0.f);
+    its.vertices.emplace_back(0.f, 0.f, float(2 * j.depth));
+    for (int i = 0; i < n; ++i) {
+        const int k = (i + 1) % n;
+        its.indices.emplace_back(i, k, k + n);
+        its.indices.emplace_back(i, k + n, i + n);
+        its.indices.emplace_back(2 * n + 1, i + n, k + n);
+        its.indices.emplace_back(2 * n, k, i);
+    }
+    return its;
+}
+
+// A turn that brings the cut axis onto Z, where the engine cuts.
+static Matrix3d cut_turn(int axis)
+{
+    Matrix3d turn = Matrix3d::Identity();
+    if (axis == 0) turn << 0, 1, 0,  0, 0, 1,  1, 0, 0;
+    if (axis == 1) turn << 0, 0, 1,  1, 0, 0,  0, 1, 0;
+    return turn;
+}
+
+static CutParts cut_parts(const ModelObject* mo, const Matrix3d& m, float z)
+{
+    CutParts parts;
+    parts.z = z;
+    for (const ModelVolume* v : mo->volumes) {
+        if (!v->is_model_part()) continue;
+        TriangleMesh mesh = v->mesh();
+        mesh.transform(v->get_matrix());
+        mesh.transform(m, m.determinant() < 0);
+        parts.its.push_back(std::move(mesh.its));
+    }
+    return parts;
+}
+
+// Where connectors can go on a cut, before it is made. Request: that of cutMesh without `out`, with
+// joints:{type:"plug"|"dowel", shape:"round"|"square"|"hexagon", taper, size, depth, gap, count | points:[[u,v]…]}.
+// u, v are the two axes after the cut axis (cut across Z: x, y; across X: y, z; across Y: z, x), from the model centre.
+// Answer: {points:[[u,v]…], fits:[bool…], face:[[u,v,u,v…]…]}: the places suggested for `count` of them, or whether
+// each of `points` will do, and the outline of the cut face.
+FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        json req = json::parse(jstr(env, jreq));
+        const int axis = std::clamp(req.value("axis", 2), 0, 2);
+        const Matrix3d m = cut_turn(axis) * read_xf(req);
+        // the same model is asked about again with every move of a slider
+        static CutParts last;
+        static std::string last_key;
+        json key = {{"m", req.contains("paths") ? req["paths"] : req["path"]}, {"o", req.value("object", -1)}, {"xf", req.at("xf")}, {"axis", axis}};
+        if (key.dump() != last_key) {
+            Model model;
+            FileCache files;
+            last = cut_parts(load_merged(model, sources_of(req), req.value("object", -1), files), m, 0);
+            last_key = key.dump();
+        }
+        last.z = (float)req.at("pos").get<double>();
+        last.below.clear(); last.above.clear();
+        last.outline();
+        Joints j = read_joints(req.at("joints"));
+        if (req["joints"].contains("count")) j.at = suggest_joints(last, j, std::min<size_t>(req["joints"]["count"].get<size_t>(), 32));
+        json points = json::array(), fits = json::array(), face = json::array();
+        for (size_t i = 0; i < j.at.size(); ++i) {
+            bool ok = joint_fits(last, j, j.at[i]);
+            for (size_t k = 0; k < i && ok; ++k) ok = (j.at[k] - j.at[i]).norm() > j.apart() - 1e-3;
+            points.push_back({j.at[i].x(), j.at[i].y()});
+            fits.push_back(ok);
+        }
+        ExPolygons all;
+        for (const auto& e : last.above) append(all, e);
+        for (const ExPolygon& e : expolygons_simplify(union_ex(all), scale_(0.03)))
+            for (const Polygon& p : to_polygons(e)) {
+                json ring = json::array();
+                for (const Point& q : p.points) { ring.push_back(unscaled(q.x())); ring.push_back(unscaled(q.y())); }
+                face.push_back(ring);
+            }
+        return out(env, json{{"ok", true}, {"points", points}, {"fits", fits}, {"face", face}});
+    } catch (const std::exception& e) {
+        LOGE("cutJoints: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
 // Cut an object with a plane square to one axis. `pos` is measured along that axis in the object's
 // own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
 // own, so the two sides keep their parts (and with them their filaments); each piece is written as
 // an STL with the transform baked in, all in one frame. Colours painted on the model don't survive.
-// Request: {path | paths[], object?, xf[9], axis 0..2, pos, out:"<path prefix>"}
-// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}]}
+// Request: {path | paths[], object?, xf[9], axis 0..2, pos, out:"<path prefix>", joints?: as for cutJoints, with points}
+// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}], dowel?, dowels?}:
+// the file of one dowel and how many of them the holes take.
 FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::vector<std::string> written;
@@ -3610,10 +4011,7 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         ModelObject* mo = load_merged(model, sources_of(req), req.value("object", -1), files);
         const Matrix3d xf = read_xf(req);
         const int axis = std::clamp(req.value("axis", 2), 0, 2);
-        // A turn that brings the cut axis onto Z, where the engine cuts.
-        Matrix3d turn = Matrix3d::Identity();
-        if (axis == 0) turn << 0, 1, 0,  0, 0, 1,  1, 0, 0;
-        if (axis == 1) turn << 0, 0, 1,  1, 0, 0,  0, 1, 0;
+        const Matrix3d turn = cut_turn(axis);
         const Matrix3d back = turn.transpose();
         const float z = (float)req.at("pos").get<double>();
         const std::string prefix = req.at("out").get<std::string>();
@@ -3637,17 +4035,34 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
             sides[side].bb.merge(bb);
             sides[side].triangles += piece.its.indices.size();
         };
-        int part = 0;
-        for (ModelVolume* v : mo->volumes) {
-            if (!v->is_model_part()) continue;
-            TriangleMesh mesh = v->mesh();
-            mesh.transform(v->get_matrix());
-            mesh.transform(Matrix3d(turn * xf), xf.determinant() < 0);
+        CutParts whole = cut_parts(mo, turn * xf, z);
+        // the connectors each part gets on either side of the cut
+        Joints joints;
+        std::vector<std::vector<Vec2d>> low(whole.its.size()), high(whole.its.size());
+        if (req.contains("joints") && req["joints"].is_object()) {
+            joints = read_joints(req["joints"]);
+            whole.outline();
+            for (size_t i = 0; i < joints.at.size(); ++i) {
+                JointPlace at;
+                bool ok = joint_fits(whole, joints, joints.at[i], &at);
+                for (size_t k = 0; k < i && ok; ++k) ok = (joints.at[k] - joints.at[i]).norm() > joints.apart() - 1e-3;
+                if (!ok) return out(env, err("A connector doesn't fit where it was put"));
+                low[at.below].push_back(joints.at[i]);
+                high[at.above].push_back(joints.at[i]);
+            }
+        }
+        for (size_t part = 0; part < whole.its.size(); ++part) {
             indexed_triangle_set upper, lower;
-            cut_mesh(mesh.its, z, &upper, &lower, true);
-            emit(lower, 0, part);
-            emit(upper, 1, part);
-            ++part;
+            cut_mesh(whole.its[part], z, &upper, &lower, true);
+            bool ok = add_joints(lower, z, joints, low[part], !joints.dowel);
+            if (ok && !high[part].empty()) {
+                flip_over(upper, z);
+                ok = add_joints(upper, z, joints, high[part], false);
+                flip_over(upper, z);
+            }
+            if (!ok) throw Slic3r::RuntimeError("This cut face is too damaged for connectors. The cut works without them.");
+            emit(lower, 0, int(part));
+            emit(upper, 1, int(part));
         }
         if (sides[0].paths.empty() || sides[1].paths.empty()) {
             for (auto& path : written) fs::remove(path);
@@ -3660,7 +4075,14 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
                              {"cx", c.x()}, {"cy", c.y()}, {"cz", c.z()}, {"sx", sz.x()}, {"sy", sz.y()}, {"sz", sz.z()},
                              {"triangles", sides[i].triangles}});
         }
-        return out(env, json{{"ok", true}, {"parts", parts}});
+        json answer = {{"ok", true}, {"parts", parts}};
+        if (joints.dowel && !joints.at.empty()) {
+            const std::string path = prefix + "_dowel.stl";
+            if (!its_write_stl_binary(path.c_str(), "dowel", make_dowel(joints))) throw Slic3r::RuntimeError("Couldn't write " + path);
+            answer["dowel"] = path;
+            answer["dowels"] = joints.at.size();
+        }
+        return out(env, answer);
     } catch (const std::exception& e) {
         LOGE("cutMesh: %s", e.what());
         boost::system::error_code ec;

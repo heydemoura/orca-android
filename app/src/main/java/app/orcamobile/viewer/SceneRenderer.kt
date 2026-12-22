@@ -66,6 +66,8 @@ class SceneGhost(val id: Long, val vertexData: FloatArray, val model: FloatArray
 class SceneTower(val box: FloatArray, val brim: Float, val selected: Boolean)
 
 /** Growable pos+colour vertex list for the few lines and faces drawn on top of the plate. */
+class SceneMark(val points: FloatArray, val color: FloatArray, val filled: Boolean)
+
 private class Verts {
     var a = FloatArray(1536); var n = 0
     fun put(x: Float, y: Float, z: Float, c: FloatArray, shade: Float = 1f) {
@@ -174,6 +176,8 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
     @Volatile var tower: SceneTower? = null
     /** Four corners (x, y, z each, going round) of the cut plane to show on the plate, or null. */
     @Volatile var cutPlane: FloatArray? = null
+    /** Closed outlines drawn over everything, also what is inside a model: the cut face and the connectors on it. */
+    @Volatile var marks: List<SceneMark> = emptyList()
     @Volatile var toolpaths: Toolpaths? = null
     /** Colour the print by the filament that printed each line instead of by line type. */
     @Volatile var colorByTool = false
@@ -580,6 +584,25 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
             for (i in intArrayOf(0, 1, 2, 0, 2, 3)) faces.put(q[i * 3], q[i * 3 + 1], q[i * 3 + 2], accent)
             for (i in 0..3) { val j = (i + 1) % 4; edges.line(q[i * 3], q[i * 3 + 1], q[i * 3 + 2], q[j * 3], q[j * 3 + 1], q[j * 3 + 2], accent) }
         }
+        drawLayer(false)
+        val marks = marks
+        if (marks.isEmpty()) return
+        faces.clear(); edges.clear()
+        for (m in marks) {
+            val p = m.points; val n = p.size / 3
+            for (i in 0 until n) {
+                val j = (i + 1) % n
+                edges.line(p[i * 3], p[i * 3 + 1], p[i * 3 + 2], p[j * 3], p[j * 3 + 1], p[j * 3 + 2], m.color)
+                if (m.filled && i in 1 until n - 1) for (k in intArrayOf(0, i, j)) faces.put(p[k * 3], p[k * 3 + 1], p[k * 3 + 2], m.color)
+            }
+        }
+        glDisable(GL_DEPTH_TEST)
+        drawLayer(true)
+        glEnable(GL_DEPTH_TEST)
+    }
+
+    /** Draws what is in [faces] and [edges]: the faces see-through, the edges solid. */
+    private fun drawLayer(strong: Boolean) {
         if (faces.n == 0 && edges.n == 0) return
         glUseProgram(lineProg)
         glUniformMatrix4fv(glGetUniformLocation(lineProg, "uMvp"), 1, false, vp, 0)
@@ -599,7 +622,7 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         if (faces.n > 0) {
             // see-through, and not written to the depth buffer, so what is behind still shows
             upload(faces)
-            glUniform1f(glGetUniformLocation(lineProg, "uAlpha"), 0.3f)
+            glUniform1f(glGetUniformLocation(lineProg, "uAlpha"), if (strong) 0.65f else 0.3f)
             glDepthMask(false)
             glDrawArrays(GL_TRIANGLES, 0, faces.n / 6)
             glDepthMask(true)
@@ -607,7 +630,7 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         if (edges.n > 0) {
             upload(edges)
             glUniform1f(glGetUniformLocation(lineProg, "uAlpha"), 1f)
-            glLineWidth(2f)
+            glLineWidth(if (strong) 3f else 2f)
             glDrawArrays(GL_LINES, 0, edges.n / 6)
             glLineWidth(1f)
         }

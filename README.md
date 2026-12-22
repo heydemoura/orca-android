@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.14.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.15.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,8 +51,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* A few desktop tools (connectors on cuts, text and SVG, hand-edited layer
-  heights). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (text and SVG, hand-edited layer heights, cuts at an
+  angle). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -64,6 +64,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   square to X, Y or Z (keep either or both halves), duplicate, arrange. Auto-orient is Orca's own, except that
   faces hidden between the parts of one model are left out, so a part resting on another is not taken for an
   overhang (`outer_mesh` in `native/jni/orcacore.cpp`).
+* **Connectors on a cut**: pegs on one piece with holes in the other (round, square or hexagonal, straight or
+  tapered), or holes in both and dowels put on the plate as models of their own. Size, depth and the gap around them
+  can be set. The app places them, or you tap them on and off a drawing of the cut face. One is only accepted where
+  there is solid material all round it, so a hole never comes out of the side or into a cavity. The cut face is made
+  again with the holes in it, so every piece stays one closed mesh (`cutJoints`, `add_joints`).
 * **STEP files**: read by the desktop's own reader and meshed once, when they come in, with the desktop's default
   fineness (0.003 mm); each solid is a part. A file that would come to more than 1.5 million triangles is meshed
   more coarsely until it doesn't (`importStep`).
@@ -300,7 +305,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 * Painting: the desktop's height-range and gap-fill tools, its flat circle brush (the brush here is its sphere,
   which follows the surface round an edge), and painting inside a model through a section cut.
 * Editing the variable layer height by hand (only the adaptive recipe).
-* Cut: connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted.
+* Cut: snap connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
   (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view, text and SVG tools.
@@ -382,7 +387,11 @@ up in its serial log. PrusaLink and Duet (on its own and with a Raspberry Pi) we
 their published specifications, not against real ones. For each, a print was started from the app, and the notification that it
 ended came with the app closed.
 STEP files were checked with four from Orca's own sources (a bracket, an assembly of three solids, a cone, a surface
-model) and a broken one, one of them sliced to G-code; none of them is a large assembly. Taking apart was checked with a box, its lid and two pins
+model) and a broken one, one of them sliced to G-code; none of them is a large assembly. Connectors were checked by cutting
+eight models (blocks turned, stretched and mirrored, a twisted vase, a tube, two parts in one model, blocks with a hidden cavity, a
+ball of 357,000 triangles) across X, Y and Z: every piece closed, the volumes of pegs and holes within 2 % of what
+was asked for, and places too near a side, a cavity or each other refused. No connector has been printed, so the gap
+that fits best is not known yet: 0.15 mm on every side is a guess to start from. Taking apart was checked with a box, its lid and two pins
 in one file, turned by 45°. Slicing all plates: three plates, one of them refused, one cancelled midway, and a change
 to one plate leaving the others sliced.
 Long jobs were checked on the VM with the app sent to the background: the service, its wake lock and the
