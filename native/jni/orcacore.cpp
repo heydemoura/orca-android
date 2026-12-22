@@ -698,6 +698,7 @@ struct FileFacts {
     int   filament = 0;             // the filament number the file gives the object, 0 = none
     Vec3d origin = Vec3d::Zero();   // where its centre sits in the file's own coordinates
     int   plate = -1;               // which of the file's plates it stands on, -1 = the file doesn't say
+    std::vector<double> layers;   // layer heights drawn by hand: z, height, going up
 };
 
 // ---------------------------------------------------------------- settings of a model's own
@@ -804,6 +805,8 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
         int object_filament = 0;
         if (const ConfigOption* e = src->config.option("extruder")) object_filament = e->getInt();
         if (facts && facts->filament == 0) facts->filament = object_filament;
+        // layer heights drawn on the desktop belong to that one model, from its foot to its top
+        if (facts && sources.size() == 1) facts->layers = src->layer_height_profile.get();
         // several objects made one: a setting two of them have is the first one's, as when the desktop merges objects
         keep_own_settings(mo->config, src->config, ssModel);
         if (mo->layer_config_ranges.empty())
@@ -1039,13 +1042,57 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
     return mo;
 }
 
-// Variable layer height from the recipe {quality 0..1, smooth, radius, keepMin}: the desktop's
-// "Adaptive" and "Smooth" buttons, in that order.
+// Layer heights drawn by hand, [z, height, z, height…] going up, made to fit the model as it stands now. It was drawn
+// on the model at some height; one resized since then takes it along, stretched. Orca drops a profile without a word
+// when it doesn't end at the very top of the model or start with the very height of the first layer, so both are
+// written here and never taken from the drawing. Empty when there is nothing usable in it.
+std::vector<double> hand_profile(const SlicingParameters& sp, const json& drawn)
+{
+    std::vector<double> in;
+    if (drawn.is_array())
+        for (size_t i = 0; i + 1 < drawn.size(); i += 2) {
+            const double z = drawn[i].get<double>(), h = drawn[i + 1].get<double>();
+            if (!std::isfinite(z) || !std::isfinite(h) || h <= 0. || z < 0. || (!in.empty() && z < in[in.size() - 2])) return {};
+            in.push_back(z); in.push_back(h);
+        }
+    const double top = sp.object_print_z_uncompensated_height();
+    if (in.size() < 4 || in[in.size() - 2] < EPSILON || top < EPSILON) return {};
+    const double stretch = top / in[in.size() - 2];
+    auto within = [&](double h) { return std::clamp(h, sp.min_layer_height, sp.max_layer_height); };
+
+    const double first = sp.first_object_layer_height;
+    const double from = sp.first_object_layer_height_fixed() ? std::min(first, top) : 0.;
+    std::vector<double> out{0., first};
+    if (from > 0.) { out.push_back(from); out.push_back(first); }
+    // what the drawing says right above the first layer; at a step the upper side of it counts
+    double above = in[1];
+    for (size_t i = 0; i + 3 < in.size(); i += 2) {
+        const double z1 = in[i] * stretch, z2 = in[i + 2] * stretch;
+        if (z1 > from + EPSILON) break;
+        above = z2 > z1 + EPSILON ? lerp(in[i + 1], in[i + 3], std::clamp((from - z1) / (z2 - z1), 0., 1.)) : in[i + 3];
+    }
+    if (from < top - EPSILON) { out.push_back(from); out.push_back(within(above)); }
+    for (size_t i = 0; i < in.size(); i += 2) {
+        const double z = in[i] * stretch;
+        if (z <= from + EPSILON || z >= top - EPSILON) continue;
+        out.push_back(z); out.push_back(within(in[i + 1]));
+    }
+    out.push_back(top); out.push_back(within(in.back()));
+    return out;
+}
+
+// Variable layer height: drawn by hand ({byHand: true, hand: [z, height…]}), or from the recipe {quality 0..1, smooth,
+// radius, keepMin}: the desktop's "Adaptive" and "Smooth" buttons, in that order.
 std::vector<double> variable_profile(const DynamicPrintConfig& config, const ModelObject& mo, const Vec3d& shrink, const json& spec,
                                      SlicingParameters* params_out = nullptr)
 {
     SlicingParameters sp = PrintObject::slicing_parameters(config, mo, 0.f, shrink);
     if (params_out) *params_out = sp;
+    if (spec.value("byHand", false)) {
+        std::vector<double> drawn = hand_profile(sp, spec.value("hand", json::array()));
+        // nothing drawn yet: even layers, as a place to start drawing from
+        return drawn.empty() ? layer_height_profile_from_ranges(sp, mo.layer_config_ranges) : drawn;
+    }
     const float quality = std::clamp(spec.value("quality", 0.5f), 0.f, 1.f);
     std::vector<double> profile = layer_height_profile_adaptive(sp, mo, quality);
     if (spec.value("smooth", true)) {
@@ -3359,8 +3406,8 @@ FN(layerProfile)(JNIEnv* env, jobject, jstring jreq)
         const size_t count = generate_object_layers(sp, profile, precise).size() / 2;
         const size_t plain = generate_object_layers(sp, layer_height_profile_from_ranges(sp, {}), precise).size() / 2;
         return out(env, json{{"ok", true}, {"profile", profile}, {"layers", count}, {"plainLayers", plain},
-                             {"minHeight", sp.min_layer_height}, {"maxHeight", sp.max_layer_height}, {"layerHeight", sp.layer_height},
-                             {"height", sp.object_print_z_height()}});
+                             {"firstHeight", sp.first_object_layer_height_fixed() ? sp.first_object_layer_height : 0.}, {"minHeight", sp.min_layer_height}, {"maxHeight", sp.max_layer_height}, {"layerHeight", sp.layer_height},
+                             {"height", sp.object_print_z_uncompensated_height()}});
     } catch (const std::exception& e) {
         LOGE("layerProfile: %s", e.what());
         return out(env, err(e.what()));
@@ -4300,7 +4347,8 @@ FN(importStep)(JNIEnv* env, jobject, jstring jreq)
 // {name, parts:[{name, triangles, filament, settings:{}}], runs:[part, paint, count, …], paints:[k…], filament,
 //  origin:[x,y,z], plate: which of its file's plates it stands on (-1: not said),
 //  supports, seam, fuzzy: whether any of that is painted on it,
-//  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}]}.
+//  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}],
+//  layers:[z, height…]: layer heights drawn by hand on the desktop, empty for none}.
 // The triangles of the printable parts come first, in runs that share a part and a painted colour
 // (paint 0 = not painted, k = painted with the file's filament k); a painted part comes as the finer
 // triangles the painting was stored in. After them come those of the volumes that aren't printed
@@ -4363,7 +4411,7 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
     const json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
                        {"origin", {facts.origin.x(), facts.origin.y(), facts.origin.z()}}, {"plate", facts.plate},
                        {"supports", marked[pkSupport]}, {"seam", marked[pkSeam]}, {"fuzzy", marked[pkFuzzy]},
-                       {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}};
+                       {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}, {"layers", facts.layers}};
     jfloatArray tri = env->NewFloatArray((jsize)soup.size());
     if (!tri) return false;
     env->SetFloatArrayRegion(tri, 0, (jsize)soup.size(), soup.data());
@@ -4373,8 +4421,8 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
     return true;
 }
 
-// A layer-height profile edited by hand on the desktop is the one thing a file says about its models
-// that isn't taken up: how many of them have one.
+// How many models of a file have layer heights drawn by hand. They come with each model (see describe_object), but
+// not when several models are read as one.
 int hand_made_profiles(const Model& model)
 {
     int profiles = 0;
@@ -4400,7 +4448,7 @@ FN(ownKeys)(JNIEnv* env, jobject)
 // Returns [String facts, float[] triangles, String info, (triangles, info)…], one pair per model
 // (see describe_object), with facts = {objects: how many the first file holds, colours:["#RRGGBB"…]:
 // the filament colours the project was saved with, profiles: how many of its models have a
-// layer-height profile made by hand, which isn't taken up, plates:[name…]: the plates of a project
+// layer-height profile made by hand, plates:[name…]: the plates of a project
 // that has several}. Null when nothing could be read.
 extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_loadModels(JNIEnv* env, jobject, jstring jpaths, jint pick)
 {

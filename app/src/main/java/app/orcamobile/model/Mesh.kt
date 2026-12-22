@@ -299,9 +299,14 @@ object Mat3 {
 
 /**
  * Variable layer height for one object, as the recipe that makes it: Orca's adaptive layers at [quality]
- * (0 = finest, 1 = fastest), then smoothed over [radius] steps when [smooth] is on.
+ * (0 = finest, 1 = fastest), then smoothed over [radius] steps when [smooth] is on. With [byHand] it is what was drawn
+ * instead: [hand] as [z, layer height…] (see [LayerCurve]), stretched along when the model changes its height. The drawing
+ * is kept when the recipe is used again.
  */
-data class LayerRecipe(val quality: Float = 0.5f, val smooth: Boolean = true, val radius: Int = 5, val keepMin: Boolean = false)
+data class LayerRecipe(val quality: Float = 0.5f, val smooth: Boolean = true, val radius: Int = 5, val keepMin: Boolean = false, val byHand: Boolean = false, val hand: FloatArray? = null) {
+    /** For the pieces of a model, which a drawing from its foot to its top doesn't fit. */
+    val ofPieces: LayerRecipe? get() = if (byHand) null else copy(hand = null)
+}
 
 /** A printable part of a model: what its file calls it, and the filament number the file gives it (0 = none). */
 data class ModelPart(val name: String, val triangles: Int, val fileSlot: Int = 0)

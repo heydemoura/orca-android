@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.16.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.17.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* A few desktop tools (hand-edited layer heights, cuts at an angle). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (cuts at an angle, painting by height range). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -96,8 +96,12 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   (shared nozzle, manual filament change, change G-code and times), and the desktop preference that lets
   filaments with unlike temperatures print together.
 * **Supports** and **fuzzy skin** have pages of their own that show the rows the desktop tabs would show for the
-  current choices. **Variable layer height** is per model (Layers tool): Orca's adaptive layers with a quality
-  slider and smoothing, drawn as a graph.
+  current choices. **Variable layer height** is per model (Layers tool): either from
+  the shape (Orca's adaptive layers with a quality slider and smoothing, drawn as a graph) or **by hand**: drag on
+  the graph, up for thicker layers and down for finer ones, or type a height, a layer height and how far the change
+  reaches. The height you are at shows as a plane on the model. Smooth, Make even and Undo are there too. Layers stay
+  within what the printer allows, the first layer keeps its own height, and what you drew stretches with the model
+  when you resize it.
 * **Settings of one model** (the sliders on a selected model): a model can print with settings of its own in
   place of the process's, each of its parts with settings of its part, and a stretch of its height (a **height
   range**, from and to in mm) with a layer height and settings of that stretch. Any setting Orca takes per object
@@ -163,8 +167,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **A project as a 3MF file** ("Share" and "Save to phone" in the Projects sheet, for any plate with a model on
   it): the file is what "Save project" gives on the desktop, written by Orca's own 3MF code (`store_bbs_3mf`,
   called from `saveProject` in `native/jni/orcacore.cpp`): the models in their parts, with names, places, paint,
-  settings of their own, modifiers and the other shapes, height ranges and the layer heights of a model with
-  adaptive layers; every setting of the printer, the filaments and the process as they would be sliced, with the
+  settings of their own, modifiers and the other shapes, height ranges and layer heights that vary, drawn by
+  hand or from the shape; every setting of the printer, the filaments and the process as they would be sliced, with the
   list of what was changed on each preset; filament colours, purge volumes and the tower's place; and the plate's
   picture. How the printer is reached (address, key) is left out. Opened in this app again, such a file is read
   like any project from the desktop: its models, and an offer to take its settings.
@@ -308,21 +312,22 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 * Painting: the desktop's height-range and gap-fill tools, its flat circle brush (the brush here is its sphere,
   which follows the surface round an edge), and painting inside a model through a section cut.
-* Editing the variable layer height by hand (only the adaptive recipe).
-* Cut: snap connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted.
+* Cut: snap connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted and
+  layer heights drawn by hand.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
   (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view.
 * Text and drawings: they stay flat, so on a round surface they don't follow the curve. The colours of an SVG are not
   told apart, and text inside one has to be turned into paths first. A cut drops them. In a 3MF they travel as shapes:
   the words can't be changed after opening it.
-* From 3MF projects: layer heights edited by hand are counted and named, not used. A project's own presets are
+* From 3MF projects: layer heights edited by hand come with a model that is opened as one model; where several models
+  are read as one they are named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
 * Projects: no folders, search or sorting; the app does not sync
   or back up projects itself, so a project leaves the phone as a 3MF file. That file holds no sliced result (the
-  desktop slices it again). Read back into this app, a model's adaptive-layer recipe is not found again (the
-  heights it gave are in the file, and are counted as "edited by hand").
+  desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
+  a drawing by hand: the same layers, without the quality slider that made them.
 * Several plates: the plates side by side on
   screen and dragging a model from one to the next, changing their order, and what the desktop sets per plate
   (plate type, print sequence, a locked plate). Plates from a file are always added after the ones there. A
@@ -433,7 +438,8 @@ Creality and a Bambu printer, a project whose printer preset does not exist (it 
 says so), and model files kept while a project uses them and gone afterwards. The 3MF file was checked three
 ways. Read back by this app: a plate with a painted model and one with settings of its own, a modifier, a
 cut-out, a height range and adaptive layers, edits on the process, on two of four filaments and on the printer
-came back with all of it but the adaptive-layer recipe, the settings as an offer listing exactly those edits.
+came back with all of it (the adaptive layers as heights drawn by hand, since 0.17.0), the settings as an offer
+listing exactly those edits.
 Opened by the desktop: the official OrcaSlicer 2.5.4 for Linux, run in a container, opened such a file in its
 window with the printer, the four filaments in their colours, the process, both models and the tower in place.
 And sliced by the desktop from the command line, next to the phone's own slice of the same plate: every setting
@@ -443,6 +449,12 @@ two-model plate and for the plate with own settings, shapes and edits; the plate
 a prime tower is refused by both in the same words. The moves themselves are not the same line for line (where
 some paths start differs between the two builds). Not tried: a desktop older than the engine here (the file says
 2.5.4), Bambu Studio, and the desktop of the phone's owner.
+Layer heights drawn by hand were checked on the VM (0.17.0): eight blocks with drawings of every kind (a slope, a
+step, one stretched to twice its height, one beyond the printer's limits, a broken one, a block on its side) sliced
+on one plate, and every layer in the G-code compared with its drawing: at most 0.0001 mm apart. The same for one
+drawn with a finger, and for one that came in a 3MF in the desktop's format. A project saved as a 3MF and opened again brought every
+drawing back, and a dome with adaptive layers sliced to the same layers from that file. Nothing was printed with
+it yet.
 Several plates were checked on the VM: plates added, renamed, duplicated and removed, a model moved to another
 plate and to a new one, one that had no spot given placed when its plate was
 shown, the app stopped and started in between, a filament removed while a model on another plate named it (in

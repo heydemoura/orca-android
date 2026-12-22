@@ -396,6 +396,7 @@ private fun RangeEnds(s: AppState, o: PlacedObject, index: Int, onMoved: (OwnTar
             val shown = mm(value)
             var text by remember(shown) { mutableStateOf(shown) }
             fun commit() {
+                if (text == shown) return
                 val v = text.trim().replace(',', '.').toFloatOrNull()
                 // an end may not cross the other one: the value goes back to what it was
                 if (v == null || v < 0f || (end == 0 && v >= r.to) || (end == 1 && v <= r.from)) { text = shown; return }

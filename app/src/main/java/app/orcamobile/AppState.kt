@@ -139,11 +139,11 @@ class ImportReport(val imported: List<ImportedPreset>, val skipped: List<Pair<St
 /**
  * What the models of a file bring along besides their shapes: [settings] of them have settings of their own (theirs
  * or their parts'), there are [modifiers] modifiers and [others] other volumes that aren't printed (negative parts,
- * support blockers and enforcers, seam shapes), and [ranges] of them have height ranges. All of that comes with the
- * models. [profiles] of them have layer heights drawn by hand on the desktop, the one thing that is not taken up.
+ * support blockers and enforcers, seam shapes), [ranges] of them have height ranges and [drawn] layer heights drawn by hand. All of that comes with the
+ * models, except the layer heights of [profiles] of them: they can't be used when several models are read as one.
  */
-data class FileOwn(val settings: Int = 0, val modifiers: Int = 0, val others: Int = 0, val ranges: Int = 0, val profiles: Int = 0) {
-    val any: Boolean get() = settings + modifiers + others + ranges > 0
+data class FileOwn(val settings: Int = 0, val modifiers: Int = 0, val others: Int = 0, val ranges: Int = 0, val profiles: Int = 0, val drawn: Int = 0) {
+    val any: Boolean get() = settings + modifiers + others + ranges + drawn > 0
 
     /** What came along, in words: "settings of its own, 2 modifiers and a height range". [models]: how many models the file put on the plate. */
     fun words(models: Int): String {
@@ -152,7 +152,8 @@ data class FileOwn(val settings: Int = 0, val modifiers: Int = 0, val others: In
             if (settings == 0) null else if (models == 1) "settings of its own" else if (settings == 1) "settings of its own on 1 model" else "settings of their own on $settings models",
             if (modifiers > 0) n(modifiers, "a modifier", "modifiers") else null,
             if (others > 0) n(others, "a cut-out or support shape", "cut-outs or support shapes") else null,
-            if (ranges == 0) null else if (models == 1) "height ranges" else n(ranges, "height ranges on 1 model", "models with height ranges"))
+            if (ranges == 0) null else if (models == 1) "height ranges" else n(ranges, "height ranges on 1 model", "models with height ranges"),
+            if (drawn == 0) null else if (models == 1) "layer heights drawn by hand" else n(drawn, "layer heights drawn by hand on 1 model", "models with layer heights drawn by hand"))
         return if (list.size < 2) list.joinToString("") else list.dropLast(1).joinToString(", ") + " and " + list.last()
     }
 }
@@ -213,8 +214,8 @@ class ArtToPlace(val on: Long, val art: Art, val kind: String, val height: Float
 /** A font on the phone, or one the person brought in. */
 class Font(val path: String, val name: String)
 
-/** A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object. */
-data class CutPlan(val axis: Int, val pos: Float)
+/** A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object. With [near] the camera closes in on it. */
+data class CutPlan(val axis: Int, val pos: Float, val near: Boolean = false)
 
 /** How the two pieces of a cut find each other: pegs on one and holes in the other, or holes in both and loose dowels. */
 enum class JointKind(val label: String, val id: String) { Pegs("Pegs", "plug"), Dowels("Dowels", "dowel") }
@@ -1274,7 +1275,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 // what the file gives the model of its own comes with it: its settings, modifiers and height ranges
                 PlacedObject(nextId++, if (models.size == 1) name else m.name.ifBlank { "$name ${k + 1}" }, paths, if (joined || all.size == 1) -1 else k, m.mesh,
                     bed.w / 2 + bed.originX, bed.d / 2 + bed.originY, filament = own, parts = parts, partSlots = partSlots, paints = m.paints, paintSlots = paintSlots, marks = m.marks,
-                    settings = m.settings, partSettings = m.partSettings, extras = m.extras, extraMesh = m.extraMesh, ranges = m.ranges)
+                    settings = m.settings, partSettings = m.partSettings, extras = m.extras, extraMesh = m.extraMesh, ranges = m.ranges, layers = m.layers?.let { LayerRecipe(byHand = true, hand = it) })
             }
             // A project of several plates: the models of its first plate join the plate on screen, and each plate
             // after it becomes a plate of this project, laid out the way the file has it.
@@ -1316,7 +1317,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 else numbers.filter { it - 1 in slots.indices }.associateBy { it - 1 } + (if (models.any { it.value!!.filament !in 1..slots.size } && 1 !in numbers) mapOf(0 to 1) else emptyMap())
             val own = FileOwn(
                 made.count { o -> o.settings.isNotEmpty() || o.partSettings.any { it.isNotEmpty() } }, made.sumOf { o -> o.extras.count { it.isModifier } },
-                made.sumOf { o -> o.extras.count { !it.isModifier } }, made.count { it.ranges.isNotEmpty() }, read.profiles)
+                made.sumOf { o -> o.extras.count { !it.isModifier } }, made.count { it.ranges.isNotEmpty() }, read.profiles, made.count { it.layers?.byHand == true })
             return Added(stands, numbered, own, made.size)
         } finally { busy = null }
     }
@@ -1355,6 +1356,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val name: String, val mesh: Mesh, val parts: List<ModelPart>, val paints: List<Int>, val filament: Int, val origin: FloatArray, val marks: Int = 0,
         val settings: Map<String, String> = emptyMap(), val partSettings: List<Map<String, String>> = emptyList(), val extras: List<ModelExtra> = emptyList(),
         val extraMesh: FloatArray = NO_TRIANGLES, val ranges: List<HeightRange> = emptyList(), val plate: Int = -1,
+        /** Layer heights drawn by hand on the desktop, as [z, layer height…]. */
+        val layers: FloatArray? = null,
     ) {
         /** Every filament number the file names for it: its own, its parts', its painted colours, and those its settings send something to. */
         val numbers: List<Int> get() = (parts.map { it.fileSlot } + paints + filament +
@@ -1396,9 +1399,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val ranges = info.optJSONArray("ranges")?.let { a -> List(a.length()) { a.getJSONObject(it).let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("settings"))) } } } ?: emptyList()
                 Loaded(info.optString("name"), mesh, parts, paints, info.optInt("filament"), origin, marks, map(info.optJSONObject("settings")), partSettings, extras,
                     // in the frame of the parts: moved along with them when those were centred here
-                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from }, info.optInt("plate", -1))
+                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from }, info.optInt("plate", -1), handLayers(info.optJSONArray("layers")))
             }
-            return FileRead(models, colours, facts.optInt("profiles"), facts.optJSONArray("plates").strings())
+            return FileRead(models, colours, (facts.optInt("profiles") - models.count { it?.layers != null }).coerceAtLeast(0), facts.optJSONArray("plates").strings())
         }
         val f = files.singleOrNull()?.takeIf { it.name.endsWith(".stl", true) } ?: throw IllegalArgumentException("Orca couldn't read ${files.first().name}")
         val mesh = Mesh.loadStl(f).centered()
@@ -1407,9 +1410,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /**
      * What the engine read of a set of files: the models, the filament colours they were saved with, how many models
-     * have layer heights drawn by hand, and the names of the file's plates when it has several.
+     * have layer heights drawn by hand that didn't come along (several models read as one), and the names of the file's plates when it has several.
      */
     private class FileRead(val models: List<Loaded?>, val colours: List<Int>, val profiles: Int, val plates: List<String>)
+
+    /** [z, layer height…] out of a file or a saved plate, if there is a usable one. */
+    private fun handLayers(a: JSONArray?): FloatArray? = a?.takeIf { it.length() >= 4 && it.length() % 2 == 0 }?.let { FloatArray(it.length()) { i -> it.optDouble(i, 0.0).toFloat() } }
 
     /** "#RRGGBB" or "#RRGGBBAA" as opaque ARGB; 0 for anything else. */
     private fun argb(c: String) = c.removePrefix("#").take(6).takeIf { it.length == 6 }?.toIntOrNull(16)?.let { it or 0xFF000000.toInt() } ?: 0
@@ -2012,7 +2018,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 // The pieces keep the settings of the model and of its parts. Modifiers, cut-outs and height ranges
                 // have their place in the whole model, which neither piece is any more: those don't come along.
                 var n = PlacedObject(nextId++, name, files.map { it.absolutePath }, -1, m.mesh, o.x + p.getDouble("cx").toFloat(), o.y + p.getDouble("cy").toFloat(),
-                    filament = o.filament, layers = o.layers, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
+                    filament = o.filament, layers = o.layers?.ofPieces, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
                     partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
                     settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) })
                 // the upper part of a level cut stands on its cut face as it is
@@ -2079,7 +2085,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     // where the middle of the piece stands on the plate with the model as it is turned and sized
                     val at = Mat3.apply(o.xf, c.getDouble(0).toFloat(), c.getDouble(1).toFloat(), c.getDouble(2).toFloat())
                     val slot = o.partSlot(from[i]).takeIf { it >= 0 } ?: o.filament
-                    PlacedObject(nextId++, name[i], listOf(files[i].absolutePath), -1, m.mesh, o.x + at[0], o.y + at[1], o.xf, filament = slot, layers = o.layers,
+                    PlacedObject(nextId++, name[i], listOf(files[i].absolutePath), -1, m.mesh, o.x + at[0], o.y + at[1], o.xf, filament = slot, layers = o.layers?.ofPieces,
                         parts = listOf(ModelPart(name[i], m.mesh.triangleCount)), settings = o.settings + o.settingsOf(from[i]))
                 }
                 objects.removeAll { it.id == o.id }
@@ -2581,7 +2587,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }
             // indexed by the file's filament number, so a colour the file doesn't use is a 0 in between
             if (o.paints.isNotEmpty()) put("paint", JSONArray().apply { for (k in 1..o.paints.max()) put(out(o.paintSlot(o.paints.indexOf(k)))) })
-            o.layers?.let { put("layers", JSONObject().put("quality", it.quality.toDouble()).put("smooth", it.smooth).put("radius", it.radius).put("keepMin", it.keepMin)) }
+            o.layers?.let { put("layers", JSONObject().put("quality", it.quality.toDouble()).put("smooth", it.smooth).put("radius", it.radius).put("keepMin", it.keepMin).apply {
+                if (it.hand != null) put("byHand", it.byHand).put("hand", JSONArray().apply { for (v in it.hand) put(Math.round(v * 10000.0) / 10000.0) })
+            }) }
             // what the model has of its own
             if (o.settings.isNotEmpty()) put("config", JSONObject(o.settings))
             if (o.partSettings.any { it.isNotEmpty() }) put("partConfig", JSONArray().apply { for (i in o.parts.indices) put(JSONObject(o.settingsOf(i))) })
@@ -2633,7 +2641,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
             fun matrix(key: String) = o.optJSONArray(key)?.let { r -> if (r.length() == 9) FloatArray(9) { r.getDouble(it).toFloat() } else null }
             // plates saved before objects could be stretched kept a rotation and one scale factor
             val xf = matrix("xf") ?: matrix("rot")?.let { r -> Mat3.mulRaw(r, o.optDouble("scale", 1.0).toFloat().let { k -> Mat3.scale(k, k, k) }) } ?: Mat3.IDENTITY
-            val layers = o.optJSONObject("layers")?.let { LayerRecipe(it.optDouble("quality", 0.5).toFloat(), it.optBoolean("smooth", true), it.optInt("radius", 5), it.optBoolean("keepMin", false)) }
+            val layers = o.optJSONObject("layers")?.let { LayerRecipe(it.optDouble("quality", 0.5).toFloat(), it.optBoolean("smooth", true), it.optInt("radius", 5), it.optBoolean("keepMin", false),
+                it.optBoolean("byHand") && it.has("hand"), handLayers(it.optJSONArray("hand"))) }
             fun slot(saved: Int) = (saved - 1).takeIf { it in slots.indices } ?: -1
             val names = o.optJSONArray("names").strings()
             val parts = if (names.size == m.parts.size) m.parts.mapIndexed { k, p -> p.copy(name = names[k]) } else m.parts

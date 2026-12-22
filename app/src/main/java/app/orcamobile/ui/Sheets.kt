@@ -497,6 +497,8 @@ fun LabeledSlider(
     var text by remember(shown) { mutableStateOf(shown) }
     val focus = LocalFocusManager.current
     fun commit() {
+        // the field also hears "not focused" when it first shows: its rounded number must not replace the exact one then
+        if (text == shown) return
         val v = text.trim().replace(',', '.').toFloatOrNull()
         if (v == null) { text = shown; return }
         if (v != value) { onChange(v); onDone() }

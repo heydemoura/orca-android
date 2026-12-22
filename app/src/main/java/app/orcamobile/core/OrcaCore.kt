@@ -68,7 +68,7 @@ object OrcaCore {
     external fun matchFilaments(requestJson: String): String
     /**
      * Slice. request = {printer, process, filaments:[{preset, color, overrides:{}}], overrides:{printer:{}, print:{}, project:{}},
-     * objects:[{name, path | paths[], object?, x, y, xf[9], filament, parts?:[slot…], paint?:[slot…], layers?:{quality, smooth, radius, keepMin},
+     * objects:[{name, path | paths[], object?, x, y, xf[9], filament, parts?:[slot…], paint?:[slot…], layers?:{quality, smooth, radius, keepMin} or {byHand: true, hand:[z, height…]},
      * config?:{}, partConfig?:[{}…], extras?:[{use, config?:{}}…], ranges?:[{from, to, config?:{}}…]}], tower?:{x, y}, output}.
      * The last four are what a model has of its own: its settings, those of its parts, which of its modifiers and other
      * unprinted volumes are used (with a modifier's settings), and its height ranges.

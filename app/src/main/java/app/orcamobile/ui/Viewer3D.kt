@@ -162,7 +162,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             renderer.centerShift = if (preview) (if (multiUse) 0.26f else 0.14f) else if (paint != null) 0.28f else if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) 0.41f else 0f
             v.screenPan = paint != null
             // while a shape of the selected model, or the connectors of a cut, are sized and placed the camera closes in on the model, and steps back after
-            s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { (s.sheet == Sheet.Shape || placing || cut != null && jointsOn) && !preview }?.let { worldBox(it, bed) })
+            s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { (s.sheet == Sheet.Shape || placing || cut != null && (jointsOn || cut.near)) && !preview }?.let { worldBox(it, bed) })
             renderer.toolpaths = tp
             renderer.colorByTool = byFilament
             renderer.maxLayer = maxLayer
