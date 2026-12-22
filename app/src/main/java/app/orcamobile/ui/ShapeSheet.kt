@@ -10,6 +10,9 @@ import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -21,6 +24,7 @@ import app.orcamobile.AppState
 import app.orcamobile.OwnTarget
 import app.orcamobile.ShapeTab
 import app.orcamobile.Sheet
+import app.orcamobile.model.ART_SINK
 import app.orcamobile.model.MadeShape
 import app.orcamobile.model.ModelExtra
 import app.orcamobile.model.PlacedObject
@@ -50,6 +54,7 @@ internal fun shapeWords(shape: MadeShape, xf: FloatArray): String {
     val s = shape.size(xf)
     return when (shape.form) {
         "sphere" -> "Sphere · Ø ${len(s[0])} mm"
+        "art" -> "${if (shape.art?.text != null) "Text" else "Drawing"} · ${len(s[0])} × ${len(s[1])} mm"
         "cylinder" -> "Cylinder · Ø ${len(s[0])} × ${len(s[2])} mm"
         // its sides in the order of the plate's axes, whichever way it has been turned
         else -> shape.along(xf).let { a -> "Box · ${len(s[a[0]])} × ${len(s[a[1]])} × ${len(s[a[2]])} mm" }
@@ -76,7 +81,7 @@ fun ShapeSheet(s: AppState) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             // what a modifier changes is set where the model's other settings are
-            if (e.isModifier) FilledTonalButton(onClick = { s.commitPlate(); s.openModelSettings(OwnTarget.Extra(index)) }, contentPadding = PaddingValues(horizontal = 14.dp)) {
+            if (e.hasSettings) FilledTonalButton(onClick = { s.commitPlate(); s.openModelSettings(OwnTarget.Extra(index)) }, contentPadding = PaddingValues(horizontal = 14.dp)) {
                 Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Settings")
             }
             IconButton(onClick = { if (e.settings.isEmpty()) remove() else asking = true }) { Icon(Icons.Outlined.Delete, "Remove this shape") }
@@ -90,10 +95,10 @@ fun ShapeSheet(s: AppState) {
         HorizontalDivider(Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 4.dp, bottom = 24.dp)) {
             when (shown) {
-                ShapeTab.Form -> FormTab(s, o, index, shape)
-                ShapeTab.Size -> SizeTab(s, o, index, shape)
-                ShapeTab.Place -> PlaceTab(s, o, index, shape)
-                ShapeTab.Turn -> TurnTab(s, o, index, shape, e)
+                ShapeTab.Form -> if (shape.art != null) ArtForm(s, o, index, e) else FormTab(s, o, index, shape)
+                ShapeTab.Size -> if (shape.art != null) ArtSize(s, o, index, shape, e) else SizeTab(s, o, index, shape)
+                ShapeTab.Place -> if (shape.art != null) ArtPlace(s, o, index, shape) else PlaceTab(s, o, index, shape)
+                ShapeTab.Turn -> if (shape.art != null) ArtTurn(s, o, index, shape) else TurnTab(s, o, index, shape, e)
             }
         }
     }
@@ -104,6 +109,76 @@ fun ShapeSheet(s: AppState) {
         confirmButton = { TextButton(onClick = { asking = false; remove() }) { Text("Remove") } },
         dismissButton = { TextButton(onClick = { asking = false }) { Text("Keep it") } },
     )
+}
+
+// ---------------------------------------------------------------- text and drawings on a model
+
+@Composable
+private fun ArtForm(s: AppState, o: PlacedObject, index: Int, e: ModelExtra) {
+    val text = e.shape?.art?.text
+    if (text != null) {
+        SectionLabel("What it says")
+        Text(text, fontFamily = fontFamily(e.shape.art.font), style = MaterialTheme.typography.titleLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(8.dp))
+        FilledTonalButton(onClick = { s.editText(o, index) }, contentPadding = PaddingValues(horizontal = 16.dp)) {
+            Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Change the text or font")
+        }
+    }
+    if (e.kind != "part") { Hint("It is cut into the model."); return }
+    if (s.slots.size < 2) { Hint("It prints with the filament of the model. Add a second filament to give it a colour of its own."); return }
+    SectionLabel("Its filament")
+    val own = e.settings["extruder"]?.toIntOrNull()?.minus(1)?.takeIf { it in s.slots.indices }
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        FilterChip(own == null, { s.setOwn(o.id, OwnTarget.Extra(index), "extruder", null) }, { Text("The model's") })
+        s.slots.forEachIndexed { i, f ->
+            FilterChip(own == i, { s.setOwn(o.id, OwnTarget.Extra(index), "extruder", "${i + 1}") }, { SlotDot(i, f.color) })
+        }
+    }
+}
+
+@Composable
+private fun ArtSize(s: AppState, o: PlacedObject, index: Int, shape: MadeShape, e: ModelExtra) {
+    val size = shape.size(o.xf); val most = max(20f, ceil(o.size().max() * 1.2f))
+    fun set(axis: Int, mm: Float) { if (mm.isFinite()) s.setShape(o.id, index, shape.artSized(o.xf, axis, mm.coerceIn(0.1f, 2000f), e.kind)) }
+    Spacer(Modifier.height(6.dp))
+    LabeledSlider("Width", size[0], 1f..most, "mm", onDone = { s.commitPlate() }, step = 0.5f, format = ::len) { set(0, it) }
+    LabeledSlider("Height", size[1], 1f..most, "mm", onDone = { s.commitPlate() }, step = 0.5f, format = ::len) { set(1, it) }
+    LabeledSlider(if (e.kind == "part") "Raised" else "Deep", max(0f, size[2] - ART_SINK), 0.2f..10f, "mm", onDone = { s.commitPlate() }, step = 0.1f, format = ::len) { set(2, it.coerceAtLeast(0.1f) + ART_SINK) }
+    Hint("Width and height keep their proportion.")
+}
+
+@Composable
+private fun ArtPlace(s: AppState, o: PlacedObject, index: Int, shape: MadeShape) {
+    fun move(axis: Int, mm: Float) { s.setShape(o.id, index, shape.artMoved(o.xf, axis, mm)); s.commitPlate() }
+    Spacer(Modifier.height(12.dp))
+    FilledTonalButton(onClick = { s.moveArt(o, index) }, Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
+        Icon(Icons.Outlined.TouchApp, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Tap another place on the model")
+    }
+    @Composable fun steps(label: String, axis: Int, less: String, more: String, by: List<Float>) {
+        SectionLabel(label)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (d in by.reversed().map { -it } + by) OutlinedButton(onClick = { move(axis, d) }, Modifier.weight(1f).heightIn(min = 48.dp).semantics { contentDescription = "${mm(abs(d))} mm ${if (d < 0) less else more}" },
+                shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(0.dp)) { Text((if (d < 0) "−" else "+") + mm(abs(d)), maxLines = 1, softWrap = false) }
+        }
+    }
+    steps("Left or right (mm)", 0, "left", "right", listOf(0.5f, 2f, 10f))
+    steps("Down or up (mm)", 1, "down", "up", listOf(0.5f, 2f, 10f))
+    steps("Into or out of the face (mm)", 2, "in", "out", listOf(0.1f, 0.5f, 2f))
+    Hint("It stays flat: on a round face, push it in until all of it touches, or keep it small.")
+}
+
+@Composable
+private fun ArtTurn(s: AppState, o: PlacedObject, index: Int, shape: MadeShape) {
+    SectionLabel("Turn it on its face")
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(90f, 15f, 5f, -5f, -15f, -90f).forEach { d ->
+            OutlinedButton(onClick = { s.setShape(o.id, index, shape.artSpun(o.xf, d)); s.commitPlate() }, shape = RoundedCornerShape(12.dp), contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp).semantics { contentDescription = "Turn ${abs(d).toInt()} degrees ${if (d > 0) "left" else "right"}" }) {
+                Text((if (d > 0) "↺ " else "↻ ") + "${abs(d).toInt()}°", style = MaterialTheme.typography.labelLarge, maxLines = 1, softWrap = false)
+            }
+        }
+    }
+    Hint("It turns about its own middle, and goes along when the model is turned or resized.")
 }
 
 @Composable

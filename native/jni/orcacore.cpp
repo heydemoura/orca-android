@@ -25,6 +25,7 @@
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/log/core.hpp>
+#include <boost/nowide/convert.hpp>
 #include <boost/log/expressions.hpp>
 #include <boost/log/trivial.hpp>
 #include <nlohmann/json.hpp>
@@ -33,6 +34,7 @@
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/libslic3r_version.h"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/MeshBoolean.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -55,6 +57,10 @@
 #include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/calib.hpp"
+#include "libslic3r/ClipperUtils.hpp"
+#include "libslic3r/Triangulation.hpp"
+#include "libslic3r/Emboss.hpp"
+#include "libslic3r/NSVGUtils.hpp"
 
 using json = nlohmann::json;
 using namespace Slic3r;
@@ -693,6 +699,7 @@ struct FileFacts {
     int   filament = 0;             // the filament number the file gives the object, 0 = none
     Vec3d origin = Vec3d::Zero();   // where its centre sits in the file's own coordinates
     int   plate = -1;               // which of the file's plates it stands on, -1 = the file doesn't say
+    std::vector<double> layers;   // layer heights drawn by hand: z, height, going up
 };
 
 // ---------------------------------------------------------------- settings of a model's own
@@ -799,6 +806,8 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
         int object_filament = 0;
         if (const ConfigOption* e = src->config.option("extruder")) object_filament = e->getInt();
         if (facts && facts->filament == 0) facts->filament = object_filament;
+        // layer heights drawn on the desktop belong to that one model, from its foot to its top
+        if (facts && sources.size() == 1) facts->layers = src->layer_height_profile.get();
         // several objects made one: a setting two of them have is the first one's, as when the desktop merges objects
         keep_own_settings(mo->config, src->config, ssModel);
         if (mo->layer_config_ranges.empty())
@@ -900,13 +909,14 @@ std::vector<std::string> file_colours(const std::string& path)
     return colours;
 }
 
-// A shape made in the app, as one more volume of `mo` that isn't printed itself:
-// {kind, form, m[9], at[3], use, name?, config?:{}}. `form` is a "box", a "cylinder" standing on its
+// A shape made in the app, as one more volume of `mo`:
+// {kind, form, m[9], at[3], use, name?, config?:{}, file?}. `form` is a "box", a "cylinder" standing on its
 // own Z or a "sphere", one unit across and centred on its middle; `m` (row-major 3×3) takes that
 // into the frame of the model's mesh (the one merge_objects leaves the model in) and `at` is where
 // its middle goes there. So it turns and resizes with the model, like a volume of the model's file.
 // `kind` says what it is to the model in the words of extra_kind: a "modifier" (with `config`, its
-// settings), a "negative" part, a support "blocker" or "enforcer".
+// settings), a "negative" part, a support "blocker" or "enforcer". The form "art" is the mesh in `file`
+// (see artMesh), and the kind "part" is printed like a part of the model, with `config` as its settings.
 void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
 {
     if (!sh.is_object() || !sh.value("use", true)) return;
@@ -927,13 +937,17 @@ void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
     TriangleMesh mesh;
     if (form == "cylinder")    { mesh = make_cylinder(0.5, 1., 2. * PI / 120.); mesh.translate(0.f, 0.f, -0.5f); }
     else if (form == "sphere")   mesh = make_sphere(0.5, 2. * PI / 72.);
+    else if (form == "art") {
+        const std::string file = sh.value("file", std::string());
+        if (!mesh.ReadSTLFile(file.c_str()) || mesh.empty()) throw Slic3r::RuntimeError("Couldn't read " + sh.value("name", std::string("a text or drawing")));
+    }
     else                       { mesh = make_cube(1., 1., 1.); mesh.translate(-0.5f, -0.5f, -0.5f); }
     mesh.transform(t, det < 0.);
-    const ModelVolumeType type = kind == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : kind == "blocker" ? ModelVolumeType::SUPPORT_BLOCKER
+    const ModelVolumeType type = kind == "part" ? ModelVolumeType::MODEL_PART : kind == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : kind == "blocker" ? ModelVolumeType::SUPPORT_BLOCKER
                                : kind == "enforcer" ? ModelVolumeType::SUPPORT_ENFORCER : ModelVolumeType::PARAMETER_MODIFIER;
     ModelVolume* v = mo.add_volume(std::move(mesh), type);
     v->name = sh.value("name", std::string());
-    if (v->is_modifier() && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
+    if ((v->is_modifier() || v->is_model_part()) && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
 }
 
 // One plate object from its request entry:
@@ -1029,13 +1043,57 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
     return mo;
 }
 
-// Variable layer height from the recipe {quality 0..1, smooth, radius, keepMin}: the desktop's
-// "Adaptive" and "Smooth" buttons, in that order.
+// Layer heights drawn by hand, [z, height, z, height…] going up, made to fit the model as it stands now. It was drawn
+// on the model at some height; one resized since then takes it along, stretched. Orca drops a profile without a word
+// when it doesn't end at the very top of the model or start with the very height of the first layer, so both are
+// written here and never taken from the drawing. Empty when there is nothing usable in it.
+std::vector<double> hand_profile(const SlicingParameters& sp, const json& drawn)
+{
+    std::vector<double> in;
+    if (drawn.is_array())
+        for (size_t i = 0; i + 1 < drawn.size(); i += 2) {
+            const double z = drawn[i].get<double>(), h = drawn[i + 1].get<double>();
+            if (!std::isfinite(z) || !std::isfinite(h) || h <= 0. || z < 0. || (!in.empty() && z < in[in.size() - 2])) return {};
+            in.push_back(z); in.push_back(h);
+        }
+    const double top = sp.object_print_z_uncompensated_height();
+    if (in.size() < 4 || in[in.size() - 2] < EPSILON || top < EPSILON) return {};
+    const double stretch = top / in[in.size() - 2];
+    auto within = [&](double h) { return std::clamp(h, sp.min_layer_height, sp.max_layer_height); };
+
+    const double first = sp.first_object_layer_height;
+    const double from = sp.first_object_layer_height_fixed() ? std::min(first, top) : 0.;
+    std::vector<double> out{0., first};
+    if (from > 0.) { out.push_back(from); out.push_back(first); }
+    // what the drawing says right above the first layer; at a step the upper side of it counts
+    double above = in[1];
+    for (size_t i = 0; i + 3 < in.size(); i += 2) {
+        const double z1 = in[i] * stretch, z2 = in[i + 2] * stretch;
+        if (z1 > from + EPSILON) break;
+        above = z2 > z1 + EPSILON ? lerp(in[i + 1], in[i + 3], std::clamp((from - z1) / (z2 - z1), 0., 1.)) : in[i + 3];
+    }
+    if (from < top - EPSILON) { out.push_back(from); out.push_back(within(above)); }
+    for (size_t i = 0; i < in.size(); i += 2) {
+        const double z = in[i] * stretch;
+        if (z <= from + EPSILON || z >= top - EPSILON) continue;
+        out.push_back(z); out.push_back(within(in[i + 1]));
+    }
+    out.push_back(top); out.push_back(within(in.back()));
+    return out;
+}
+
+// Variable layer height: drawn by hand ({byHand: true, hand: [z, height…]}), or from the recipe {quality 0..1, smooth,
+// radius, keepMin}: the desktop's "Adaptive" and "Smooth" buttons, in that order.
 std::vector<double> variable_profile(const DynamicPrintConfig& config, const ModelObject& mo, const Vec3d& shrink, const json& spec,
                                      SlicingParameters* params_out = nullptr)
 {
     SlicingParameters sp = PrintObject::slicing_parameters(config, mo, 0.f, shrink);
     if (params_out) *params_out = sp;
+    if (spec.value("byHand", false)) {
+        std::vector<double> drawn = hand_profile(sp, spec.value("hand", json::array()));
+        // nothing drawn yet: even layers, as a place to start drawing from
+        return drawn.empty() ? layer_height_profile_from_ranges(sp, mo.layer_config_ranges) : drawn;
+    }
     const float quality = std::clamp(spec.value("quality", 0.5f), 0.f, 1.f);
     std::vector<double> profile = layer_height_profile_adaptive(sp, mo, quality);
     if (spec.value("smooth", true)) {
@@ -3349,8 +3407,8 @@ FN(layerProfile)(JNIEnv* env, jobject, jstring jreq)
         const size_t count = generate_object_layers(sp, profile, precise).size() / 2;
         const size_t plain = generate_object_layers(sp, layer_height_profile_from_ranges(sp, {}), precise).size() / 2;
         return out(env, json{{"ok", true}, {"profile", profile}, {"layers", count}, {"plainLayers", plain},
-                             {"minHeight", sp.min_layer_height}, {"maxHeight", sp.max_layer_height}, {"layerHeight", sp.layer_height},
-                             {"height", sp.object_print_z_height()}});
+                             {"firstHeight", sp.first_object_layer_height_fixed() ? sp.first_object_layer_height : 0.}, {"minHeight", sp.min_layer_height}, {"maxHeight", sp.max_layer_height}, {"layerHeight", sp.layer_height},
+                             {"height", sp.object_print_z_uncompensated_height()}});
     } catch (const std::exception& e) {
         LOGE("layerProfile: %s", e.what());
         return out(env, err(e.what()));
@@ -3594,12 +3652,609 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_app_orcamobile_core_OrcaCore_plateP
     }
 }
 
-// Cut an object with a plane square to one axis. `pos` is measured along that axis in the object's
-// own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
+// ---------------------------------------------------------------- connectors on a cut
+//
+// Pegs on one cut face with holes for them in the other, or holes in both for dowels printed on their own. The desktop
+// adds them as solids and negative volumes that are resolved while slicing; here the cut face itself is made
+// again with the holes in it, so each piece stays one closed mesh that can be cut, split, saved and sliced like any
+// other. That is exact as long as a connector stands in solid material, which joint_fits checks.
+//
+// Everything below is in the turned frame of the cut: the plane is level at height z, positions are x, y on it.
+
+constexpr double JOINT_WALL = 0.8;    // what has to be left around a hole, and between two connectors
+constexpr double JOINT_FLOOR = 0.6;   // … and past its end
+constexpr double JOINT_GAP_END = 0.2; // a hole is this much deeper than its peg, so that the faces meet
+
+struct Joints {
+    bool dowel = false, taper = false, snap = false;
+    int sides = 48;
+    double size = 5, depth = 5, gap = 0.15;   // width across the flats, how far it goes into a piece, room on every side
+    std::vector<Vec2d> at;
+
+    double corner() const { return 1. / std::cos(PI / sides); }
+    // A snap is a round peg split in two halves that bend together on the way in: half way up they are wider than the mouth
+    // of the hole, by `catches`, and the hole has room for that further in.
+    double catches() const { return std::clamp(0.08 * size / 2, 0.15, 0.4); }
+    double bulge() const { return snap ? gap + catches() : 0.; }
+    double slit() const { return std::max(0.3 * size / 2, catches() + 0.15); }   // half of it
+    double peg() const { return size / 2 * corner() + bulge(); }       // to the corners, at its widest
+    double hole() const { return (size / 2 + gap) * corner() + bulge(); }
+    double hole_depth() const { return depth + JOINT_GAP_END; }
+    double apart() const { return 2 * hole() + JOINT_WALL; }
+    // how wide it still is `h` from the cut face, against its width on it
+    double narrowing(double h) const { return taper ? size / 2 * corner() * 0.5 * h / depth : 0.; }
+};
+
+static Joints read_joints(const json& j)
+{
+    Joints n;
+    n.dowel = j.value("type", std::string("plug")) == "dowel";
+    n.snap = j.value("type", std::string("plug")) == "snap";
+    n.taper = !n.dowel && !n.snap && j.value("taper", false);
+    const std::string shape = n.snap ? "round" : j.value("shape", std::string("round"));
+    n.sides = shape == "square" ? 4 : shape == "hexagon" ? 6 : 48;
+    n.size = std::clamp(j.value("size", 5.), 1., 200.);
+    n.depth = std::clamp(j.value("depth", 5.), 0.5, 200.);
+    n.gap = std::clamp(j.value("gap", 0.15), 0., 2.);
+    if (j.contains("points") && j["points"].is_array())
+        for (auto& p : j["points"]) n.at.emplace_back(p.at(0).get<double>(), p.at(1).get<double>());
+    return n;
+}
+
+static std::vector<Vec2d> joint_ring(const Joints& j, const Vec2d& c, double r)
+{
+    std::vector<Vec2d> ring;
+    for (int i = 0; i < j.sides; ++i) {
+        const double a = 2 * PI * (i + 0.5) / j.sides;
+        ring.emplace_back(c.x() + r * std::cos(a), c.y() + r * std::sin(a));
+    }
+    return ring;
+}
+
+// One column of a connector at c: rings of as many points each, `h` from the cut face, the first one on it.
+struct Stem {
+    std::vector<std::vector<Vec2d>> rings;
+    std::vector<double> h;
+};
+
+static std::vector<Stem> joint_stems(const Joints& j, const Vec2d& c, bool peg)
+{
+    const double depth = peg ? j.depth : j.hole_depth();
+    if (!j.snap) {
+        const double r = peg ? j.peg() : j.hole();
+        return {{{joint_ring(j, c, r), joint_ring(j, c, std::max(0.2, r - j.narrowing(depth)))}, {0., depth}}};
+    }
+    const double r = j.size / 2 * j.corner();
+    if (!peg) return {{{joint_ring(j, c, r + j.gap), joint_ring(j, c, r + j.gap + j.bulge()), joint_ring(j, c, r + j.gap)}, {0., j.depth / 2, depth}}};
+    std::vector<Stem> halves;
+    for (int side : {1, -1}) {
+        Stem half;
+        half.h = {0., j.depth / 2, j.depth};
+        for (double radius : {r, r + j.bulge(), std::max(0.7 * r, j.slit() + 0.6 * (r - j.slit()))}) {
+            const double a = std::acos(j.slit() / radius);
+            std::vector<Vec2d> ring;
+            for (int i = 0; i <= 20; ++i) {
+                const double t = -a + 2 * a * i / 20;
+                ring.emplace_back(c.x() + side * radius * std::cos(t), c.y() + side * radius * std::sin(t));
+            }
+            half.rings.push_back(std::move(ring));
+        }
+        halves.push_back(std::move(half));
+    }
+    return halves;
+}
+
+// The parts of a model in the turned frame, and their outlines just below and above the plane.
+struct CutParts {
+    std::vector<indexed_triangle_set> its;
+    std::vector<ExPolygons> below, above;
+    float z = 0;
+    void outline()
+    {
+        for (auto& m : its) {
+            auto s = slice_mesh_ex(m, {z - 0.01f, z + 0.01f});
+            below.push_back(std::move(s[0]));
+            above.push_back(std::move(s[1]));
+        }
+    }
+};
+
+static double to_outline(const ExPolygons& area, const Point& p)
+{
+    double best = std::numeric_limits<double>::max();
+    for (const ExPolygon& e : area)
+        for (const Line& l : to_lines(e)) best = std::min(best, l.distance_to(p));
+    return unscaled(best);
+}
+
+// The one part that has solid material around p on this side of the plane; -1 when there is none, or two overlap.
+static int part_around(const std::vector<ExPolygons>& side, const Vec2d& p, double r)
+{
+    const Point at = Point::new_scale(p.x(), p.y());
+    int found = -1;
+    for (size_t i = 0; i < side.size(); ++i) {
+        if (side[i].empty()) continue;
+        bool in = false;
+        for (const ExPolygon& e : side[i]) if (e.contains(at)) { in = true; break; }
+        if (in) { if (found >= 0) return -1; found = int(i); }
+        if (to_outline(side[i], at) < r) return -1;
+    }
+    return found;
+}
+
+// Whether any surface comes closer than r to the upright axis through c between the heights lo and hi.
+static bool surface_near(const indexed_triangle_set& its, const Vec2d& c, double r, double lo, double hi)
+{
+    for (const Vec3i32& t : its.indices) {
+        const Vec3f &a = its.vertices[t[0]], &b = its.vertices[t[1]], &d = its.vertices[t[2]];
+        if (std::min({a.z(), b.z(), d.z()}) > hi || std::max({a.z(), b.z(), d.z()}) < lo) continue;
+        if (std::min({a.x(), b.x(), d.x()}) > c.x() + r || std::max({a.x(), b.x(), d.x()}) < c.x() - r) continue;
+        if (std::min({a.y(), b.y(), d.y()}) > c.y() + r || std::max({a.y(), b.y(), d.y()}) < c.y() - r) continue;
+        // the triangle between the two heights, seen from above
+        std::vector<Vec3d> poly{a.cast<double>(), b.cast<double>(), d.cast<double>()};
+        for (int side = 0; side < 2 && !poly.empty(); ++side) {
+            const double h = side == 0 ? lo : hi, s = side == 0 ? 1. : -1.;
+            std::vector<Vec3d> cut;
+            for (size_t i = 0; i < poly.size(); ++i) {
+                const Vec3d &p = poly[i], &q = poly[(i + 1) % poly.size()];
+                const double dp = s * (p.z() - h), dq = s * (q.z() - h);
+                if (dp >= 0) cut.push_back(p);
+                if ((dp > 0 && dq < 0) || (dp < 0 && dq > 0)) cut.push_back(p + (q - p) * (dp / (dp - dq)));
+            }
+            poly = std::move(cut);
+        }
+        if (poly.empty()) continue;
+        bool left = false, right = false;
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const Vec2d p = poly[i].head<2>() - c, q = poly[(i + 1) % poly.size()].head<2>() - c, e = q - p;
+            const double l = e.squaredNorm();
+            const double t01 = l > 0 ? std::clamp(-p.dot(e) / l, 0., 1.) : 0.;
+            if ((p + e * t01).norm() < r) return true;
+            const double cross = p.x() * q.y() - p.y() * q.x();
+            if (cross > 0) left = true;
+            if (cross < 0) right = true;
+        }
+        if (left != right) return true;   // the axis goes through the middle of it
+    }
+    return false;
+}
+
+struct JointPlace { int below = -1, above = -1; };
+
+// Where a connector at p would stand, if there is solid material all round it: its hole may neither come out of the
+// model nor meet a cavity in it, however thin.
+static bool joint_fits(const CutParts& m, const Joints& j, const Vec2d& p, JointPlace* place = nullptr)
+{
+    const double r = j.hole() + JOINT_WALL, far = j.hole_depth() + JOINT_FLOOR;
+    JointPlace at{part_around(m.below, p, j.dowel ? r : j.peg() + 0.3), part_around(m.above, p, r)};
+    if (at.below < 0 || at.above < 0) return false;
+    for (const auto& its : m.its) {
+        if (surface_near(its, p, r, m.z + 0.02, m.z + far)) return false;
+        if (j.dowel && surface_near(its, p, r, m.z - far, m.z - 0.02)) return false;
+    }
+    if (place) *place = at;
+    return true;
+}
+
+// `count` places for connectors: as far from each other as the cut face lets them be, not right at its edge when there
+// is room, or a single one in its middle.
+static std::vector<Vec2d> suggest_joints(const CutParts& m, const Joints& j, size_t count)
+{
+    const double r = j.hole() + JOINT_WALL, far = j.hole_depth() + JOINT_FLOOR;
+    // where there is material at every depth the holes go to; what lies between those depths is checked for each place
+    auto solid = [&](const indexed_triangle_set& its, double from, double to) {
+        const int n = std::clamp(int(std::ceil(std::abs(to - from) / 0.8)), 1, 24);
+        std::vector<float> zs;
+        for (int i = 0; i <= (from == to ? 0 : n); ++i) zs.push_back(float(m.z + from + (to - from) * i / n));
+        std::sort(zs.begin(), zs.end());
+        std::vector<ExPolygons> s = slice_mesh_ex(its, zs);
+        ExPolygons all = std::move(s[0]);
+        for (size_t i = 1; i < s.size() && !all.empty(); ++i) all = intersection_ex(all, s[i]);
+        return all;
+    };
+    auto grown = [](ExPolygons a, double d) { return offset_ex(a, float(scale_(d))); };
+    ExPolygons low, high;
+    for (const auto& its : m.its) {
+        append(low, grown(j.dowel ? solid(its, -0.01, -far) : solid(its, -0.01, -0.01), -(j.dowel ? r : j.peg() + 0.3)));
+        append(high, grown(solid(its, 0.01, far), -r));
+    }
+    const ExPolygons room = intersection_ex(union_ex(low), union_ex(high));
+    if (room.empty() || count == 0) return {};
+
+    double full = 0;
+    for (const auto& e : room) full += e.area();
+    ExPolygons area = room;
+    for (double inset : {2 * j.size, j.size, j.size / 2}) {
+        ExPolygons in = grown(room, -inset);
+        double a = 0;
+        for (const auto& e : in) a += e.area();
+        if (a > 0.3 * full) { area = std::move(in); break; }
+    }
+
+    auto choose = [&](const ExPolygons& area) {
+        const BoundingBox bb = get_extents(area);
+        const Point mid = bb.center();
+        const double step = std::max<double>(std::max(bb.size().x(), bb.size().y()) / 60., scale_(0.05));
+        std::vector<Point> spots;
+        const int nx = int(bb.size().x() / 2 / step), ny = int(bb.size().y() / 2 / step);
+        for (int iy = -ny; iy <= ny; ++iy)
+            for (int ix = -nx; ix <= nx; ++ix) {
+                const Point p(mid.x() + coord_t(ix * step), mid.y() + coord_t(iy * step));
+                for (const ExPolygon& e : area) if (e.contains(p)) { spots.push_back(p); break; }
+            }
+        // a strip thinner than the grid still has its corners
+        for (const ExPolygon& e : area) for (const Point& p : e.contour.points) if (spots.size() < 6000) spots.push_back(p);
+
+        std::vector<Vec2d> found;
+        int tries = 0;
+        std::vector<double> clear(spots.size(), std::numeric_limits<double>::max());   // to the nearest one chosen
+        for (size_t i = 0; i < spots.size(); ++i) {
+            const double d = unscaled((spots[i] - mid).cast<double>().norm());
+            // the first of several stands far out, a single one as close to the middle as it can
+            clear[i] = count == 1 ? 1e6 - d : 1e6 + d;
+        }
+        while (found.size() < count && tries++ < 150) {
+            const auto best = std::max_element(clear.begin(), clear.end());
+            if (best == clear.end() || *best < j.apart()) break;
+            const Vec2d p = unscaled(spots[best - clear.begin()]);
+            if (!joint_fits(m, j, p)) { *best = -1; continue; }
+            found.push_back(p);
+            for (size_t i = 0; i < spots.size(); ++i) if (clear[i] >= 0) clear[i] = std::min(clear[i], (unscaled(spots[i]) - p).norm());
+        }
+        return found;
+    };
+    std::vector<Vec2d> found = choose(area);
+    // well inside the face there isn't room for all of them: use it up to the edge
+    if (found.size() < count) { std::vector<Vec2d> more = choose(room); if (more.size() > found.size()) found = std::move(more); }
+    return found;
+}
+
+// Gives the piece below the plane its pegs (up) or holes (down): the cut face is taken off and made again with
+// their outlines in it. False when the face can't be made again.
+static bool add_joints(indexed_triangle_set& its, float z, const Joints& j, const std::vector<Vec2d>& at, bool peg)
+{
+    if (at.empty()) return true;
+    its_merge_vertices(its);
+    auto on = [&](int v) { return std::abs(its.vertices[v].z() - z) < 1e-4f; };
+    std::vector<Vec3i32> rest;
+    std::map<std::pair<int, int>, int> edges;   // each edge of the face, less the ones two of its triangles share
+    double before = 0;
+    std::map<std::pair<coord_t, coord_t>, int> known;
+    std::vector<int> same(its.vertices.size());
+    for (size_t i = 0; i < same.size(); ++i) {
+        same[i] = int(i);
+        if (!on(int(i))) continue;
+        const Point p = Point::new_scale(its.vertices[i].x(), its.vertices[i].y());
+        same[i] = known.emplace(std::make_pair(p.x(), p.y()), int(i)).first->second;
+    }
+    for (Vec3i32 t : its.indices) {
+        for (int k = 0; k < 3; ++k) t[k] = same[t[k]];
+        if (t[0] == t[1] || t[1] == t[2] || t[0] == t[2]) continue;
+        bool face = on(t[0]) && on(t[1]) && on(t[2]);
+        if (face) {
+            const Vec2d a = its.vertices[t[0]].head<2>().cast<double>(), b = its.vertices[t[1]].head<2>().cast<double>(), c = its.vertices[t[2]].head<2>().cast<double>();
+            const double s = ((b - a).x() * (c - a).y() - (b - a).y() * (c - a).x()) / 2;
+            face = s > 0;
+            if (face) before += s;
+        }
+        if (!face) { rest.push_back(t); continue; }
+        for (int k = 0; k < 3; ++k) {
+            const int a = t[k], b = t[(k + 1) % 3];
+            auto back = edges.find({b, a});
+            if (back != edges.end()) { if (--back->second == 0) edges.erase(back); }
+            else ++edges[{a, b}];
+        }
+    }
+    if (edges.empty()) return false;
+
+    Points points;
+    std::vector<int> vertex;          // of the mesh, by point of the face
+    std::map<int, uint32_t> index;    // … and the other way round
+    auto point_of = [&](int v) {
+        auto [it, fresh] = index.emplace(v, uint32_t(points.size()));
+        if (fresh) { points.push_back(Point::new_scale(its.vertices[v].x(), its.vertices[v].y())); vertex.push_back(v); }
+        return it->second;
+    };
+    Triangulation::HalfEdges outline;
+    for (auto& [e, n] : edges) outline.emplace_back(point_of(e.first), point_of(e.second));
+
+    double taken = 0;
+    for (const Vec2d& c : at) for (const Stem& stem : joint_stems(j, c, peg)) {
+        const std::vector<Vec2d>& mouth = stem.rings.front();
+        const int n = int(mouth.size()), levels = int(stem.rings.size()), base = int(its.vertices.size());
+        Vec2d mid = Vec2d::Zero();
+        for (int l = 0; l < levels; ++l)
+            for (const Vec2d& p : stem.rings[l]) {
+                its.vertices.emplace_back(float(p.x()), float(p.y()), l == 0 ? z : float(z + (peg ? stem.h[l] : -stem.h[l])));
+                if (l == levels - 1) mid += p / n;
+            }
+        its.vertices.emplace_back(float(mid.x()), float(mid.y()), float(z + (peg ? stem.h.back() : -stem.h.back())));
+        for (int i = 0; i < n; ++i) {
+            const int k = (i + 1) % n;
+            outline.emplace_back(point_of(base + k), point_of(base + i));   // the face lies outside of it
+            for (int l = 0; l + 1 < levels; ++l) {
+                const int a = base + l * n + i, b = base + l * n + k;
+                rest.emplace_back(a, b, b + n);
+                rest.emplace_back(a, b + n, a + n);
+            }
+            rest.emplace_back(base + levels * n, base + (levels - 1) * n + i, base + (levels - 1) * n + k);
+            taken += (mouth[i] - c).x() * (mouth[k] - c).y() / 2 - (mouth[i] - c).y() * (mouth[k] - c).x() / 2;
+        }
+    }
+    std::sort(outline.begin(), outline.end());
+    double after = 0;
+    for (const Vec3i32& t : Triangulation::triangulate(points, outline)) {
+        for (int k = 0; k < 3; ++k) if (t[k] < 0 || size_t(t[k]) >= vertex.size()) return false;
+        const Vec2d a = unscaled(points[t[0]]), b = unscaled(points[t[1]]), c = unscaled(points[t[2]]);
+        after += ((b - a).x() * (c - a).y() - (b - a).y() * (c - a).x()) / 2;
+        rest.emplace_back(vertex[t[0]], vertex[t[1]], vertex[t[2]]);
+    }
+    if (std::abs(before - taken - after) > 1e-3 * before + 1e-3) {
+        LOGE("add_joints: the face was %.4f mm2, less %.4f, and came out as %.4f", before, taken, after);
+        return false;
+    }
+    its.indices = std::move(rest);
+    return true;
+}
+
+static void flip_over(indexed_triangle_set& its, float z)
+{
+    for (Vec3f& v : its.vertices) v.z() = 2 * z - v.z();
+    for (Vec3i32& t : its.indices) std::swap(t[1], t[2]);
+}
+
+// A dowel on its own, standing on the plate.
+static indexed_triangle_set make_dowel(const Joints& j)
+{
+    indexed_triangle_set its;
+    const std::vector<Vec2d> ring = joint_ring(j, Vec2d::Zero(), j.peg());
+    const int n = int(ring.size());
+    for (float h : {0.f, float(2 * j.depth)}) for (const Vec2d& p : ring) its.vertices.emplace_back(float(p.x()), float(p.y()), h);
+    its.vertices.emplace_back(0.f, 0.f, 0.f);
+    its.vertices.emplace_back(0.f, 0.f, float(2 * j.depth));
+    for (int i = 0; i < n; ++i) {
+        const int k = (i + 1) % n;
+        its.indices.emplace_back(i, k, k + n);
+        its.indices.emplace_back(i, k + n, i + n);
+        its.indices.emplace_back(2 * n + 1, i + n, k + n);
+        its.indices.emplace_back(2 * n, k, i);
+    }
+    return its;
+}
+
+// A turn that brings the direction a cut looks in onto Z, where the engine cuts: `frame`, whose rows are the two
+// directions of the cut face and the one square to it (a cut at an angle), or else the one of `axis`.
+static Matrix3d cut_turn(const json& req)
+{
+    Matrix3d turn = Matrix3d::Identity();
+    if (req.contains("frame") && req["frame"].size() == 9) {
+        Matrix3d f;
+        for (int i = 0; i < 9; ++i) f(i / 3, i % 3) = req["frame"][i].get<double>();
+        // made exactly square again: the way back is its transpose
+        const Vec3d n = f.row(2).transpose().normalized();
+        const Vec3d v = n.cross(Vec3d(f.row(0).transpose())).normalized();
+        const Vec3d u = v.cross(n);
+        if (!n.allFinite() || !v.allFinite() || v.norm() < 0.5) throw Slic3r::RuntimeError("Not a direction to cut in");
+        turn << u.x(), u.y(), u.z(), v.x(), v.y(), v.z(), n.x(), n.y(), n.z();
+        return turn;
+    }
+    const int axis = std::clamp(req.value("axis", 2), 0, 2);
+    if (axis == 0) turn << 0, 1, 0,  0, 0, 1,  1, 0, 0;
+    if (axis == 1) turn << 0, 0, 1,  1, 0, 0,  0, 1, 0;
+    return turn;
+}
+
+static CutParts cut_parts(const ModelObject* mo, const Matrix3d& m, float z)
+{
+    CutParts parts;
+    parts.z = z;
+    for (const ModelVolume* v : mo->volumes) {
+        if (!v->is_model_part()) continue;
+        TriangleMesh mesh = v->mesh();
+        mesh.transform(v->get_matrix());
+        mesh.transform(m, m.determinant() < 0);
+        parts.its.push_back(std::move(mesh.its));
+    }
+    return parts;
+}
+
+// ---------------------------------------------------------------- dovetail
+//
+// A tongue along the whole cut face of the piece below, wider at its top than at the face, and a slot for it in the other
+// one: they slide together from the side. Each piece is the part with one long solid taken off, by CGAL's exact booleans.
+
+struct Dovetail {
+    static constexpr double FLAPS = PI / 3;   // the desktop's own first value
+    double width = 10, depth = 5, gap = 0.15, shift = 0;   // width at the face; shift of its middle from that of the face
+    bool across = false;                                   // runs along u instead of v
+    Vec2d mid = Vec2d::Zero();                             // of the cut face
+
+    double tongue(double h) const { return width / 2 + h / std::tan(FLAPS); }        // half as wide, h from the face
+    double slot(double h) const { return tongue(h) + gap / std::sin(FLAPS); }
+    double slot_depth() const { return depth + gap; }
+    Vec2d centre() const { return mid + (across ? Vec2d(0, shift) : Vec2d(shift, 0)); }
+};
+
+static bool is_dovetail(const json& req)
+{
+    return req.contains("joints") && req["joints"].is_object() && req["joints"].value("type", std::string()) == "dovetail";
+}
+
+// `m` with its outlines: the dovetail is placed from the middle of the cut face
+static Dovetail read_dovetail(const json& j, const CutParts& m)
+{
+    Dovetail d;
+    d.width = std::clamp(j.value("size", 10.), 1., 500.);
+    d.depth = std::clamp(j.value("depth", 5.), 0.5, 200.);
+    d.gap = std::clamp(j.value("gap", 0.15), 0., 2.);
+    d.shift = std::clamp(j.value("shift", 0.), -1000., 1000.);
+    d.across = j.value("across", false);
+    BoundingBox bb;
+    for (auto* side : {&m.below, &m.above}) for (const ExPolygons& e : *side) if (!e.empty()) bb.merge(get_extents(e));
+    if (bb.defined) d.mid = unscaled(bb.center());
+    return d;
+}
+
+// Whether the tongue and the walls of its slot have material to be made of, along most of the way.
+static bool dovetail_fits(const CutParts& m, const Dovetail& d)
+{
+    const double top = d.slot_depth();
+    const std::vector<double> hs{0.01, top / 2, top - 0.01, top + JOINT_WALL};
+    std::vector<ExPolygons> at(hs.size());
+    ExPolygons under;
+    BoundingBox bb;
+    for (size_t p = 0; p < m.its.size(); ++p) {
+        std::vector<float> zs;
+        for (double h : hs) zs.push_back(float(m.z + h));
+        std::vector<ExPolygons> s = slice_mesh_ex(m.its[p], zs);
+        for (size_t i = 0; i < hs.size(); ++i) append(at[i], s[i]);
+        append(under, m.below[p]);
+    }
+    for (ExPolygons& e : at) { e = union_ex(e); if (!e.empty()) bb.merge(get_extents(e)); }
+    under = union_ex(under);
+    if (!under.empty()) bb.merge(get_extents(under));
+    if (!bb.defined) return false;
+    const Vec2d lo = unscaled(bb.min) - Vec2d(1, 1), hi = unscaled(bb.max) + Vec2d(1, 1), c = d.centre();
+    // how much of the way there is material from w1 to w2 beside the middle of it, in mm
+    auto length = [&](const ExPolygons& area, double w1, double w2) {
+        const Vec2d a = d.across ? Vec2d(lo.x(), c.y() + w1) : Vec2d(c.x() + w1, lo.y());
+        const Vec2d b = d.across ? Vec2d(hi.x(), c.y() + w2) : Vec2d(c.x() + w2, hi.y());
+        const ExPolygon band(Polygon({Point::new_scale(a.x(), a.y()), Point::new_scale(b.x(), a.y()), Point::new_scale(b.x(), b.y()), Point::new_scale(a.x(), b.y())}));
+        double sum = 0;
+        for (const ExPolygon& e : intersection_ex(area, ExPolygons{band})) sum += e.area();
+        return sum * SCALING_FACTOR * SCALING_FACTOR / (w2 - w1);
+    };
+    const double run = length(at[0], -d.slot(0), d.slot(0)), most = 0.6 * run;
+    if (run < 2 || length(under, -d.tongue(0), d.tongue(0)) < most) return false;
+    for (size_t i = 0; i < 3; ++i) {
+        const double w = d.slot(hs[i]);
+        if (length(at[i], -w - 1.2, -w) < most || length(at[i], w, w + 1.2) < most) return false;
+    }
+    return length(at[3], -d.slot(top), d.slot(top)) >= most;
+}
+
+// What the piece below (or above) has to lose: everything past the cut face but the tongue, or everything before it and the slot.
+static indexed_triangle_set dovetail_cutter(const Dovetail& d, const BoundingBoxf3& bb, float z, bool below)
+{
+    const double l = bb.size().norm() + std::abs(d.shift) + d.slot(d.slot_depth()) + 10;
+    using Triangles = std::vector<Vec3i32>;
+    const double w0 = below ? d.tongue(0) : d.slot(0), h = below ? d.depth : d.slot_depth(), w1 = below ? d.tongue(h) : d.slot(h);
+    const std::vector<Vec2d> profile = below ? std::vector<Vec2d>{{-l, 0}, {-w0, 0}, {-w1, h}, {w1, h}, {w0, 0}, {l, 0}, {l, l}, {-l, l}}
+                                             : std::vector<Vec2d>{{-l, -l}, {l, -l}, {l, 0}, {w0, 0}, {w1, h}, {-w1, h}, {-w0, 0}, {-l, 0}};
+    const Triangles cap = below ? Triangles{{0, 1, 2}, {0, 2, 7}, {2, 3, 7}, {3, 6, 7}, {3, 5, 6}, {3, 4, 5}}
+                                : Triangles{{0, 1, 2}, {0, 2, 3}, {0, 3, 6}, {0, 6, 7}, {3, 4, 5}, {3, 5, 6}};
+    const Vec2d c = d.centre();
+    indexed_triangle_set its;
+    for (double t : {-l, l})
+        for (const Vec2d& p : profile)
+            its.vertices.push_back((d.across ? Vec3d(c.x() + t, c.y() + p.x(), z + p.y()) : Vec3d(c.x() + p.x(), c.y() + t, z + p.y())).cast<float>());
+    const int n = int(profile.size());
+    for (const Vec3i32& t : cap) {
+        its.indices.emplace_back(t[0], t[2], t[1]);
+        its.indices.emplace_back(t[0] + n, t[1] + n, t[2] + n);
+    }
+    for (int i = 0; i < n; ++i) {
+        const int k = (i + 1) % n;
+        its.indices.emplace_back(i, k, k + n);
+        its.indices.emplace_back(i, k + n, i + n);
+    }
+    if (its_volume(its) < 0) its_flip_triangles(its);
+    return its;
+}
+
+// One part cut with a dovetail. False when its surface is not one the booleans can work with.
+static bool dovetail_cut(const indexed_triangle_set& part, const Dovetail& d, float z, indexed_triangle_set& lower, indexed_triangle_set& upper)
+{
+    indexed_triangle_set whole = part;
+    its_merge_vertices(whole);
+    its_remove_degenerate_faces(whole);
+    if (its_num_open_edges(whole) > 0) { LOGE("dovetail: the surface is open"); return false; }
+    const BoundingBoxf3 bb = TriangleMesh(whole).bounding_box();
+    const double volume = its_volume(whole);
+    lower = whole; upper = whole;
+    try {
+        // a part that is all on one side has nothing to lose there, and all of it on the other
+        MeshBoolean::cgal::minus(lower, dovetail_cutter(d, bb, z, true));
+        MeshBoolean::cgal::minus(upper, dovetail_cutter(d, bb, z, false));
+    } catch (const std::exception& e) {
+        LOGE("dovetail: %s", e.what());
+        return false;
+    }
+    const double left = (lower.indices.empty() ? 0. : its_volume(lower)) + (upper.indices.empty() ? 0. : its_volume(upper));
+    // what is lost is the gap, no more
+    const double h = d.slot_depth();
+    const double room = ((d.slot(0) + d.slot(h)) * h - (d.tongue(0) + d.tongue(d.depth)) * d.depth) * bb.size().norm();
+    if (left > volume * 1.001 + 0.01 || left < volume * 0.999 - room - 0.01) {
+        LOGE("dovetail: %.3f mm3 came out as %.3f", volume, left);
+        return false;
+    }
+    return true;
+}
+
+// Where connectors can go on a cut, before it is made. Request: that of cutMesh without `out`, with
+// joints:{type:"plug"|"dowel"|"snap", shape:"round"|"square"|"hexagon", taper, size, depth, gap, count | points:[[u,v]…]}.
+// u, v are the two axes after the cut axis (cut across Z: x, y; across X: y, z; across Y: z, x), or the first two rows of
+// `frame`, from the model centre.
+// Answer: {points:[[u,v]…], fits:[bool…], face:[[u,v,u,v…]…]}: the places suggested for `count` of them, or whether
+// each of `points` will do, and the outline of the cut face. A dovetail is {type:"dovetail", size (its width at the face), depth,
+// gap, shift, across}: one point, its middle.
+FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        json req = json::parse(jstr(env, jreq));
+        const Matrix3d m = cut_turn(req) * read_xf(req);
+        // the same model is asked about again with every move of a slider
+        static CutParts last;
+        static std::string last_key;
+        json key = {{"m", req.contains("paths") ? req["paths"] : req["path"]}, {"o", req.value("object", -1)}, {"xf", req.at("xf")},
+                    {"axis", req.value("axis", 2)}, {"frame", req.value("frame", json())}};
+        if (key.dump() != last_key) {
+            Model model;
+            FileCache files;
+            last = cut_parts(load_merged(model, sources_of(req), req.value("object", -1), files), m, 0);
+            last_key = key.dump();
+        }
+        last.z = (float)req.at("pos").get<double>();
+        last.below.clear(); last.above.clear();
+        last.outline();
+        Joints j = read_joints(req.at("joints"));
+        const bool dovetail = is_dovetail(req);
+        const Dovetail tail = dovetail ? read_dovetail(req["joints"], last) : Dovetail();
+        if (dovetail) j.at.clear();
+        else if (req["joints"].contains("count")) j.at = suggest_joints(last, j, std::min<size_t>(req["joints"]["count"].get<size_t>(), 32));
+        json points = json::array(), fits = json::array(), face = json::array();
+        for (size_t i = 0; i < j.at.size(); ++i) {
+            bool ok = joint_fits(last, j, j.at[i]);
+            for (size_t k = 0; k < i && ok; ++k) ok = (j.at[k] - j.at[i]).norm() > j.apart() - 1e-3;
+            points.push_back({j.at[i].x(), j.at[i].y()});
+            fits.push_back(ok);
+        }
+        if (dovetail) {
+            points.push_back({tail.centre().x(), tail.centre().y()});
+            fits.push_back(dovetail_fits(last, tail));
+        }
+        ExPolygons all;
+        for (const auto& e : last.above) append(all, e);
+        for (const ExPolygon& e : expolygons_simplify(union_ex(all), scale_(0.03)))
+            for (const Polygon& p : to_polygons(e)) {
+                json ring = json::array();
+                for (const Point& q : p.points) { ring.push_back(unscaled(q.x())); ring.push_back(unscaled(q.y())); }
+                face.push_back(ring);
+            }
+        return out(env, json{{"ok", true}, {"points", points}, {"fits", fits}, {"face", face}});
+    } catch (const std::exception& e) {
+        LOGE("cutJoints: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
+// Cut an object with a plane square to one axis, or in any other direction with `frame` (see cut_turn). `pos` is measured
+// along that axis or direction in the object's own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
 // own, so the two sides keep their parts (and with them their filaments); each piece is written as
 // an STL with the transform baked in, all in one frame. Colours painted on the model don't survive.
-// Request: {path | paths[], object?, xf[9], axis 0..2, pos, out:"<path prefix>"}
-// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}]}
+// Request: {path | paths[], object?, xf[9], axis 0..2 | frame[9], pos, out:"<path prefix>", joints?: as for cutJoints, with points}
+// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}], dowel?, dowels?}:
+// the file of one dowel and how many of them the holes take.
 FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::vector<std::string> written;
@@ -3609,11 +4264,7 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         FileCache files;
         ModelObject* mo = load_merged(model, sources_of(req), req.value("object", -1), files);
         const Matrix3d xf = read_xf(req);
-        const int axis = std::clamp(req.value("axis", 2), 0, 2);
-        // A turn that brings the cut axis onto Z, where the engine cuts.
-        Matrix3d turn = Matrix3d::Identity();
-        if (axis == 0) turn << 0, 1, 0,  0, 0, 1,  1, 0, 0;
-        if (axis == 1) turn << 0, 0, 1,  1, 0, 0,  0, 1, 0;
+        const Matrix3d turn = cut_turn(req);
         const Matrix3d back = turn.transpose();
         const float z = (float)req.at("pos").get<double>();
         const std::string prefix = req.at("out").get<std::string>();
@@ -3637,17 +4288,47 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
             sides[side].bb.merge(bb);
             sides[side].triangles += piece.its.indices.size();
         };
-        int part = 0;
-        for (ModelVolume* v : mo->volumes) {
-            if (!v->is_model_part()) continue;
-            TriangleMesh mesh = v->mesh();
-            mesh.transform(v->get_matrix());
-            mesh.transform(Matrix3d(turn * xf), xf.determinant() < 0);
+        CutParts whole = cut_parts(mo, turn * xf, z);
+        // the connectors each part gets on either side of the cut
+        Joints joints;
+        std::vector<std::vector<Vec2d>> low(whole.its.size()), high(whole.its.size());
+        const bool dovetail = is_dovetail(req);
+        Dovetail tail;
+        if (dovetail) {
+            whole.outline();
+            tail = read_dovetail(req["joints"], whole);
+            if (!dovetail_fits(whole, tail)) return out(env, err("The dovetail doesn't fit where it was put"));
+        } else if (req.contains("joints") && req["joints"].is_object()) {
+            joints = read_joints(req["joints"]);
+            whole.outline();
+            for (size_t i = 0; i < joints.at.size(); ++i) {
+                JointPlace at;
+                bool ok = joint_fits(whole, joints, joints.at[i], &at);
+                for (size_t k = 0; k < i && ok; ++k) ok = (joints.at[k] - joints.at[i]).norm() > joints.apart() - 1e-3;
+                if (!ok) return out(env, err("A connector doesn't fit where it was put"));
+                low[at.below].push_back(joints.at[i]);
+                high[at.above].push_back(joints.at[i]);
+            }
+        }
+        for (size_t part = 0; part < whole.its.size(); ++part) {
             indexed_triangle_set upper, lower;
-            cut_mesh(mesh.its, z, &upper, &lower, true);
-            emit(lower, 0, part);
-            emit(upper, 1, part);
-            ++part;
+            if (dovetail) {
+                if (!dovetail_cut(whole.its[part], tail, z, lower, upper))
+                    throw Slic3r::RuntimeError("This model's surface is too damaged for a dovetail. A cut without one, or with pegs, may still work.");
+                emit(lower, 0, int(part));
+                emit(upper, 1, int(part));
+                continue;
+            }
+            cut_mesh(whole.its[part], z, &upper, &lower, true);
+            bool ok = add_joints(lower, z, joints, low[part], !joints.dowel);
+            if (ok && !high[part].empty()) {
+                flip_over(upper, z);
+                ok = add_joints(upper, z, joints, high[part], false);
+                flip_over(upper, z);
+            }
+            if (!ok) throw Slic3r::RuntimeError("This cut face is too damaged for connectors. The cut works without them.");
+            emit(lower, 0, int(part));
+            emit(upper, 1, int(part));
         }
         if (sides[0].paths.empty() || sides[1].paths.empty()) {
             for (auto& path : written) fs::remove(path);
@@ -3660,7 +4341,14 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
                              {"cx", c.x()}, {"cy", c.y()}, {"cz", c.z()}, {"sx", sz.x()}, {"sy", sz.y()}, {"sz", sz.z()},
                              {"triangles", sides[i].triangles}});
         }
-        return out(env, json{{"ok", true}, {"parts", parts}});
+        json answer = {{"ok", true}, {"parts", parts}};
+        if (joints.dowel && !joints.at.empty()) {
+            const std::string path = prefix + "_dowel.stl";
+            if (!its_write_stl_binary(path.c_str(), "dowel", make_dowel(joints))) throw Slic3r::RuntimeError("Couldn't write " + path);
+            answer["dowel"] = path;
+            answer["dowels"] = joints.at.size();
+        }
+        return out(env, answer);
     } catch (const std::exception& e) {
         LOGE("cutMesh: %s", e.what());
         boost::system::error_code ec;
@@ -3725,6 +4413,81 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
         LOGE("splitMesh: %s", e.what());
         boost::system::error_code ec;
         for (auto& path : written) fs::remove(path, ec);
+        return out(env, err(e.what()));
+    }
+}
+
+// Text in a font, or the drawing of an SVG file, as a solid: the outlines are the desktop's own (its emboss tools), made
+// into a mesh of even thickness. It lies in x and y, to be read from above, centred on its middle; one unit across each
+// way (like the forms of add_made_shape, so that a transform gives it its size), or `size` mm when that is given.
+// Everything in a drawing is one outline: its colours don't matter, only what is filled or has a line round it.
+// Request: {text, font:"<path>", gap?: room between letters in % of their height, align?: 0 left, 1 middle, 2 right,
+//  bold?: mm added all round, out} or {svg:"<path>", out}, either with size?:[x, y, z]
+// Answer: {path, w, h, triangles, missing}: how wide and tall it is in mm (text 10 mm high; a drawing as its file says),
+// and the characters the font doesn't have.
+FN(artMesh)(JNIEnv* env, jobject, jstring jreq)
+{
+    std::string path;
+    try {
+        json req = json::parse(jstr(env, jreq));
+        ExPolygons shape;
+        double scale = 1;
+        std::string missing;
+        if (req.contains("svg")) {
+            NSVGimage_ptr image = nsvgParseFromFile(req["svg"].get<std::string>());
+            if (!image || !image->shapes) return out(env, err("There is nothing to draw in this file. Text in it has to be turned into paths first."));
+            Vec2f lo, hi;
+            bounds(*image, lo, hi);
+            const double across = std::max<double>(std::max(hi.x() - lo.x(), hi.y() - lo.y()), 1e-3);
+            // curves to 1/1500 of the drawing, whatever unit it was made in
+            const double fine = across / 1500. / SCALING_FACTOR;
+            NSVGLineParams params{fine * fine};
+            for (ExPolygonsWithId& s : create_shape_with_ids(*image, params)) append(shape, std::move(s.expoly));
+            shape = union_ex(shape);
+            Emboss::heal_expolygons(shape);
+            scale = SCALING_FACTOR;
+        } else {
+            const std::string text = req.at("text").get<std::string>();
+            std::unique_ptr<Emboss::FontFile> file = Emboss::create_font_file(req.at("font").get<std::string>().c_str());
+            if (!file || file->infos.empty()) return out(env, err("This font can't be read"));
+            Emboss::FontFileWithCache font(std::move(file));
+            FontProp prop(10.f);
+            const int align = req.value("align", 1);
+            prop.align.first = align == 0 ? FontProp::HorizontalAlign::left : align == 2 ? FontProp::HorizontalAlign::right : FontProp::HorizontalAlign::center;
+            const double gap = std::clamp(req.value("gap", 0.), -50., 300.);
+            if (gap != 0) prop.char_gap = int(std::lround(gap / 100. * font.font_file->infos.front().unit_per_em));
+            const std::wstring known = boost::nowide::widen(Emboss::create_range_text(text, *font.font_file, 0));
+            std::wstring lacks;
+            for (wchar_t c : boost::nowide::widen(text))
+                if (c > L' ' && known.find(c) == std::wstring::npos && lacks.find(c) == std::wstring::npos) lacks += c;
+            missing = boost::nowide::narrow(lacks);
+            shape = Emboss::text2shapes(font, text.c_str(), prop).expolygons;
+            scale = Emboss::get_text_shape_scale(prop, *font.font_file);
+            // heavier letters, for a font that comes in one weight
+            const double bold = std::clamp(req.value("bold", 0.), 0., 2.);
+            if (bold > 0 && !shape.empty()) { shape = union_ex(offset_ex(shape, float(bold / scale))); Emboss::heal_expolygons(shape); }
+        }
+        if (shape.empty())
+            return out(env, json{{"ok", false}, {"missing", missing}, {"error", missing.empty() ? "There is nothing to print in this" : "This font doesn't have these characters: " + missing}});
+        const BoundingBox bb = get_extents(shape);
+        const double w = bb.size().x() * scale, h = bb.size().y() * scale;
+        if (!(w > 1e-6) || !(h > 1e-6)) return out(env, err("There is nothing to print in this"));
+        for (ExPolygon& e : shape) e.translate(-bb.center());
+        indexed_triangle_set its = Emboss::polygons2model(shape, Emboss::ProjectZ(1.));
+        const auto box = bounding_box(its);
+        const Vec3f lo = box.min.cast<float>(), hi = box.max.cast<float>();
+        Vec3f to(1.f, 1.f, 1.f);
+        if (req.contains("size")) for (int i = 0; i < 3; ++i) to[i] = std::max(0.01f, req["size"].at(i).get<float>());
+        for (Vec3f& v : its.vertices) v = ((v - lo).cwiseQuotient(hi - lo) - Vec3f(0.5f, 0.5f, 0.5f)).cwiseProduct(to);
+        its_remove_degenerate_faces(its);
+        if (its.indices.size() > 400000) return out(env, err("This drawing is too detailed for a phone"));
+        path = req.at("out").get<std::string>();
+        if (!its_write_stl_binary(path.c_str(), "art", its)) throw Slic3r::RuntimeError("Couldn't write " + path);
+        return out(env, json{{"ok", true}, {"path", path}, {"w", w}, {"h", h}, {"triangles", its.indices.size()}, {"missing", missing}});
+    } catch (const std::exception& e) {
+        LOGE("artMesh: %s", e.what());
+        boost::system::error_code ec;
+        if (!path.empty()) fs::remove(path, ec);
         return out(env, err(e.what()));
     }
 }
@@ -3795,7 +4558,8 @@ FN(importStep)(JNIEnv* env, jobject, jstring jreq)
 // {name, parts:[{name, triangles, filament, settings:{}}], runs:[part, paint, count, …], paints:[k…], filament,
 //  origin:[x,y,z], plate: which of its file's plates it stands on (-1: not said),
 //  supports, seam, fuzzy: whether any of that is painted on it,
-//  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}]}.
+//  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}],
+//  layers:[z, height…]: layer heights drawn by hand on the desktop, empty for none}.
 // The triangles of the printable parts come first, in runs that share a part and a painted colour
 // (paint 0 = not painted, k = painted with the file's filament k); a painted part comes as the finer
 // triangles the painting was stored in. After them come those of the volumes that aren't printed
@@ -3858,7 +4622,7 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
     const json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
                        {"origin", {facts.origin.x(), facts.origin.y(), facts.origin.z()}}, {"plate", facts.plate},
                        {"supports", marked[pkSupport]}, {"seam", marked[pkSeam]}, {"fuzzy", marked[pkFuzzy]},
-                       {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}};
+                       {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}, {"layers", facts.layers}};
     jfloatArray tri = env->NewFloatArray((jsize)soup.size());
     if (!tri) return false;
     env->SetFloatArrayRegion(tri, 0, (jsize)soup.size(), soup.data());
@@ -3868,8 +4632,8 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
     return true;
 }
 
-// A layer-height profile edited by hand on the desktop is the one thing a file says about its models
-// that isn't taken up: how many of them have one.
+// How many models of a file have layer heights drawn by hand. They come with each model (see describe_object), but
+// not when several models are read as one.
 int hand_made_profiles(const Model& model)
 {
     int profiles = 0;
@@ -3895,7 +4659,7 @@ FN(ownKeys)(JNIEnv* env, jobject)
 // Returns [String facts, float[] triangles, String info, (triangles, info)…], one pair per model
 // (see describe_object), with facts = {objects: how many the first file holds, colours:["#RRGGBB"…]:
 // the filament colours the project was saved with, profiles: how many of its models have a
-// layer-height profile made by hand, which isn't taken up, plates:[name…]: the plates of a project
+// layer-height profile made by hand, plates:[name…]: the plates of a project
 // that has several}. Null when nothing could be read.
 extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_loadModels(JNIEnv* env, jobject, jstring jpaths, jint pick)
 {

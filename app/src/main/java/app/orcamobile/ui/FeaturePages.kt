@@ -467,6 +467,7 @@ fun ProjectNumberRow(s: AppState, key: String, label: String, default: String, h
     var showHelp by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     fun commit() {
+        if (text == shown) return
         val v = text.trim().replace(',', '.').toFloatOrNull()
         if (v == null || v < 0f || v > 10f) { text = shown; return }
         val clean = if (v == v.toInt().toFloat()) v.toInt().toString() else v.toString()

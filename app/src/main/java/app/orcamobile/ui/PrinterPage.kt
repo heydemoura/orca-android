@@ -53,10 +53,11 @@ import app.orcamobile.PrintWatch
 import app.orcamobile.Sheet
 import app.orcamobile.SpoolOffer
 import app.orcamobile.SpoolPlan
+import app.orcamobile.net.Can
 import app.orcamobile.net.FilamentBox
 import app.orcamobile.net.Heat
 import app.orcamobile.net.JobFile
-import app.orcamobile.net.Moonraker
+import app.orcamobile.net.Printer
 import app.orcamobile.net.PrinterStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -76,9 +77,9 @@ import kotlin.math.roundToInt
 @Composable
 fun PrinterScreen(s: AppState) {
     BackHandler { s.closeDevice() }
-    // the connection was changed from here to a printer that can't be asked
+    // the connection was taken away from here
     LaunchedEffect(s.canWatch) { if (!s.canWatch) s.closeDevice() }
-    val moon = remember(s.host) { Moonraker(s.host) }
+    val moon = remember(s.host) { Printer.of(s.host) }
     var answer by remember(moon) { mutableStateOf<Result<PrinterStatus>?>(null) }
     var file by remember(moon) { mutableStateOf<JobFile?>(null) }
     var box by remember(moon) { mutableStateOf<FilamentBox?>(null) }
@@ -92,6 +93,8 @@ fun PrinterScreen(s: AppState) {
     var confirmCancel by remember { mutableStateOf(false) }
     var heating by remember { mutableStateOf<HeatSpot?>(null) }
     var files by remember { mutableStateOf(false) }
+    var macros by remember { mutableStateOf(false) }
+    var past by remember { mutableStateOf(false) }
     val context = LocalContext.current
     // whether the end of a print is told with a notification (see PrintWatch)
     var told by remember { mutableStateOf(PrintWatch.wanted(context)) }
@@ -133,7 +136,7 @@ fun PrinterScreen(s: AppState) {
         if (!ready) return@LaunchedEffect
         box = withContext(Dispatchers.IO) { runCatching { moon.filaments() }.getOrNull() }
     }
-    // the camera doesn't need Klipper: it is there to look at the printer when Klipper has stopped, too
+    // the camera doesn't need the printer to be ready: it is there to look at one that has stopped, too
     val answered = st != null
     LaunchedEffect(moon, answered) {
         if (answered) camera = withContext(Dispatchers.IO) { moon.hasCamera() }
@@ -143,6 +146,7 @@ fun PrinterScreen(s: AppState) {
         scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching(run) }
             r.exceptionOrNull()?.let { s.toast = it.message ?: "The printer didn't take that" }
+            if (r.isSuccess && (word == "cancel" || word == "stop")) PrintWatch.forget(context.applicationContext)
             pending = null; kick++
         }
     }
@@ -170,10 +174,13 @@ fun PrinterScreen(s: AppState) {
                     st == null -> Trouble(Icons.Outlined.CloudOff, "No answer from the printer", answer?.exceptionOrNull()?.message ?: "${moon.address} didn't answer.",
                         "This page keeps asking, and shows the printer as soon as it is back.")
                     !st.ready -> {
-                        Trouble(Icons.Outlined.ErrorOutline, klippyWords(st.klippy), reflow(st.klippyMessage), "Nothing can be printed until Klipper is ready again.")
-                        if (st.klippy == "shutdown" || st.klippy == "error") FilledTonalButton(onClick = { command("restart") { moon.restartKlipper() } }, enabled = pending == null,
-                            modifier = Modifier.padding(top = 12.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
-                            Icon(Icons.Outlined.RestartAlt, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(if (pending == "restart") "Restarting…" else "Restart Klipper")
+                        val why = st.stopped
+                        Trouble(if (st.health == "startup") Icons.Outlined.HourglassEmpty else Icons.Outlined.ErrorOutline, why?.title ?: "The printer isn't ready", reflow(st.healthMessage), why?.after.orEmpty())
+                        why?.fix?.let { fix ->
+                            FilledTonalButton(onClick = { command("restart") { moon.recover() } }, enabled = pending == null,
+                                modifier = Modifier.padding(top = 12.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
+                                Icon(Icons.Outlined.RestartAlt, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(if (pending == "restart") why.fixing else fix)
+                            }
                         }
                     }
                     else -> JobCard(st, file, pending,
@@ -184,10 +191,12 @@ fun PrinterScreen(s: AppState) {
                 }
             }
             if (st != null && st.ready) {
-                Temperatures(st) { heating = it }
-                ControlsCard(st, moon, pending) { word, run -> command(word, run) }
+                Temperatures(st, Can.Heat in moon.can) { heating = it }
+                if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
             }
             if (st != null) ListRow("Files on the printer", "Print one again, or make room", Icons.Outlined.Folder) { files = true }
+            if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Terminal) { macros = true }
+            if (st != null && Can.History in moon.can) ListRow("Print history", "How past prints ended", Icons.Outlined.History) { past = true }
             if (camera) CameraCard(moon)
             box?.let { SpoolsCard(s, it) { boxAsked++ } }
             val ctx = LocalContext.current
@@ -201,10 +210,12 @@ fun PrinterScreen(s: AppState) {
         heating = null
         command("heat") { when (target) { HeatSpot.Nozzle -> moon.setNozzle(degrees); HeatSpot.Bed -> moon.setBed(degrees); HeatSpot.Chamber -> moon.setChamber(degrees) } }
     }
-    if (files) RemoteFilesSheet(moon, busy = st?.active == true, ready = st?.ready == true, onClose = { files = false }) { name ->
+    if (files) RemoteFilesSheet(moon, busy = st?.active == true, ready = st?.ready == true, onClose = { files = false }) { f ->
         files = false
-        command("start") { moon.start(name); PrintWatch.begin(context.applicationContext, s.host, name) }
+        command("start") { moon.start(f.path); PrintWatch.begin(context.applicationContext, s.host, f.name) }
     }
+    if (macros) MacrosSheet(moon, printing = st?.active == true, onClose = { macros = false }) { m -> macros = false; command("macro") { moon.run(m) } }
+    if (past) HistorySheet(moon) { past = false }
     if (confirmCancel) AlertDialog(
         onDismissRequest = { confirmCancel = false },
         icon = { Icon(Icons.Outlined.Cancel, null, tint = MaterialTheme.colorScheme.error) },
@@ -247,13 +258,6 @@ internal fun reflow(message: String): String {
     return out.toString()
 }
 
-private fun klippyWords(state: String) = when (state) {
-    "startup" -> "Klipper is starting"
-    "shutdown" -> "Klipper has shut down"
-    "error" -> "Klipper reports an error"
-    else -> "Klipper isn't running"
-}
-
 internal fun span(seconds: Double): String = PrintWatch.span(seconds)
 
 internal fun remaining(st: PrinterStatus, file: JobFile?): Double? = PrintWatch.remaining(st, file?.estimate)
@@ -266,6 +270,7 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
         "paused" -> "Paused" to colors.tertiary
         "complete" -> "Finished" to colors.primary
         "cancelled" -> "Cancelled" to colors.onSurface
+        "ended" -> "Print over" to colors.onSurface
         "error" -> "Stopped by an error" to colors.error
         else -> "Ready" to colors.onSurface
     }
@@ -284,6 +289,7 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
         }
     }
     if (!shown) {
+        if (st.jobMessage.isNotEmpty()) Text(st.jobMessage, Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodyMedium)
         Text("A plate sent from here with Print shows on this page while it prints.", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         return
     }
@@ -308,6 +314,7 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
                 if (st.printSeconds >= 60) add("Printing for ${span(st.printSeconds)}")
             }
             "complete" -> add("Took ${span(st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds)}" + (layers?.let { " · $it layers" } ?: ""))
+            "ended" -> add("The printer doesn't say whether it was finished or stopped.")
             "cancelled" -> if (st.printSeconds >= 60) add("Stopped after ${span(st.printSeconds)}")
         }
         if (st.jobMessage.isNotEmpty()) add(st.jobMessage)
@@ -345,13 +352,13 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
 }
 
 @Composable
-private fun Temperatures(st: PrinterStatus, onSet: (HeatSpot) -> Unit) {
+private fun Temperatures(st: PrinterStatus, settable: Boolean, onSet: (HeatSpot) -> Unit) {
     val heats = listOfNotNull(st.nozzle?.let { HeatSpot.Nozzle to it }, st.bed?.let { HeatSpot.Bed to it }, st.chamber?.let { HeatSpot.Chamber to it })
     if (heats.isEmpty()) return
     Row(Modifier.height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         for ((spot, heat) in heats) {
             // a chamber's fan has a target too, but it cools: only what heats is set from here
-            val canSet = if (spot == HeatSpot.Chamber) st.chamberHeats else true
+            val canSet = settable && if (spot == HeatSpot.Chamber) st.chamberHeats else true
             HeatTile(spot.label, heat, Modifier.weight(1f).fillMaxHeight(), if (canSet) ({ onSet(spot) }) else null)
         }
     }
@@ -377,7 +384,7 @@ private fun HeatTile(label: String, heat: Heat, modifier: Modifier, onSet: (() -
 
 /** The camera, live where it can be (else a picture every second and a half), for as long as it is asked for and the page is on screen. */
 @Composable
-private fun CameraCard(moon: Moonraker) {
+private fun CameraCard(moon: Printer) {
     var on by rememberSaveable { mutableStateOf(false) }
     var frame by remember(moon) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(moon) { mutableStateOf(false) }

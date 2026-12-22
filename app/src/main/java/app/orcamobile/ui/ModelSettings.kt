@@ -1,5 +1,7 @@
 package app.orcamobile.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -98,7 +100,8 @@ private fun rememberOwnData(s: AppState): OwnData? {
 /** What a shape that isn't printed is to its model, and what it does while it is in use. */
 internal fun extraKind(e: ModelExtra) = when (e.kind) {
     "modifier" -> "Modifier"
-    "negative" -> "Cut-out"
+    "negative" -> if (e.shape?.art != null) "Engraving" else "Cut-out"
+    "part" -> "Raised"
     "blocker" -> "Support blocker"
     "enforcer" -> "Support enforcer"
     else -> "Seam shape"
@@ -112,9 +115,10 @@ internal fun extraKind(e: ModelExtra) = when (e.kind) {
 private fun extraDoes(e: ModelExtra, d: OwnData, xf: FloatArray): String {
     val shape = e.shape
     return when {
-        shape != null && !e.isModifier -> shapeWords(shape, xf) + if (e.on) "" else " · not used"
+        shape != null && !e.isModifier && e.settings.isEmpty() -> shapeWords(shape, xf) + if (e.on) "" else " · not used"
         !e.on -> "${extraKind(e)} · not used"
         e.kind == "modifier" -> "Modifier · " + if (e.settings.isEmpty()) "changes nothing yet" else d.summary(e.settings)
+        e.kind == "part" -> "Raised · " + d.summary(e.settings)
         e.kind == "negative" -> "Cut out of the model"
         e.kind == "blocker" -> "Keeps supports away"
         e.kind == "enforcer" -> "Supports are built here"
@@ -125,6 +129,7 @@ private fun extraDoes(e: ModelExtra, d: OwnData, xf: FloatArray): String {
 private fun extraIcon(kind: String): ImageVector = when (kind) {
     "modifier" -> Icons.Outlined.ViewInAr
     "negative" -> Icons.Outlined.ContentCut
+    "part" -> Icons.Outlined.TextFields
     "blocker" -> Icons.Outlined.Block
     "enforcer" -> Icons.Outlined.Foundation
     else -> Icons.Outlined.LinearScale
@@ -188,7 +193,8 @@ private fun ColumnScope.ModelPage(
         }
         val fromFile = o.extras.count { !it.made }
         Text(when {
-            o.extras.isEmpty() -> "A box, a cylinder or a sphere that isn't printed itself: where it overlaps the model it changes how the model prints, cuts a piece out of it, or says where supports go."
+            o.extras.isEmpty() -> "Text or a drawing on the model, or a box, a cylinder or a sphere that isn't printed itself: where it overlaps the model it changes how the model prints, cuts a piece out of it, or says where supports go."
+            fromFile == 0 && o.extras.all { it.shape?.art != null } -> "Text and drawings show on the plate the way they will print."
             fromFile == 0 -> "They show see-through on the plate while the model is selected."
             fromFile == o.extras.size -> "These shapes came with the model's file. They show see-through on the plate while the model is selected."
             else -> "Shapes that came with the model's file can be switched off, but not moved. All of them show see-through on the plate while the model is selected."
@@ -219,7 +225,7 @@ private fun ColumnScope.TargetPage(s: AppState, o: PlacedObject, t: OwnTarget, d
     val extra = (t as? OwnTarget.Extra)?.let { o.extras[it.index] }
     when (t) {
         is OwnTarget.Part -> SheetTitle(o.parts[t.index].name, "A part of ${o.name}", onBack)
-        is OwnTarget.Extra -> SheetTitle(extra!!.name.ifBlank { "Modifier" }, "A modifier of ${o.name}", onBack)
+        is OwnTarget.Extra -> SheetTitle(extra!!.name.ifBlank { "Modifier" }, if (extra.isModifier) "A modifier of ${o.name}" else "On ${o.name}", onBack)
         else -> SheetTitle("Height range", o.name, onBack)
     }
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
@@ -227,7 +233,7 @@ private fun ColumnScope.TargetPage(s: AppState, o: PlacedObject, t: OwnTarget, d
             Modifier.fillMaxWidth().toggleable(extra.on, role = Role.Switch) { s.setExtraOn(o.id, (t as OwnTarget.Extra).index, it) }.heightIn(min = 56.dp).padding(horizontal = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Use this modifier", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Text(if (extra.isModifier) "Use this modifier" else "Print it", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
             Switch(extra.on, null)
         }
         if (t is OwnTarget.Range) RangeEnds(s, o, t.index, onMoved)
@@ -236,7 +242,7 @@ private fun ColumnScope.TargetPage(s: AppState, o: PlacedObject, t: OwnTarget, d
         }
         Text(when (t) {
             is OwnTarget.Part -> "This part prints with these settings. The rest comes from the model, then from the process."
-            is OwnTarget.Extra -> "Where this shape overlaps the model, the model prints with these settings."
+            is OwnTarget.Extra -> if (extra?.isModifier == false) "It prints with these settings. The rest comes from the model, then from the process." else "Where this shape overlaps the model, the model prints with these settings."
             else -> "Between the two heights, measured up from the plate, the model prints with these settings. It is ${mm(o.size()[2])} mm tall."
         }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         OwnRows(s, o, t, d)
@@ -247,7 +253,7 @@ private fun ColumnScope.TargetPage(s: AppState, o: PlacedObject, t: OwnTarget, d
         if (t is OwnTarget.Range) TextButton(onClick = { s.removeRange(o.id, t.index); onBack() }, modifier = Modifier.padding(horizontal = 12.dp)) {
             Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Remove this range")
         } else if (extra?.made == true) TextButton(onClick = { s.removeShape(o.id, (t as OwnTarget.Extra).index); onBack() }, modifier = Modifier.padding(horizontal = 12.dp)) {
-            Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Remove this modifier")
+            Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(if (extra.isModifier) "Remove this modifier" else "Remove it")
         } else if (settings.size > 1) TextButton(onClick = { s.clearOwn(o.id, t) }, modifier = Modifier.padding(horizontal = 12.dp)) {
             Icon(Icons.Outlined.Close, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Take all ${settings.size} away")
         }
@@ -337,7 +343,18 @@ private fun ColumnScope.ShapePicker(s: AppState, o: PlacedObject, d: OwnData, on
         s.openShape(i, ShapeTab.Form)
     }
     SheetTitle("Add a shape", "To ${o.name}", onBack)
+    val drawing = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) s.openDrawing(o.id, uri) }
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+        listOf(
+            Triple(Icons.Outlined.TextFields, "Text", "Raised on the model or cut into it, in a filament of its own if you like."),
+            Triple(Icons.Outlined.Draw, "Drawing", "The outlines of an SVG file: a logo, a symbol."),
+        ).forEachIndexed { i, (icon, title, does) ->
+            ListItem(
+                headlineContent = { Text(title) }, supportingContent = { Text(does) }, leadingContent = { Icon(icon, null, tint = MaterialTheme.colorScheme.primary) },
+                trailingContent = { Icon(Icons.Filled.Add, null) }, colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable(onClickLabel = "Add") { if (i == 0) s.openText(o.id) else drawing.launch(arrayOf("*/*")) },
+            )
+        }
         listOf(
             Triple("modifier", "Modifier", "Where it overlaps the model, the model prints with other settings: denser infill, more walls, another filament."),
             Triple("negative", "Cut-out", "Its form is taken out of the model: a hole, a slot, a pocket."),
@@ -353,7 +370,7 @@ private fun ColumnScope.ShapePicker(s: AppState, o: PlacedObject, d: OwnData, on
                 modifier = Modifier.clickable(onClickLabel = "Add") { add(kind) },
             )
         }
-        Text("It starts as a box in the middle of the model. Next you give it its form (box, cylinder or sphere), its size and its place, with the model in view.",
+        Text("A modifier, a cut-out or a support shape starts as a box in the middle of the model. Next you give it its form (box, cylinder or sphere), its size and its place, with the model in view.",
             Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
@@ -379,6 +396,7 @@ private fun RangeEnds(s: AppState, o: PlacedObject, index: Int, onMoved: (OwnTar
             val shown = mm(value)
             var text by remember(shown) { mutableStateOf(shown) }
             fun commit() {
+                if (text == shown) return
                 val v = text.trim().replace(',', '.').toFloatOrNull()
                 // an end may not cross the other one: the value goes back to what it was
                 if (v == null || v < 0f || (end == 0 && v >= r.to) || (end == 1 && v <= r.from)) { text = shown; return }

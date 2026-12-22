@@ -18,13 +18,13 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **Open models** (STL, STEP, OBJ, 3MF, AMF) from the phone or straight from another app, and lay out several plates.
 * **Edit and paint**: move, rotate, scale, cut, arrange; paint filament colours, supports, seams and fuzzy skin.
 * **Slice with Orca's own presets**, multi-material included, and check the G-code layer by layer.
-* **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch a
-  Klipper printer work.
+* **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch
+  it print.
 
 ## Status
 
 > [!NOTE]
-> **Early preview (0.13.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.19.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -44,16 +44,14 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink and Duet, over the local network. |
-| Printer page | Klipper/Moonraker only: status, progress, pause, resume, cancel, temperatures, fan, speed, flow, nozzle height, moving the head, live camera, the files on the printer, a notification when a print ends, and the spools in a CFS or similar unit. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all four. Temperatures, fan, speed, flow, moving the head and emergency stop on Klipper, OctoPrint and Duet; the camera on Klipper, OctoPrint and PrusaLink; macros on Klipper and Duet; the print history and the spools in a CFS or similar unit on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* The printer page for OctoPrint, PrusaLink and Duet (they are sent to, not watched).
-* A few desktop tools (connectors on cuts, text and SVG, hand-edited layer
-  heights). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (painting by height range, painting inside a cut). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -65,9 +63,19 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   square to X, Y or Z (keep either or both halves), duplicate, arrange. Auto-orient is Orca's own, except that
   faces hidden between the parts of one model are left out, so a part resting on another is not taken for an
   overhang (`outer_mesh` in `native/jni/orcacore.cpp`).
+* **Connectors on a cut**: pegs on one piece with holes in the other (round, square or hexagonal, straight or
+  tapered), or holes in both and dowels put on the plate as models of their own. Size, depth and the gap around them
+  can be set. The app places them, or you tap them on and off a drawing of the cut face. One is only accepted where
+  there is solid material all round it, so a hole never comes out of the side or into a cavity. The cut face is made
+  again with the holes in it, so every piece stays one closed mesh (`cutJoints`, `add_joints`).
+* **Snaps and dovetails**: split pegs that bend together and click into their holes, or a tongue along the whole cut
+  face that slides into a slot in the other piece (width, depth, gap, which way it runs, and a tap to move it). The
+  dovetail is made with the same exact booleans (CGAL) the desktop has, and refused where it wouldn't have walls.
 * **STEP files**: read by the desktop's own reader and meshed once, when they come in, with the desktop's default
   fineness (0.003 mm); each solid is a part. A file that would come to more than 1.5 million triangles is meshed
   more coarsely until it doesn't (`importStep`).
+* **Cuts at an angle** (Cut, Tilt and Turn): the plane leans about the middle of the model, by finger or by typed
+  degrees, with pegs or dowels square to the cut face. The top piece of such a cut is put down standing on it.
 * **Taking a model apart** (Cut, Take apart): into models of their own (its parts, or the pieces that don't touch each
   other) or into parts of the same model. Every piece stays where it was; one that stood on another is put beside it.
   Up to 60 pieces (`splitMesh`).
@@ -93,8 +101,12 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   (shared nozzle, manual filament change, change G-code and times), and the desktop preference that lets
   filaments with unlike temperatures print together.
 * **Supports** and **fuzzy skin** have pages of their own that show the rows the desktop tabs would show for the
-  current choices. **Variable layer height** is per model (Layers tool): Orca's adaptive layers with a quality
-  slider and smoothing, drawn as a graph.
+  current choices. **Variable layer height** is per model (Layers tool): either from
+  the shape (Orca's adaptive layers with a quality slider and smoothing, drawn as a graph) or **by hand**: drag on
+  the graph, up for thicker layers and down for finer ones, or type a height, a layer height and how far the change
+  reaches. The height you are at shows as a plane on the model. Smooth, Make even and Undo are there too. Layers stay
+  within what the printer allows, the first layer keeps its own height, and what you drew stretches with the model
+  when you resize it.
 * **Settings of one model** (the sliders on a selected model): a model can print with settings of its own in
   place of the process's, each of its parts with settings of its part, and a stretch of its height (a **height
   range**, from and to in mm) with a layer height and settings of that stretch. Any setting Orca takes per object
@@ -113,6 +125,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   measured up from the plate, and a typed number is taken as it is. Afterwards it belongs to the model: it turns,
   resizes and is copied with it, and stays where it is when a part is added. Adding an enforcer to a model that
   prints without supports switches them on for that model alone, only where they are asked for.
+* **Text and drawings**: words in any font of the phone, or one you bring in (TTF, OTF), and SVG drawings, raised on
+  a model, engraved in it, or as a model of their own. Choose the words and the size, then tap the face where they go:
+  they stand upright on it, and can be moved, turned, resized and reworded later. Raised ones can print in a filament
+  of their own. The height of text is that of a capital letter, in millimetres. An SVG opened like a model becomes a
+  2 mm thick plate of the drawing. Letters are shaped by Orca's own emboss code (`artMesh`, `add_made_shape`).
 * **Profiles**: every printer, filament and process preset OrcaSlicer ships (`PresetBundle`), bed types included.
   Each preset has a short list of the settings people change on a phone, and "All settings" for the rest;
   changes are kept as overrides on top of the preset, are used for slicing as they are, and can come along
@@ -155,8 +172,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **A project as a 3MF file** ("Share" and "Save to phone" in the Projects sheet, for any plate with a model on
   it): the file is what "Save project" gives on the desktop, written by Orca's own 3MF code (`store_bbs_3mf`,
   called from `saveProject` in `native/jni/orcacore.cpp`): the models in their parts, with names, places, paint,
-  settings of their own, modifiers and the other shapes, height ranges and the layer heights of a model with
-  adaptive layers; every setting of the printer, the filaments and the process as they would be sliced, with the
+  settings of their own, modifiers and the other shapes, height ranges and layer heights that vary, drawn by
+  hand or from the shape; every setting of the printer, the filaments and the process as they would be sliced, with the
   list of what was changed on each preset; filament colours, purge volumes and the tower's place; and the plate's
   picture. How the printer is reached (address, key) is left out. Opened in this app again, such a file is read
   like any project from the desktop: its models, and an offer to take its settings.
@@ -182,26 +199,34 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   goes into the tower and purging, and a lighter drawing while the view moves on slow GPUs.
 * **Sending**: Klipper/Moonraker, OctoPrint, PrusaLink and Duet (standalone and SBC). Printers are found by mDNS
   and, for Moonraker, by asking each address of the local network. "Print" asks before it starts the machine and
-  reports what the printer answered (started, queued, or only uploaded). A Klipper printer is first asked what
+  reports what the printer answered (started, queued, or only uploaded). The printer is first asked what
   it is doing: one that is printing, paused or not ready is offered the file for later ("Upload only") instead
-  of a print it can't take. The other host types are not asked yet.
+  of a print it can't take.
 * **The plate's picture in the G-code**: the thumbnails a printer profile asks for (its `thumbnails` setting:
   sizes, and PNG, JPG or QOI) are in the file, so the printer's screen and its web page show the print next to
   its name. The desktop takes them from its OpenGL view; there is none where the engine slices on a phone, so
   the engine draws them itself (`draw_picture` in `native/jni/orcacore.cpp`, a small depth-buffered rasteriser):
   the models seen from the front left as in the desktop's picture, lit the same way, in their filament colours,
   part by part and with what was painted. Bambu printers take theirs from the project file, as on the desktop.
-* **The printer's page** (Klipper/Moonraker, `ui/PrinterPage.kt`, `net/Moonraker.kt`): the desktop's Device tab
+* **The printer's page** (`ui/PrinterPage.kt`): the desktop's Device tab
   cut down to what is looked at from a phone. The Wi-Fi icon of the plate, and "Watch" after a print was sent,
   open it: the job with its picture, how far it is, the layer, the time left and when it will be done; nozzle,
   bed and chamber temperatures, set with a tap (up to the limit in the printer's own configuration); pause,
   resume and cancel (asked first); live video from the camera, or a picture every second and a half where there is
-  none, switched on by hand; Klipper's own words when it is starting, shut down or in error, with a button to
-  restart it, and a plain message when nothing answers; a link to the printer's own web page. The printer is
+  none, switched on by hand; the printer's own words when it is starting, stopped or in error, with a button to
+  restart or reconnect it, and a plain message when nothing answers; a link to the printer's own web page. The printer is
   asked every two seconds while the page is on screen.
   * **Controls** (`ui/PrinterControls.kt`), folded away until wanted: fan, light and the emergency stop (asked
     first); speed, flow and the nozzle's height in 0.02 mm steps while it prints; homing, moving the head and letting
     go of the motors while it doesn't.
+  * **What each system lets the app do** (`net/Printer.kt`, one class for each: `Moonraker.kt`, `OctoPrint.kt`,
+    `PrusaLink.kt`, `Duet.kt`). PrusaLink shows temperatures and controls the job, and lets nobody set a temperature or
+    move the head. OctoPrint doesn't say how fast the fan turns, which speed is set or whether the axes are homed: a dash
+    stands for what isn't known. A Duet needs RepRapFirmware 3; on its own (without a Raspberry Pi) it doesn't say
+    whether the last print was finished or stopped, and the page and the notification say so.
+  * **Macros** (Klipper and Duet): those in the printer's configuration, run after a second tap with their own default
+    values. Klipper's helpers (a name starting with `_`) and its replacements for standard commands are left out.
+  * **Print history** (Klipper): the last 50 prints, how each ended, how long it took and the filament it used.
   * **Files on the printer**: the G-code it holds, newest first, to start again or delete.
   * **"Tell me when it ends"** (`PrintWatch.kt`): a notification when the print ends, pauses or fails, also with the
     app closed. No service stays running: the phone looks when the print should be done and every ten minutes at
@@ -247,7 +272,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 
 * `app/` – Kotlin + Compose app: plates (3D view, model tools, filament slots), projects, preset pickers and
   settings editors, G-code preview with a layer slider, network upload/print
-  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what a Klipper printer is doing.
+  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what the printer is doing.
 * `native/` – how `liborcacore.so` is built:
   * `docker/Dockerfile` – build container (Debian trixie + cmake/ninja/autotools), used with NDK r27d.
   * `toolchains/<abi>.cmake` – NDK toolchain wrappers (API 28, c++_static).
@@ -292,18 +317,22 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 * Painting: the desktop's height-range and gap-fill tools, its flat circle brush (the brush here is its sphere,
   which follows the surface round an edge), and painting inside a model through a section cut.
-* Editing the variable layer height by hand (only the adaptive recipe).
-* Cut: connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted.
+* Cut: several dovetails side by side, and one that narrows along its way. A cut drops what was painted and
+  layer heights drawn by hand.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
-  (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view, text and SVG tools.
-* From 3MF projects: layer heights edited by hand are counted and named, not used. A project's own presets are
+  (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view.
+* Text and drawings: they stay flat, so on a round surface they don't follow the curve. The colours of an SVG are not
+  told apart, and text inside one has to be turned into paths first. A cut drops them. In a 3MF they travel as shapes:
+  the words can't be changed after opening it.
+* From 3MF projects: layer heights edited by hand come with a model that is opened as one model; where several models
+  are read as one they are named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
 * Projects: no folders, search or sorting; the app does not sync
   or back up projects itself, so a project leaves the phone as a 3MF file. That file holds no sliced result (the
-  desktop slices it again). Read back into this app, a model's adaptive-layer recipe is not found again (the
-  heights it gave are in the file, and are counted as "edited by hand").
+  desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
+  a drawing by hand: the same layers, without the quality slider that made them.
 * Several plates: the plates side by side on
   screen and dragging a model from one to the next, changing their order, and what the desktop sets per plate
   (plate type, print sequence, a locked plate). Plates from a file are always added after the ones there. A
@@ -318,8 +347,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the page). The
   values a page opens with are the last ones sliced, also after a change of printer ("Back to Orca's values"
   brings that printer's).
-* The printer's page: OctoPrint, PrusaLink and Duet printers (they are sent to, not watched); macros and the console,
-  the print history, webcams that only offer WebRTC (those show as still pictures), and a spool manager (Spoolman).
+* The printer's page: the console and values for a macro, a Duet's camera, PrusaLink with a user name and password (it
+  takes the API key), webcams that only offer WebRTC (those show as still pictures), and a spool manager (Spoolman).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
 * Bambu Lab LAN printing, Creality Print on
@@ -370,8 +399,20 @@ What the page can change was checked against the same simulator, extended to car
 and turned off, fan, speed, flow, nozzle height, light, homing, moving the head, letting go of the motors, starting and
 deleting a file it holds, the emergency stop and the restart after it, live video, and the notifications that a print
 ended or was paused arriving with the app closed. None of these commands was sent to a real printer.
+OctoPrint's page was checked against the real server (OctoPrint 2.0.3) with its own virtual printer, each command looked
+up in its serial log. PrusaLink and Duet (on its own and with a Raspberry Pi) were checked against simulators written from
+their published specifications, not against real ones. For each, a print was started from the app, and the notification that it
+ended came with the app closed.
 STEP files were checked with four from Orca's own sources (a bracket, an assembly of three solids, a cone, a surface
-model) and a broken one, one of them sliced to G-code; none of them is a large assembly. Taking apart was checked with a box, its lid and two pins
+model) and a broken one, one of them sliced to G-code; none of them is a large assembly. Connectors were checked by cutting
+eight models (blocks turned, stretched and mirrored, a twisted vase, a tube, two parts in one model, blocks with a hidden cavity, a
+ball of 357,000 triangles) across X, Y and Z: every piece closed, the volumes of pegs and holes within 2 % of what
+was asked for, and places too near a side, a cavity or each other refused. No connector has been printed, so the gap
+that fits best is not known yet: 0.15 mm on every side is a guess to start from.
+Text and drawings were checked with several fonts, accented letters, letters a font lacks, and filled, outlined and broken SVG
+files: every mesh closed and of the size asked for; in the G-code of a block, the raised letters print in their own
+filament on their own layers only and the engraved ones are left out of its top. None has been printed yet.
+Taking apart was checked with a box, its lid and two pins
 in one file, turned by 45°. Slicing all plates: three plates, one of them refused, one cancelled midway, and a change
 to one plate leaving the others sliced.
 Long jobs were checked on the VM with the app sent to the background: the service, its wake lock and the
@@ -402,7 +443,8 @@ Creality and a Bambu printer, a project whose printer preset does not exist (it 
 says so), and model files kept while a project uses them and gone afterwards. The 3MF file was checked three
 ways. Read back by this app: a plate with a painted model and one with settings of its own, a modifier, a
 cut-out, a height range and adaptive layers, edits on the process, on two of four filaments and on the printer
-came back with all of it but the adaptive-layer recipe, the settings as an offer listing exactly those edits.
+came back with all of it (the adaptive layers as heights drawn by hand, since 0.17.0), the settings as an offer
+listing exactly those edits.
 Opened by the desktop: the official OrcaSlicer 2.5.4 for Linux, run in a container, opened such a file in its
 window with the printer, the four filaments in their colours, the process, both models and the tower in place.
 And sliced by the desktop from the command line, next to the phone's own slice of the same plate: every setting
@@ -412,6 +454,20 @@ two-model plate and for the plate with own settings, shapes and edits; the plate
 a prime tower is refused by both in the same words. The moves themselves are not the same line for line (where
 some paths start differs between the two builds). Not tried: a desktop older than the engine here (the file says
 2.5.4), Bambu Studio, and the desktop of the phone's owner.
+Cuts at an angle were checked on the VM (0.18.0): twelve through the app's own engine, in all three directions, on
+turned, stretched and mirrored models, with pegs and dowels: both pieces closed, each on its own side of the plane to
+0.002 mm, adding up to the whole, connectors of the right volume square to the face. One made in the app was sliced,
+the top piece printing its first layer over the whole cut face. None was printed.
+Snaps and dovetails were checked the same way (0.19.0): five cuts with snaps and eleven with a dovetail, level and at an
+angle, up to a ball of 357,000 triangles: every piece closed, the volumes as worked out by hand, the two halves of a dovetail
+apart by the gap and nothing else, and those without room for their walls refused. None was printed, so how firmly a
+snap holds is not known.
+Layer heights drawn by hand were checked on the VM (0.17.0): eight blocks with drawings of every kind (a slope, a
+step, one stretched to twice its height, one beyond the printer's limits, a broken one, a block on its side) sliced
+on one plate, and every layer in the G-code compared with its drawing: at most 0.0001 mm apart. The same for one
+drawn with a finger, and for one that came in a 3MF in the desktop's format. A project saved as a 3MF and opened again brought every
+drawing back, and a dome with adaptive layers sliced to the same layers from that file. Nothing was printed with
+it yet.
 Several plates were checked on the VM: plates added, renamed, duplicated and removed, a model moved to another
 plate and to a new one, one that had no spot given placed when its plate was
 shown, the app stopped and started in between, a filament removed while a model on another plate named it (in

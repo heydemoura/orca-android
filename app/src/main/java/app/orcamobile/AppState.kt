@@ -22,6 +22,8 @@ import app.orcamobile.model.HeightRange
 import app.orcamobile.model.LayerRecipe
 import app.orcamobile.model.Mat3
 import app.orcamobile.model.Mesh
+import app.orcamobile.model.ART_SINK
+import app.orcamobile.model.Art
 import app.orcamobile.model.MadeShape
 import app.orcamobile.model.ModelExtra
 import app.orcamobile.model.ModelPart
@@ -46,7 +48,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sqrt
+import kotlin.math.roundToInt
 
 data class PrinterModel(val vendor: String, val model: String, val name: String, val nozzles: List<String>, val presets: List<String>)
 data class Bed(val w: Float, val d: Float, val h: Float, val originX: Float = 0f, val originY: Float = 0f)
@@ -108,7 +116,7 @@ data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val
 }
 
 enum class Screen { Plate, Preview, Device }
-enum class Sheet { None, Printer, Filament, Process, Object, ModelSettings, Shape, Connection, Setup, Calibration, Projects, About, Sliced }
+enum class Sheet { None, Printer, Filament, Process, Object, ModelSettings, Shape, Art, Connection, Setup, Calibration, Projects, About, Sliced }
 /** A refusal from Orca's checks before slicing. [kind] "mixed_temps" is the one the app can lift on request. */
 /** [title] where the dialog should not say that Orca refused the plate: a job that was cut short, for one. */
 class SliceProblem(val message: String, val kind: String, val title: String? = null)
@@ -133,11 +141,11 @@ class ImportReport(val imported: List<ImportedPreset>, val skipped: List<Pair<St
 /**
  * What the models of a file bring along besides their shapes: [settings] of them have settings of their own (theirs
  * or their parts'), there are [modifiers] modifiers and [others] other volumes that aren't printed (negative parts,
- * support blockers and enforcers, seam shapes), and [ranges] of them have height ranges. All of that comes with the
- * models. [profiles] of them have layer heights drawn by hand on the desktop, the one thing that is not taken up.
+ * support blockers and enforcers, seam shapes), [ranges] of them have height ranges and [drawn] layer heights drawn by hand. All of that comes with the
+ * models, except the layer heights of [profiles] of them: they can't be used when several models are read as one.
  */
-data class FileOwn(val settings: Int = 0, val modifiers: Int = 0, val others: Int = 0, val ranges: Int = 0, val profiles: Int = 0) {
-    val any: Boolean get() = settings + modifiers + others + ranges > 0
+data class FileOwn(val settings: Int = 0, val modifiers: Int = 0, val others: Int = 0, val ranges: Int = 0, val profiles: Int = 0, val drawn: Int = 0) {
+    val any: Boolean get() = settings + modifiers + others + ranges + drawn > 0
 
     /** What came along, in words: "settings of its own, 2 modifiers and a height range". [models]: how many models the file put on the plate. */
     fun words(models: Int): String {
@@ -146,7 +154,8 @@ data class FileOwn(val settings: Int = 0, val modifiers: Int = 0, val others: In
             if (settings == 0) null else if (models == 1) "settings of its own" else if (settings == 1) "settings of its own on 1 model" else "settings of their own on $settings models",
             if (modifiers > 0) n(modifiers, "a modifier", "modifiers") else null,
             if (others > 0) n(others, "a cut-out or support shape", "cut-outs or support shapes") else null,
-            if (ranges == 0) null else if (models == 1) "height ranges" else n(ranges, "height ranges on 1 model", "models with height ranges"))
+            if (ranges == 0) null else if (models == 1) "height ranges" else n(ranges, "height ranges on 1 model", "models with height ranges"),
+            if (drawn == 0) null else if (models == 1) "layer heights drawn by hand" else n(drawn, "layer heights drawn by hand on 1 model", "models with layer heights drawn by hand"))
         return if (list.size < 2) list.joinToString("") else list.dropLast(1).joinToString(", ") + " and " + list.last()
     }
 }
@@ -189,8 +198,91 @@ enum class ObjectTab(val label: String) { Move("Move"), Rotate("Rotate"), Scale(
 /** What is set on a shape made in the app, in the order it is made: what it is, how big, where, and which way it is turned. */
 enum class ShapeTab(val label: String) { Form("Form"), Size("Size"), Place("Place"), Turn("Turn") }
 
-/** A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object. */
-data class CutPlan(val axis: Int, val pos: Float)
+/** What text or a drawing is to be: raised on a model, cut into it, or a model of its own. */
+enum class ArtUse(val label: String, val kind: String) { Raised("Raised", "part"), Engraved("Engraved", "negative"), Alone("On its own", "") }
+
+/**
+ * Text or a drawing as the sheet for it has it. [on]: the model it goes on, if any; [edit]: which of that model's shapes
+ * it changes, or -1 for a new one. A drawing has its [svg] file and no text. [height] and [depth] are in mm.
+ */
+data class ArtDraft(
+    val on: Long?, val use: ArtUse, val text: String = "", val svg: File? = null, val name: String = "", val font: String = "", val gap: Float = 0f,
+    val align: Int = 1, val bold: Boolean = false, val height: Float = 10f, val depth: Float = 1f, val edit: Int = -1,
+)
+
+/** Text or a drawing that is made and waits for a tap on the model that says where it goes; [index]: the one that moves there, or -1. */
+class ArtToPlace(val on: Long, val art: Art, val kind: String, val height: Float, val depth: Float, val index: Int = -1)
+
+/** A font on the phone, or one the person brought in. */
+class Font(val path: String, val name: String)
+
+/**
+ * A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object, in
+ * the middle of it. With [near] the camera closes in on it. [tilt] leans the plane, in degrees, about a line across the
+ * cut face; [turn] is where that line points: 0 along the first axis after the cut axis, 90 along the second.
+ */
+data class CutPlan(val axis: Int, val pos: Float, val near: Boolean = false, val tilt: Float = 0f, val turn: Float = 0f) {
+    /** The two directions of the cut face and the one square to it, in rows. Level, they are the axes themselves. */
+    val frame: DoubleArray by lazy {
+        val f = DoubleArray(9); for (i in 0..2) f[i * 3 + (axis + 1 + i) % 3] = 1.0
+        if (tilt != 0f) {
+            val a = Math.toRadians(tilt.toDouble()); val b = Math.toRadians(turn.toDouble())
+            val k = DoubleArray(3) { cos(b) * f[it] + sin(b) * f[3 + it] }
+            for (r in 0..2) {
+                val v = DoubleArray(3) { f[r * 3 + it] }
+                val along = k[0] * v[0] + k[1] * v[1] + k[2] * v[2]
+                for (i in 0..2) f[r * 3 + i] = v[i] * cos(a) + (k[(i + 1) % 3] * v[(i + 2) % 3] - k[(i + 2) % 3] * v[(i + 1) % 3]) * sin(a) + k[i] * along * (1 - cos(a))
+            }
+        }
+        f
+    }
+
+    /** The place on [o] the plane goes through whatever its tilt, from the middle of the model. */
+    fun pivot(o: PlacedObject) = DoubleArray(3) { if (it == axis) (o.rb[it] + pos).toDouble() else (o.rb[it] + o.rb[it + 3]) / 2.0 }
+
+    /** How far from the middle of the model [o] the plane is, square to it. */
+    fun level(o: PlacedObject): Double { val p = pivot(o); return frame[6] * p[0] + frame[7] * p[1] + frame[8] * p[2] }
+
+    /** Places on the cut face of the one mean something on that of the other. */
+    fun faces(c: CutPlan) = axis == c.axis && tilt == c.tilt && turn == c.turn
+}
+
+/** How the two pieces of a cut find each other: pegs on one and holes in the other, holes in both and loose dowels, pegs that click in, or a tongue that slides into a slot. */
+enum class JointKind(val label: String, val id: String) { Pegs("Pegs", "plug"), Dowels("Dowels", "dowel"), Snaps("Snaps", "snap"), Dovetail("Dovetail", "dovetail") }
+enum class JointShape(val label: String, val id: String, val sides: Int) { Round("Round", "round", 48), Square("Square", "square", 4), Hexagon("Hexagon", "hexagon", 6) }
+
+/**
+ * The connectors asked for on a cut. [size] is their width across the flats, [depth] how far they go into a piece, [gap] the
+ * room on every side of them. A dovetail is one, [size] wide at the cut face, [shift] mm from the middle of it; it runs along the
+ * second direction of the face, or the first with [across]. [own]: where the person put them (u, v of the cut face), or null to have [count] placed.
+ */
+data class JointPlan(
+    val kind: JointKind, val size: Float, val depth: Float, val shape: JointShape = JointShape.Round, val taper: Boolean = false,
+    val gap: Float = 0.15f, val count: Int = 2, val own: List<Pair<Float, Float>>? = null,
+    val across: Boolean = false, val shift: Float = 0f,
+    /** Size and depth are the app's own first guess, which may be made smaller until there is room. */
+    val guess: Boolean = false,
+)
+
+/** What the engine found for a [plan] on a [cut]: where the connectors go, which of them fit there, and the outline of the cut face. */
+class JointSpots(val of: Long, val cut: CutPlan, val plan: JointPlan, val at: List<Pair<Float, Float>>, val fits: List<Boolean>, val face: List<FloatArray>) {
+    /** Half as wide as the tongue of a dovetail is at its top. */
+    private val flare get() = plan.size / 2 + plan.depth / sqrt(3f)
+
+    /** The outline of connector [i] on the cut face, as u, v pairs; of a dovetail, how much of the face it takes at its widest. */
+    fun outline(i: Int): FloatArray {
+        if (plan.kind == JointKind.Dovetail) {
+            val along = if (plan.across) 0 else 1
+            val a = face.minOfOrNull { r -> (along until r.size step 2).minOf { r[it] } } ?: 0f
+            val b = face.maxOfOrNull { r -> (along until r.size step 2).maxOf { r[it] } } ?: 0f
+            val c = if (plan.across) at[i].second else at[i].first
+            return if (plan.across) floatArrayOf(a, c - flare, b, c - flare, b, c + flare, a, c + flare) else floatArrayOf(c - flare, a, c + flare, a, c + flare, b, c - flare, b)
+        }
+        val n = if (plan.kind == JointKind.Snaps) 48 else plan.shape.sides
+        val r = plan.size / 2 / cos(PI / n)
+        return FloatArray(n * 2) { k -> val a = 2 * PI * (k / 2 + 0.5) / n; (if (k % 2 == 0) at[i].first + r * cos(a) else at[i].second + r * sin(a)).toFloat() }
+    }
+}
 
 /** What can be painted on a model, in the engine's order. */
 enum class PaintKind(val label: String) { Colour("Colour"), Supports("Supports"), Seam("Seam"), Fuzzy("Fuzzy skin") }
@@ -308,8 +400,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var objectTab by mutableStateOf(ObjectTab.Move)
     /** When on, the next tap on the selected model lays the tapped face on the bed. */
     var layFlatMode by mutableStateOf(false)
+    var artDraft by mutableStateOf<ArtDraft?>(null)
+    var artToPlace by mutableStateOf<ArtToPlace?>(null)
     /** The cut plane to show on the selected object while the cut tool is open. */
     var cutPlan by mutableStateOf<CutPlan?>(null)
+    var jointPlan by mutableStateOf<JointPlan?>(null)
+    var jointSpots by mutableStateOf<JointSpots?>(null)
     /** Where the sheet of the selected model's own settings opens: on the model, or straight at one of its parts, modifiers or ranges. */
     var ownStart by mutableStateOf<OwnTarget>(OwnTarget.Model)
         private set
@@ -413,8 +509,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var uploadProgress by mutableStateOf(0f)
     /** What happened to the current G-code file, e.g. "Sent to http://… · printing". Cleared by a new slice. */
     var sendStatus by mutableStateOf<String?>(null)
-    /** The printer in use is one the app can watch and ask about its spools: a Klipper printer. */
-    val canWatch: Boolean get() = host.configured && host.type == HostType.Moonraker
+    /** There is a printer to show on its page. */
+    val canWatch: Boolean get() = host.configured
+    /** The printer in use is one that can be asked about its spools: a Klipper printer. */
+    val asksSpools: Boolean get() = host.configured && host.type == HostType.Moonraker
     /** The screen the printer page was opened from, which Back leads to. */
     private var deviceBack = Screen.Plate
     /** The printer's spools, shown with what taking them would change until the user has said yes or no. */
@@ -978,9 +1076,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
         return dst
     }
 
-    private fun unreadable(name: String) = "Couldn't read $name. Supported: STL, STEP, 3MF, OBJ, AMF and G-code."
+    private fun unreadable(name: String) = "Couldn't read $name. Supported: STL, STEP, 3MF, OBJ, AMF, SVG and G-code."
+
+    private fun isSvg(name: String) = name.endsWith(".svg", true)
 
     private fun isStep(name: String) = name.endsWith(".step", true) || name.endsWith(".stp", true)
+
+    /** A file that can't be used for a reason worth telling. */
+    private class UnreadableFile(message: String) : IllegalArgumentException(message)
 
     /** A picked file as the engine reads it back every time: [files] with what each is called, or no names where the file says. */
     private class Readied(val files: List<File>, val names: List<String>?)
@@ -990,6 +1093,18 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * own, and [copy] isn't needed any more. Any other file is ready as it is. Throws when there is no solid in it.
      */
     private suspend fun readied(copy: File, name: String): Readied {
+        if (isSvg(name)) try {
+            // a drawing becomes a plate 2 mm thick, as wide as its file says when that is a size to print
+            val out = File(copy.absolutePath.substringBeforeLast('.') + ".stl")
+            val req = JSONObject().put("svg", copy.absolutePath).put("out", out.absolutePath)
+            val r = withContext(engine) { JSONObject(OrcaCore.artMesh(req.toString())) }
+            if (!r.optBoolean("ok")) throw UnreadableFile(r.optString("error"))
+            val w = r.getDouble("w"); val h = r.getDouble("h")
+            val k = if (max(w, h) in 10.0..200.0) 1.0 else 60.0 / max(w, h)
+            val made = withContext(engine) { JSONObject(OrcaCore.artMesh(req.put("size", JSONArray().put(w * k).put(h * k).put(2.0)).toString())) }
+            if (!made.optBoolean("ok")) throw UnreadableFile(made.optString("error"))
+            return Readied(listOf(out), listOf(name.substringBeforeLast('.')))
+        } finally { copy.delete() }
         if (!isStep(name)) return Readied(listOf(copy), null)
         val said = busy
         busy = "Meshing $name"
@@ -1032,7 +1147,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val dst = copyIn(uri, name)
             var ready: Readied? = null
             val added = try { ready = readied(dst, name); addModelFiles(ready.files, name.substringBeforeLast('.'), ready.names) }
-            catch (e: Exception) { dst.delete(); ready?.files?.forEach { it.delete() }; toast = unreadable(name); return@launch }
+            catch (e: Exception) { dst.delete(); ready?.files?.forEach { it.delete() }; toast = (e as? UnreadableFile)?.message ?: unreadable(name); return@launch }
             if (name.endsWith(".3mf", true)) offerProject(dst, name.substringBeforeLast('.'), added)
             // The dialog about the project's settings says what its models brought along; without one, a note does.
             if (projectOffer == null && toast == null && added.own.any)
@@ -1202,7 +1317,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 // what the file gives the model of its own comes with it: its settings, modifiers and height ranges
                 PlacedObject(nextId++, if (models.size == 1) name else m.name.ifBlank { "$name ${k + 1}" }, paths, if (joined || all.size == 1) -1 else k, m.mesh,
                     bed.w / 2 + bed.originX, bed.d / 2 + bed.originY, filament = own, parts = parts, partSlots = partSlots, paints = m.paints, paintSlots = paintSlots, marks = m.marks,
-                    settings = m.settings, partSettings = m.partSettings, extras = m.extras, extraMesh = m.extraMesh, ranges = m.ranges)
+                    settings = m.settings, partSettings = m.partSettings, extras = m.extras, extraMesh = m.extraMesh, ranges = m.ranges, layers = m.layers?.let { LayerRecipe(byHand = true, hand = it) })
             }
             // A project of several plates: the models of its first plate join the plate on screen, and each plate
             // after it becomes a plate of this project, laid out the way the file has it.
@@ -1244,7 +1359,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 else numbers.filter { it - 1 in slots.indices }.associateBy { it - 1 } + (if (models.any { it.value!!.filament !in 1..slots.size } && 1 !in numbers) mapOf(0 to 1) else emptyMap())
             val own = FileOwn(
                 made.count { o -> o.settings.isNotEmpty() || o.partSettings.any { it.isNotEmpty() } }, made.sumOf { o -> o.extras.count { it.isModifier } },
-                made.sumOf { o -> o.extras.count { !it.isModifier } }, made.count { it.ranges.isNotEmpty() }, read.profiles)
+                made.sumOf { o -> o.extras.count { !it.isModifier } }, made.count { it.ranges.isNotEmpty() }, read.profiles, made.count { it.layers?.byHand == true })
             return Added(stands, numbered, own, made.size)
         } finally { busy = null }
     }
@@ -1283,6 +1398,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val name: String, val mesh: Mesh, val parts: List<ModelPart>, val paints: List<Int>, val filament: Int, val origin: FloatArray, val marks: Int = 0,
         val settings: Map<String, String> = emptyMap(), val partSettings: List<Map<String, String>> = emptyList(), val extras: List<ModelExtra> = emptyList(),
         val extraMesh: FloatArray = NO_TRIANGLES, val ranges: List<HeightRange> = emptyList(), val plate: Int = -1,
+        /** Layer heights drawn by hand on the desktop, as [z, layer height…]. */
+        val layers: FloatArray? = null,
     ) {
         /** Every filament number the file names for it: its own, its parts', its painted colours, and those its settings send something to. */
         val numbers: List<Int> get() = (parts.map { it.fileSlot } + paints + filament +
@@ -1324,9 +1441,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val ranges = info.optJSONArray("ranges")?.let { a -> List(a.length()) { a.getJSONObject(it).let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("settings"))) } } } ?: emptyList()
                 Loaded(info.optString("name"), mesh, parts, paints, info.optInt("filament"), origin, marks, map(info.optJSONObject("settings")), partSettings, extras,
                     // in the frame of the parts: moved along with them when those were centred here
-                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from }, info.optInt("plate", -1))
+                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from }, info.optInt("plate", -1), handLayers(info.optJSONArray("layers")))
             }
-            return FileRead(models, colours, facts.optInt("profiles"), facts.optJSONArray("plates").strings())
+            return FileRead(models, colours, (facts.optInt("profiles") - models.count { it?.layers != null }).coerceAtLeast(0), facts.optJSONArray("plates").strings())
         }
         val f = files.singleOrNull()?.takeIf { it.name.endsWith(".stl", true) } ?: throw IllegalArgumentException("Orca couldn't read ${files.first().name}")
         val mesh = Mesh.loadStl(f).centered()
@@ -1335,9 +1452,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /**
      * What the engine read of a set of files: the models, the filament colours they were saved with, how many models
-     * have layer heights drawn by hand, and the names of the file's plates when it has several.
+     * have layer heights drawn by hand that didn't come along (several models read as one), and the names of the file's plates when it has several.
      */
     private class FileRead(val models: List<Loaded?>, val colours: List<Int>, val profiles: Int, val plates: List<String>)
+
+    /** [z, layer height…] out of a file or a saved plate, if there is a usable one. */
+    private fun handLayers(a: JSONArray?): FloatArray? = a?.takeIf { it.length() >= 4 && it.length() % 2 == 0 }?.let { FloatArray(it.length()) { i -> it.optDouble(i, 0.0).toFloat() } }
 
     /** "#RRGGBB" or "#RRGGBBAA" as opaque ARGB; 0 for anything else. */
     private fun argb(c: String) = c.removePrefix("#").take(6).takeIf { it.length == 6 }?.toIntOrNull(16)?.let { it or 0xFF000000.toInt() } ?: 0
@@ -1395,9 +1515,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun commitPlate() { settleTower(); persistPlate() }
 
     fun delete(id: Long) {
-        val gone = objects.filter { it.id == id }.flatMap { it.sources }
+        val gone = objects.filter { it.id == id }.flatMap { it.allFiles }
         objects.removeAll { it.id == id }
-        if (selectedId == id) { selectedId = null; layFlatMode = false; cutPlan = null }
+        if (selectedId == id) { selectedId = null; layFlatMode = false; artToPlace = null; cutPlan = null }
         persistPlate(); plateDirty(); dropUnused(gone)
     }
 
@@ -1408,7 +1528,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * The user's own file is never touched.
      */
     private fun dropUnused(paths: Collection<String>) {
-        val used = objects.flatMapTo(HashSet()) { it.sources }
+        val used = objects.flatMapTo(HashSet()) { it.allFiles }
         val kept = projects.filter { it.id != projectId }.flatMapTo(HashSet()) { it.files }
         // the plates that aren't on screen keep theirs too
         plates.forEachIndexed { i, p -> if (i != plateAt) kept.addAll(p.files) }
@@ -1463,7 +1583,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearPlate() {
-        val gone = objects.flatMap { it.sources }
+        val gone = objects.flatMap { it.allFiles }
         objects.clear(); selectedId = null; cutPlan = null; persistPlate(); plateDirty(); dropUnused(gone)
     }
 
@@ -1648,7 +1768,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }.apply()
             plates[i] = p.copy(objects = "[]", tower = null)
             // what the screen still holds of the plate being left
-            sheet = Sheet.None; selectedId = null; layFlatMode = false; cutPlan = null; towerSelected = false; focusPart = null; focusPaint = null
+            sheet = Sheet.None; selectedId = null; layFlatMode = false; artToPlace = null; cutPlan = null; towerSelected = false; focusPart = null; focusPaint = null
             leavePreview()
             infoJob?.cancel()
             objects.clear(); tower = null
@@ -1695,7 +1815,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun removePlate() = viewModelScope.launch {
         boot.join()
         if (plates.size < 2 || !mayLeavePlate()) return@launch
-        val gone = objects.flatMap { it.sources }
+        val gone = objects.flatMap { it.allFiles }
         // the files are named after the numbers of their plates, which change from here on
         for (i in plateAt until plates.size) forgetResult(i)
         plates.removeAt(plateAt)
@@ -1749,7 +1869,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val text = runCatching { JSONArray(p.objects) }.getOrDefault(JSONArray()).put(objectJson(there).apply { if (spot == null) put("place", true) })
         plates[t] = p.copy(objects = text.toString())
         objects.removeAll { it.id == id }
-        if (selectedId == id) { selectedId = null; layFlatMode = false; cutPlan = null }
+        if (selectedId == id) { selectedId = null; layFlatMode = false; artToPlace = null; cutPlan = null }
         sheet = Sheet.None
         // the other plate first: were the app closed in between, the model would be on both rather than on neither
         forgetResult(t)
@@ -1860,22 +1980,86 @@ class AppState(app: Application) : AndroidViewModel(app) {
         JSONObject(OrcaCore.layerProfile(configJson().put("objects", JSONArray().put(objectJson(o.copy(layers = recipe)))).toString()))
     }
 
+    private fun cutRequest(o: PlacedObject, c: CutPlan) = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick)
+        .put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } }).put("axis", c.axis).put("frame", JSONArray().apply { c.frame.forEach { put(it) } }).put("pos", c.level(o))
+
+    private fun jointJson(p: JointPlan, at: List<Pair<Float, Float>>?) = JSONObject().put("type", p.kind.id).put("shape", p.shape.id).put("taper", p.taper)
+        .put("size", p.size.toDouble()).put("depth", p.depth.toDouble()).put("gap", p.gap.toDouble()).apply {
+            if (p.kind == JointKind.Dovetail) put("shift", p.shift.toDouble()).put("across", p.across)
+            else if (at == null) put("count", p.count)
+            else put("points", JSONArray().also { a -> at.forEach { a.put(JSONArray().put(it.first.toDouble()).put(it.second.toDouble())) } })
+        }
+
+    private suspend fun askJoints(o: PlacedObject, cut: CutPlan, plan: JointPlan): JointSpots? {
+        val r = withContext(engine) { JSONObject(OrcaCore.cutJoints(cutRequest(o, cut).put("joints", jointJson(plan, plan.own)).toString())) }
+        if (!r.optBoolean("ok")) return null
+        fun numbers(a: JSONArray) = FloatArray(a.length()) { a.getDouble(it).toFloat() }
+        val at = r.getJSONArray("points"); val fits = r.getJSONArray("fits"); val face = r.getJSONArray("face")
+        return JointSpots(o.id, cut, plan, List(at.length()) { i -> numbers(at.getJSONArray(i)).let { it[0] to it[1] } },
+            List(fits.length()) { fits.getBoolean(it) }, List(face.length()) { numbers(face.getJSONArray(it)) })
+    }
+
+    /** Finds the places for the connectors of [plan] on [cut], for the 3D view to show. */
+    suspend fun findJoints(o: PlacedObject, cut: CutPlan, plan: JointPlan) {
+        try {
+            val tail = plan.kind == JointKind.Dovetail
+            val least = if (plan.kind == JointKind.Snaps) 4f else 2f
+            var p = plan; var r = askJoints(o, cut, p)
+            fun JointSpots.room() = if (tail) fits.all { it } else at.size >= p.count
+            // a dovetail may have its room the other way
+            if (tail && p.guess && r != null && !r.room()) askJoints(o, cut, p.copy(across = !p.across))?.let { if (it.room()) { r = it; p = it.plan } }
+            while (p.guess && r?.room() == false && (p.size > least || p.depth > least)) {
+                p = p.copy(size = max(least, p.size - (if (tail) max(1f, p.size / 6) else 1f)), depth = max(least, p.depth - 1f)); r = askJoints(o, cut, p)
+            }
+            // no size will do: the first guess says so as well as the smallest
+            if (p != plan && (if (tail) r?.room() == false else r?.at?.isEmpty() == true)) { p = plan; r = askJoints(o, cut, p) }
+            if (jointPlan != plan) return
+            jointSpots = r; if (p != plan) jointPlan = p
+        } catch (e: org.json.JSONException) { jointSpots = null }
+    }
+
+    /** A tap on the cut face at [u], [v]: takes away the connector within [reach] mm of it, or puts one there if it fits. */
+    fun tapJoint(u: Float, v: Float, reach: Float) {
+        val spots = jointSpots ?: return
+        val o = selected?.takeIf { it.id == spots.of } ?: return
+        if (spots.plan != jointPlan || spots.cut != cutPlan) return   // still being worked out
+        if (spots.plan.kind == JointKind.Dovetail) {
+            // the one there is goes where the finger is
+            val at = spots.at.firstOrNull() ?: return
+            val by = if (spots.plan.across) v - at.second else u - at.first
+            jointPlan = spots.plan.copy(shift = ((spots.plan.shift + by) * 10).roundToInt() / 10f, guess = false)
+            return
+        }
+        val near = spots.at.minByOrNull { hypot(it.first - u, it.second - v) }
+        if (near != null && hypot(near.first - u, near.second - v) <= max(spots.plan.size / 2, reach)) {
+            jointPlan = spots.plan.copy(own = spots.at - near); return
+        }
+        val plan = spots.plan.copy(own = spots.at + (u to v))
+        viewModelScope.launch {
+            val r = askJoints(o, spots.cut, plan) ?: return@launch
+            if (jointPlan != spots.plan || cutPlan != spots.cut) return@launch
+            if (r.fits.last()) { jointSpots = r; jointPlan = plan }
+            else toast = "A connector doesn't fit there: it needs solid material all round it"
+        }
+    }
+
     /**
-     * Cuts the selected object with a plane square to [axis] (0 = X, 1 = Y, 2 = Z), [pos] mm up from its low side.
-     * The low part stays where it is; the other one is put down beside it, on its cut face when [flip] is on.
+     * Cuts the selected object with the plane of [cut].
+     * The low part stays where it is; the other one is put down beside it. The top part of a cut
+     * across Z stands on its cut face, or is turned over with [flip].
      */
-    fun cutSelected(axis: Int, pos: Float, keepLow: Boolean, keepHigh: Boolean, flip: Boolean) = viewModelScope.launch {
+    fun cutSelected(cut: CutPlan, keepLow: Boolean, keepHigh: Boolean, flip: Boolean, joints: JointSpots? = null) = viewModelScope.launch {
         val o = selected ?: return@launch
         if (!keepLow && !keepHigh) { toast = "Keep at least one of the two parts"; return@launch }
         busy = "Cutting ${o.name}"
         try {
             val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
-            val req = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick).put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } })
-                .put("axis", axis).put("pos", (o.rb[axis] + pos).toDouble()).put("out", prefix)
+            val req = cutRequest(o, cut).put("out", prefix)
+            if (joints != null && joints.at.isNotEmpty()) req.put("joints", jointJson(joints.plan, joints.at))
             val r = withContext(engine) { JSONObject(OrcaCore.cutMesh(req.toString())) }
             if (!r.optBoolean("ok")) { toast = r.optString("error", "The cut didn't work"); return@launch }
             val sides = r.getJSONArray("parts")
-            val names = when (axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
+            val names = when (cut.axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
             val made = ArrayList<PlacedObject>()
             for (i in 0 until sides.length()) {
                 val p = sides.getJSONObject(i); val low = p.getString("side") == "a"
@@ -1889,21 +2073,31 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 // The pieces keep the settings of the model and of its parts. Modifiers, cut-outs and height ranges
                 // have their place in the whole model, which neither piece is any more: those don't come along.
                 var n = PlacedObject(nextId++, name, files.map { it.absolutePath }, -1, m.mesh, o.x + p.getDouble("cx").toFloat(), o.y + p.getDouble("cy").toFloat(),
-                    filament = o.filament, layers = o.layers, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
+                    filament = o.filament, layers = o.layers?.ofPieces, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
                     partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
                     settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) })
-                // the upper part of a level cut has nothing flat under it until it is turned over
-                if (!low && axis == 2 && flip) n = n.withXf(Mat3.axisAngle(1f, 0f, 0f, 180f))
+                // the upper part of a level cut stands on its cut face as it is; one cut at an angle is turned to
+                if (!low && cut.axis == 2 && (flip || cut.tilt != 0f)) {
+                    var m = Mat3.axisAngle(1f, 0f, 0f, if (flip) 180f else 0f)
+                    if (cut.tilt != 0f) { val t = Math.toRadians(cut.turn.toDouble()); m = Mat3.mul(m, Mat3.axisAngle(cos(t).toFloat(), sin(t).toFloat(), 0f, -cut.tilt)) }
+                    n = n.withXf(m)
+                }
                 made.add(n)
             }
-            if (made.isEmpty()) { toast = "The cut didn't leave anything to keep"; return@launch }
+            val dowel = r.optString("dowel").takeIf { it.isNotEmpty() }?.let { File(it) }
+            if (made.isEmpty()) { dowel?.delete(); toast = "The cut didn't leave anything to keep"; return@launch }
+            val loose = dowel?.let { withContext(engine) { loadModel(listOf(it)) } }
             objects.removeAll { it.id == o.id }
             // the first part stays in place; a second one would sit on or against it, so it goes to the nearest free spot
             objects.add(made[0])
             if (made.size > 1) place(made[1], near = made[0])
+            if (loose != null) repeat(r.optInt("dowels")) {
+                place(PlacedObject(nextId++, "${o.name} dowel", listOf(dowel.absolutePath), -1, loose.mesh, 0f, 0f, filament = o.filament,
+                    parts = loose.parts.map { it.copy(name = "${o.name} dowel") }, settings = o.settings), near = made.last())
+            }
             // the sheet steps aside so the parts can be seen; the first one stays selected for whatever comes next
             selectedId = made[0].id; cutPlan = null; if (sheet == Sheet.Object) sheet = Sheet.None
-            settleTower(); persistPlate(); plateDirty(); dropUnused(o.sources)
+            settleTower(); persistPlate(); plateDirty(); dropUnused(o.allFiles)
         } catch (e: Exception) {
             toast = "The cut didn't work"
         } finally { busy = null }
@@ -1950,7 +2144,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     // where the middle of the piece stands on the plate with the model as it is turned and sized
                     val at = Mat3.apply(o.xf, c.getDouble(0).toFloat(), c.getDouble(1).toFloat(), c.getDouble(2).toFloat())
                     val slot = o.partSlot(from[i]).takeIf { it >= 0 } ?: o.filament
-                    PlacedObject(nextId++, name[i], listOf(files[i].absolutePath), -1, m.mesh, o.x + at[0], o.y + at[1], o.xf, filament = slot, layers = o.layers,
+                    PlacedObject(nextId++, name[i], listOf(files[i].absolutePath), -1, m.mesh, o.x + at[0], o.y + at[1], o.xf, filament = slot, layers = o.layers?.ofPieces,
                         parts = listOf(ModelPart(name[i], m.mesh.triangleCount)), settings = o.settings + o.settingsOf(from[i]))
                 }
                 objects.removeAll { it.id == o.id }
@@ -1973,7 +2167,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 objects[objects.indexOfFirst { it.id == o.id }] = n
                 toast = "${o.name} has ${n.parts.size} parts now. Each can have a filament and settings of its own."
             }
-            settleTower(); persistPlate(); plateDirty(); dropUnused(o.sources)
+            settleTower(); persistPlate(); plateDirty(); dropUnused(o.allFiles)
         } catch (e: Exception) {
             if (objects.none { x -> files.any { it.absolutePath in x.sources } }) files.forEach { it.delete() }
             toast = "Taking it apart didn't work"
@@ -1993,14 +2187,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun ownSettings(o: PlacedObject, t: OwnTarget): Map<String, String>? = when (t) {
         OwnTarget.Model -> o.settings
         is OwnTarget.Part -> if (t.index in o.parts.indices) o.settingsOf(t.index) else null
-        is OwnTarget.Extra -> o.extras.getOrNull(t.index)?.takeIf { it.isModifier }?.settings
+        is OwnTarget.Extra -> o.extras.getOrNull(t.index)?.takeIf { it.hasSettings }?.settings
         is OwnTarget.Range -> o.ranges.getOrNull(t.index)?.settings
     }
 
     private fun PlacedObject.withOwn(t: OwnTarget, f: (Map<String, String>) -> Map<String, String>): PlacedObject = when (t) {
         OwnTarget.Model -> copy(settings = f(settings))
         is OwnTarget.Part -> if (t.index !in parts.indices) this else copy(partSettings = List(parts.size) { if (it == t.index) f(settingsOf(it)) else settingsOf(it) })
-        is OwnTarget.Extra -> copy(extras = extras.mapIndexed { i, e -> if (i == t.index && e.isModifier) e.copy(settings = f(e.settings)) else e })
+        is OwnTarget.Extra -> copy(extras = extras.mapIndexed { i, e -> if (i == t.index && e.hasSettings) e.copy(settings = f(e.settings)) else e })
         is OwnTarget.Range -> copy(ranges = ranges.mapIndexed { i, r -> if (i == t.index) r.copy(settings = f(r.settings)) else r })
     }
 
@@ -2077,12 +2271,161 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** Takes a made shape away from its model, with the settings it had as a modifier. */
     fun removeShape(id: Long, index: Int) {
+        val file = objects.firstOrNull { it.id == id }?.extras?.getOrNull(index)?.shape?.art?.file
         update(id) { o -> if (o.extras.getOrNull(index)?.made == true) o.copy(extras = o.extras.filterIndexed { i, _ -> i != index }) else o }
         persistPlate()
+        if (file != null) dropUnused(listOf(file))
     }
 
     /** Opens the sheet that sizes and places the made shape at [index] of the selected model's extras, on [tab]. */
     fun openShape(index: Int, tab: ShapeTab = ShapeTab.Size) { shapeIndex = index; shapeTab = tab; sheet = Sheet.Shape }
+
+    // ---------------- text and drawings ----------------
+    /** The model's files and those of the text and drawings on it. */
+    private val PlacedObject.allFiles: List<String> get() = sources + extras.mapNotNull { it.shape?.art?.file }
+    private val fontsDir = File(app.filesDir, "fonts")
+
+    /** Fonts that can be printed with: those the person brought in, then the phone's, the ones for other scripts last. */
+    val fonts: List<Font> by lazy { listFonts() }
+    private var broughtFonts by mutableStateOf(readBrought())
+    val allFonts: List<Font> get() = broughtFonts + fonts
+
+    private fun listFonts(): List<Font> {
+        val files = File("/system/fonts").listFiles().orEmpty().filter { f -> f.extension.lowercase() in setOf("ttf", "otf", "ttc") && !Regex("Emoji|Clock|-VF|Fallback|Symbols").containsMatchIn(f.name) }
+        return files.sortedWith(compareBy({ Regex("^Noto(Sans|Serif|Naskh|Kufi)[A-Z]").containsMatchIn(it.name) }, { it.name })).map { Font(it.absolutePath, fontName(it)) }
+    }
+    private fun readBrought() = fontsDir.listFiles().orEmpty().sortedBy { it.name }.map { Font(it.absolutePath, fontName(it)) }
+    private fun fontName(f: File) = f.nameWithoutExtension.removeSuffix("-Regular").replace(Regex("[-_]+"), " ").replace(Regex("(?<=[a-z])(?=[A-Z])"), " ")
+
+    /** A font file from the person: kept in the app, so that text made with it can be changed later. */
+    fun bringFont(uri: Uri) = viewModelScope.launch {
+        val name = displayName(uri).replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val f = File(fontsDir, name)
+        try {
+            withContext(Dispatchers.IO) { fontsDir.mkdirs(); getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { i.copyTo(it) } } }
+            // the engine is asked for one letter with it
+            val probe = File(modelsDir, "probe.stl")
+            val r = withContext(engine) { JSONObject(OrcaCore.artMesh(JSONObject().put("text", "A").put("font", f.absolutePath).put("out", probe.absolutePath).toString())) }
+            probe.delete()
+            if (!r.optBoolean("ok") && r.optString("missing").isEmpty()) { f.delete(); toast = "$name isn't a font this app can use. TTF and OTF files work."; return@launch }
+            broughtFonts = readBrought()
+            artDraft = artDraft?.copy(font = f.absolutePath)
+        } catch (e: Exception) { f.delete(); toast = "Couldn't read $name" }
+    }
+
+    /** Opens the sheet for new text: on the model [on], or by itself. */
+    fun openText(on: Long?) {
+        val had = prefs.getString("art_font", null)
+        val list = allFonts
+        val font = list.firstOrNull { it.path == had } ?: listOf("Roboto-Bold", "DroidSans-Bold", "Roboto-Regular").firstNotNullOfOrNull { n -> list.firstOrNull { File(it.path).nameWithoutExtension == n } } ?: list.firstOrNull()
+        artDraft = ArtDraft(on, if (on == null) ArtUse.Alone else ArtUse.Raised, font = font?.path.orEmpty(), height = startHeight(on), depth = if (on == null) 2f else 1f)
+        sheet = Sheet.Art
+    }
+
+    private fun startHeight(on: Long?): Float {
+        val size = objects.firstOrNull { it.id == on }?.size() ?: return 15f
+        return (size.sorted()[1] / 4).coerceIn(4f, 30f).let { Math.round(it).toFloat() }
+    }
+
+    /** Opens the sheet for a drawing on the model [on]. */
+    fun openDrawing(on: Long, uri: Uri) = viewModelScope.launch {
+        val name = displayName(uri)
+        if (!isSvg(name)) { toast = "$name isn't an SVG file"; return@launch }
+        try {
+            artDraft?.svg?.delete()
+            val copy = File(getApplication<Application>().cacheDir, "drawing.svg")
+            withContext(Dispatchers.IO) { getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i -> copy.outputStream().use { i.copyTo(it) } } }
+            artDraft = ArtDraft(on, ArtUse.Raised, svg = copy, name = name.substringBeforeLast('.'), height = startHeight(on) * 2)
+            sheet = Sheet.Art
+        } catch (e: Exception) { toast = "Couldn't read $name" }
+    }
+
+    /** Opens the sheet on text that is there already, to change what it says or its font. */
+    fun editText(o: PlacedObject, index: Int) {
+        val e = o.extras.getOrNull(index) ?: return
+        val a = e.shape?.art ?: return
+        artDraft = ArtDraft(o.id, if (e.kind == "part") ArtUse.Raised else ArtUse.Engraved, a.text ?: return, font = a.font, gap = a.gap, align = a.align, bold = a.bold, edit = index)
+        sheet = Sheet.Art
+    }
+
+    /** Makes what [d] says. Text on a model then waits for the tap that says where; changed text stays where it is. */
+    fun makeArt(d: ArtDraft) = viewModelScope.launch {
+        if (busy != null) return@launch
+        busy = "Making it"
+        val out = File(modelsDir, "${System.currentTimeMillis()}_art.stl")
+        var kept = false
+        try {
+            val name = d.svg?.let { d.name } ?: d.text.trim().lineSequence().first().take(24)
+            val req = JSONObject().put("out", out.absolutePath)
+            if (d.svg != null) req.put("svg", d.svg.absolutePath)
+            else req.put("text", d.text.trim('\n', ' ')).put("font", d.font).put("gap", d.gap.toDouble()).put("align", d.align).put("bold", if (d.bold) 0.35 else 0.0)
+            var r = withContext(engine) { JSONObject(OrcaCore.artMesh(req.toString())) }
+            if (!r.optBoolean("ok")) { toast = r.optString("error"); return@launch }
+            val ratio = (r.getDouble("w") / r.getDouble("h")).toFloat()
+            val missing = r.optString("missing")
+            if (d.svg == null) prefs.edit().putString("art_font", d.font).apply()
+            // the height asked for is that of a capital letter; a drawing's is its own
+            val capital = if (d.svg != null) 0.0 else {
+                val probe = File(modelsDir, "probe.stl")
+                try { withContext(engine) { JSONObject(OrcaCore.artMesh(JSONObject().put("text", "H").put("font", d.font).put("out", probe.absolutePath).toString())) }.optDouble("h", 7.2) } finally { probe.delete() }
+            }
+            val height = if (d.svg != null) d.height else (r.getDouble("h") * d.height / capital).toFloat()
+            if (d.use == ArtUse.Alone) {
+                r = withContext(engine) { JSONObject(OrcaCore.artMesh(req.put("size", JSONArray().put((height * ratio).toDouble()).put(height.toDouble()).put(d.depth.toDouble())).toString())) }
+                if (!r.optBoolean("ok")) { toast = r.optString("error"); return@launch }
+                addModelFiles(listOf(out), name, listOf(name)); kept = true
+                sheet = Sheet.None; artDraft = null
+            } else {
+                val o = objects.firstOrNull { it.id == d.on } ?: return@launch
+                val art = Art(out.absolutePath, name, ratio, if (d.svg != null) null else d.text, d.font, d.gap, d.align, d.bold)
+                kept = true
+                if (d.edit >= 0) {
+                    val old = o.extras.getOrNull(d.edit)?.shape
+                    if (old?.art == null) { out.delete(); return@launch }
+                    // letters keep their height: more lines make the whole taller
+                    val lines = { t: String? -> t.orEmpty().trim('\n', ' ').count { it == '\n' } + 1 }
+                    val shape = old.artChanged(art).let { n -> if (lines(art.text) == lines(old.art.text)) n else n.artSized(o.xf, 1, n.size(o.xf)[1] * lines(art.text) / lines(old.art.text), "part") }
+                    update(o.id) { x -> x.copy(extras = x.extras.mapIndexed { i, e -> if (i == d.edit) e.copy(name = name, shape = shape) else e }) }
+                    persistPlate(); dropUnused(listOf(old.art.file)); artDraft = null
+                    openShape(d.edit, ShapeTab.Form)
+                } else {
+                    selectedId = o.id
+                    artToPlace = ArtToPlace(o.id, art, d.use.kind, height, d.depth)
+                    sheet = Sheet.None
+                }
+            }
+            if (missing.isNotEmpty()) toast = "This font doesn't have these characters: $missing"
+        } catch (e: Exception) { toast = "That didn't work" } finally { busy = null; if (!kept) out.delete() }
+    }
+
+    /** Text that is on a model already gets another place on it with the next tap. */
+    fun moveArt(o: PlacedObject, index: Int) {
+        val e = o.extras.getOrNull(index) ?: return; val a = e.shape?.art ?: return
+        val size = e.shape.size(o.xf)
+        artToPlace = ArtToPlace(o.id, a, e.kind, size[1], size[2] - ART_SINK, index); sheet = Sheet.None
+    }
+
+    fun cancelArt() {
+        val p = artToPlace ?: return
+        artToPlace = null; artDraft = null
+        if (p.index < 0) dropUnused(listOf(p.art.file)) else openShape(p.index, ShapeTab.Place)
+    }
+
+    /** The tap: text goes on the face at [at] that looks along [n], both in the plate's axes and from the middle of the model. */
+    fun placeArt(at: FloatArray, n: FloatArray) {
+        val p = artToPlace ?: return
+        val o = objects.firstOrNull { it.id == p.on } ?: run { artToPlace = null; return }
+        // it goes a little deeper into the model, or stands a little out of it, than what shows: no gap, no skin left over the cut
+        val out = (p.depth - ART_SINK) / 2 * if (p.kind == "part") 1f else -1f
+        val shape = MadeShape.onFace(o.xf, floatArrayOf(p.height * p.art.ratio, p.height, p.depth + ART_SINK), at, n, out, p.art)
+        update(o.id) { x ->
+            if (p.index in x.extras.indices) x.copy(extras = x.extras.mapIndexed { i, e -> if (i == p.index) e.copy(shape = shape) else e })
+            else x.copy(extras = x.extras + ModelExtra(p.art.name, p.kind, 0, shape = shape))
+        }
+        persistPlate(); plateDirty()
+        artToPlace = null; artDraft = null
+        openShape(if (p.index >= 0) p.index else o.extras.size, if (p.index >= 0) ShapeTab.Place else ShapeTab.Size)
+    }
 
     private var cameraBefore: FloatArray? = null
 
@@ -2118,13 +2461,16 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         busy = "Getting ${o.name} ready to paint"
         try {
-            val r = withContext(engine) { JSONObject(OrcaCore.paintOpen(objectJson(o).put("filaments", slots.size).toString())) }
+            val r = withContext(engine) { JSONObject(OrcaCore.paintOpen(objectJson(o).put("filaments", slots.size).apply {
+                // text raised on the model isn't painted: only the parts of its files are
+                optJSONArray("shapes")?.let { a -> put("shapes", JSONArray().apply { for (k in 0 until a.length()) a.getJSONObject(k).let { if (it.optString("kind") != "part") put(it) } }) }
+            }.toString())) }
             if (!r.optBoolean("ok")) { toast = r.optString("error").ifEmpty { "This model can't be painted" }; return@launch }
             // a colour to start with that shows: the first filament the model doesn't already print with
             val colour = (slots.indices.firstOrNull { it != o.filament } ?: 0) + 1
             val p = PaintSession(id, kind ?: lastPaintKind ?: if (slots.size > 1) PaintKind.Colour else PaintKind.Supports, colour)
             p.radius = lastPaintTool[0]; p.angle = lastPaintTool[1]
-            sheet = Sheet.None; layFlatMode = false; cutPlan = null; towerSelected = false; selectedId = id
+            sheet = Sheet.None; layFlatMode = false; artToPlace = null; cutPlan = null; towerSelected = false; selectedId = id
             paintBuffers = arrayOfNulls(2); paintFront = 0; paintQueue.clear()
             paintCamera = camera.save()
             val f = o.footprint()
@@ -2300,7 +2646,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }
             // indexed by the file's filament number, so a colour the file doesn't use is a 0 in between
             if (o.paints.isNotEmpty()) put("paint", JSONArray().apply { for (k in 1..o.paints.max()) put(out(o.paintSlot(o.paints.indexOf(k)))) })
-            o.layers?.let { put("layers", JSONObject().put("quality", it.quality.toDouble()).put("smooth", it.smooth).put("radius", it.radius).put("keepMin", it.keepMin)) }
+            o.layers?.let { put("layers", JSONObject().put("quality", it.quality.toDouble()).put("smooth", it.smooth).put("radius", it.radius).put("keepMin", it.keepMin).apply {
+                if (it.hand != null) put("byHand", it.byHand).put("hand", JSONArray().apply { for (v in it.hand) put(Math.round(v * 10000.0) / 10000.0) })
+            }) }
             // what the model has of its own
             if (o.settings.isNotEmpty()) put("config", JSONObject(o.settings))
             if (o.partSettings.any { it.isNotEmpty() }) put("partConfig", JSONArray().apply { for (i in o.parts.indices) put(JSONObject(o.settingsOf(i))) })
@@ -2311,7 +2659,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     put(JSONObject().put("kind", e.kind).put("form", sh.form).put("name", e.name).put("use", e.on)
                         .put("m", JSONArray().apply { sh.m.forEach { put(it.toDouble()) } })
                         .put("at", JSONArray().put(sh.x.toDouble()).put(sh.y.toDouble()).put(sh.z.toDouble()))
-                        .put("config", JSONObject(e.settings)))
+                        .put("config", JSONObject(e.settings)).apply {
+                            sh.art?.let { a ->
+                                put("file", a.file).put("art", JSONObject().put("name", a.name).put("ratio", a.ratio.toDouble()).put("text", a.text).put("font", a.font)
+                                    .put("gap", a.gap.toDouble()).put("align", a.align).put("bold", a.bold))
+                            }
+                        })
                 }
             })
             if (o.ranges.isNotEmpty()) put("ranges", JSONArray().apply { for (r in o.ranges) put(JSONObject().put("from", r.from.toDouble()).put("to", r.to.toDouble()).put("config", JSONObject(r.settings))) })
@@ -2347,7 +2700,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
             fun matrix(key: String) = o.optJSONArray(key)?.let { r -> if (r.length() == 9) FloatArray(9) { r.getDouble(it).toFloat() } else null }
             // plates saved before objects could be stretched kept a rotation and one scale factor
             val xf = matrix("xf") ?: matrix("rot")?.let { r -> Mat3.mulRaw(r, o.optDouble("scale", 1.0).toFloat().let { k -> Mat3.scale(k, k, k) }) } ?: Mat3.IDENTITY
-            val layers = o.optJSONObject("layers")?.let { LayerRecipe(it.optDouble("quality", 0.5).toFloat(), it.optBoolean("smooth", true), it.optInt("radius", 5), it.optBoolean("keepMin", false)) }
+            val layers = o.optJSONObject("layers")?.let { LayerRecipe(it.optDouble("quality", 0.5).toFloat(), it.optBoolean("smooth", true), it.optInt("radius", 5), it.optBoolean("keepMin", false),
+                it.optBoolean("byHand") && it.has("hand"), handLayers(it.optJSONArray("hand"))) }
             fun slot(saved: Int) = (saved - 1).takeIf { it in slots.indices } ?: -1
             val names = o.optJSONArray("names").strings()
             val parts = if (names.size == m.parts.size) m.parts.mapIndexed { k, p -> p.copy(name = names[k]) } else m.parts
@@ -2368,8 +2722,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     val sh = a.optJSONObject(k) ?: return@mapNotNull null
                     val to = sh.optJSONArray("m")?.takeIf { it.length() == 9 } ?: return@mapNotNull null
                     val at = sh.optJSONArray("at")?.takeIf { it.length() == 3 } ?: return@mapNotNull null
+                    val art = sh.optJSONObject("art")?.let { a ->
+                        val file = sh.optString("file").let { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
+                        if (!file.exists()) return@mapNotNull null
+                        Art(file.absolutePath, a.optString("name"), a.optDouble("ratio", 1.0).toFloat(), if (a.has("text")) a.getString("text") else null, a.optString("font"),
+                            a.optDouble("gap", 0.0).toFloat(), a.optInt("align", 1), a.optBoolean("bold"))
+                    }
                     ModelExtra(sh.optString("name"), sh.optString("kind", "modifier"), 0, sh.optBoolean("use", true), map(sh.optJSONObject("config")),
-                        MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat()))
+                        MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat(), art))
                 }
             } ?: emptyList()
             val partSettings = o.optJSONArray("partConfig")?.let { a -> List(parts.size) { k -> map(a.optJSONObject(k)) } } ?: emptyList()
@@ -2556,7 +2916,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         savePlates()
         clearPlate()
         dropUnused(parked)
-        sheet = Sheet.None; layFlatMode = false; towerSelected = false; focusPart = null; focusPaint = null
+        sheet = Sheet.None; layFlatMode = false; artToPlace = null; towerSelected = false; focusPart = null; focusPaint = null
     }
 
     /**
@@ -2580,7 +2940,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }.apply()
             projectId = id; projectWritten = state; pictureStale = false
             // what the screen still holds of the plate being left
-            sheet = Sheet.None; selectedId = null; layFlatMode = false; cutPlan = null; towerSelected = false; focusPart = null; focusPaint = null
+            sheet = Sheet.None; selectedId = null; layFlatMode = false; artToPlace = null; cutPlan = null; towerSelected = false; focusPart = null; focusPaint = null
             leavePreview()
             infoJob?.cancel()
             objects.clear(); tower = null; flush = emptyList(); settingSlots = emptySet()
@@ -2903,7 +3263,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 PrintHost.Sent.Uploaded, PrintHost.Sent.NotStarted -> "Uploaded to $where"
             }
             result?.sent = sendStatus
-            if (sent == PrintHost.Sent.Started && host.type == HostType.Moonraker) PrintWatch.begin(app, host, f.name)
+            if (sent == PrintHost.Sent.Started) PrintWatch.begin(app, host, f.name)
             val late = "The file is on the printer, but the print didn't start. Check that the printer is ready, then start it from there."
             if (sent == PrintHost.Sent.NotStarted) toast = late
             Work.end(app, "${f.name} is on the printer", if (sent == PrintHost.Sent.NotStarted) late else sendStatus.orEmpty())
@@ -2946,7 +3306,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------------- the printer itself ----------------
-    /** The page that shows what the printer is doing; a printer that can't be asked gets its connection settings. */
+    /** The page that shows what the printer is doing; without a printer, the connection settings. */
     fun openDevice() {
         if (!canWatch) { sheet = Sheet.Connection; return }
         if (screen != Screen.Device) deviceBack = screen
@@ -2956,7 +3316,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** The spools the printer holds, or null when it has no box for them, isn't a Klipper printer or doesn't answer. */
     suspend fun printerSpools(): FilamentBox? =
-        if (!canWatch) null else withContext(Dispatchers.IO) { runCatching { Moonraker(host).filaments() }.getOrNull() }
+        if (!asksSpools) null else withContext(Dispatchers.IO) { runCatching { Moonraker(host).filaments() }.getOrNull() }
 
     /** Which preset each of the printer's spools would print with on this plate, place by place. */
     suspend fun spoolPlan(box: FilamentBox): List<SpoolPlan> {

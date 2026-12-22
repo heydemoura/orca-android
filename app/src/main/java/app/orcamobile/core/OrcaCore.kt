@@ -68,7 +68,7 @@ object OrcaCore {
     external fun matchFilaments(requestJson: String): String
     /**
      * Slice. request = {printer, process, filaments:[{preset, color, overrides:{}}], overrides:{printer:{}, print:{}, project:{}},
-     * objects:[{name, path | paths[], object?, x, y, xf[9], filament, parts?:[slot…], paint?:[slot…], layers?:{quality, smooth, radius, keepMin},
+     * objects:[{name, path | paths[], object?, x, y, xf[9], filament, parts?:[slot…], paint?:[slot…], layers?:{quality, smooth, radius, keepMin} or {byHand: true, hand:[z, height…]},
      * config?:{}, partConfig?:[{}…], extras?:[{use, config?:{}}…], ranges?:[{from, to, config?:{}}…]}], tower?:{x, y}, output}.
      * The last four are what a model has of its own: its settings, those of its parts, which of its modifiers and other
      * unprinted volumes are used (with a modifier's settings), and its height ranges.
@@ -102,16 +102,31 @@ object OrcaCore {
      */
     external fun platePicture(requestJson: String, size: Int): ByteArray?
     /**
-     * Cut a model with a plane square to an axis, part by part: {path | paths[], object?, xf[9], axis, pos, out} ->
-     * {parts:[{side, paths[], from[], cx, cy, cz, sx, sy, sz}]}.
+     * Cut a model with a plane square to an axis, or to the third row of `frame` (whose first two are the directions of the
+     * cut face), part by part: {path | paths[], object?, xf[9], axis | frame[9], pos, out, joints?} ->
+     * {parts:[{side, paths[], from[], cx, cy, cz, sx, sy, sz}], dowel?, dowels?}. With joints ([cutJoints], with their
+     * points) the pieces get connectors; `dowel` is the file of a separate one and `dowels` how many it takes.
      */
     external fun cutMesh(requestJson: String): String
+    /**
+     * Where connectors can go on a cut that isn't made yet: the request of [cutMesh] without `out`, with joints:{type:
+     * "plug" | "dowel" | "snap", shape: "round" | "square" | "hexagon", taper, size, depth, gap, count | points:[[u, v]…]} ->
+     * {points:[[u, v]…], fits:[…], face:[[u, v, u, v…]…]}. u and v are the two axes after the cut axis (Z: x, y; X: y, z;
+     * Y: z, x) or the first two rows of `frame`, measured from the middle of the model.
+     */
+    external fun cutJoints(requestJson: String): String
     /**
      * Takes a model apart without moving anything: {path | paths[], object?, by: "parts" | "shells", out, most?} ->
      * {ok, pieces:[{path, from, c:[x, y, z], triangles}]}, each piece a file in the model's own frame, `from` the part it came
      * out of, `c` its middle there. {ok:false, kind: "whole" | "many"} when there is nothing to take apart, or too much.
      */
     external fun splitMesh(requestJson: String): String
+    /**
+     * Text in a font, or the drawing of an SVG file, as a solid lying in x and y, written to `out`: {text, font, gap?, align?,
+     * bold? | svg, out, size?:[x, y, z]} -> {ok, path, w, h, triangles, missing}. Without `size` it is one unit across each
+     * way; w and h say how wide and tall it is in mm with text 10 mm high, or as the drawing's file has it.
+     */
+    external fun artMesh(requestJson: String): String
     /**
      * Meshes the solids of a STEP file as the desktop does, one file each: {path, out, most?} -> {ok, parts:[{path, name}],
      * triangles, deflection}. The app works with those files from then on.

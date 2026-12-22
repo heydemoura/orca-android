@@ -135,7 +135,7 @@ fun ProjectOfferDialog(s: AppState, o: ProjectOffer) {
             add(if (o.leftPrinter == 1) "The project also changed 1 setting of the printer. That one stays as you have it." else "The project also changed ${o.leftPrinter} settings of the printer. Those stay as you have them.")
         // what the models themselves carry is theirs whatever is decided here
         if (o.own.any) add("${if (o.models == 1) "The model" else "The models"} came with ${o.own.words(o.models)}. That stays with ${if (o.models == 1) "it" else "them"} either way: select ${if (o.models == 1) "it" else "one"} and tap the sliders to see.")
-        if (o.own.profiles > 0) add("Layer heights drawn by hand on the desktop are not read.")
+        if (o.own.profiles > 0) add("The layer heights drawn by hand on the desktop don't fit several models read as one, and were left out.")
     }
     AlertDialog(
         onDismissRequest = close,

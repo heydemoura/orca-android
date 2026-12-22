@@ -31,7 +31,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.orcamobile.net.HeatLimits
 import app.orcamobile.net.JobFile
-import app.orcamobile.net.Moonraker
+import app.orcamobile.net.Can
+import app.orcamobile.net.Printer
 import app.orcamobile.net.PrinterStatus
 import app.orcamobile.net.RemoteFile
 import kotlinx.coroutines.Dispatchers
@@ -42,7 +43,7 @@ import java.util.Date
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-// What can be changed on a Klipper printer from its page: temperatures, fan, speed and flow, the height of the nozzle
+// What can be changed on a printer from its page: temperatures, fan, speed and flow, the height of the nozzle
 // while it prints and the place of the head while it doesn't, and the files it holds.
 
 enum class HeatSpot(val label: String) { Nozzle("Nozzle"), Bed("Bed"), Chamber("Chamber") }
@@ -57,7 +58,7 @@ private val PRESETS = mapOf(
 /** A temperature for the nozzle, the bed or the chamber: a common one with a tap, any other typed, or off. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun HeatDialog(spot: HeatSpot, st: PrinterStatus, moon: Moonraker, onClose: () -> Unit, onSet: (Int) -> Unit) {
+internal fun HeatDialog(spot: HeatSpot, st: PrinterStatus, moon: Printer, onClose: () -> Unit, onSet: (Int) -> Unit) {
     var limits by remember { mutableStateOf<HeatLimits?>(null) }
     LaunchedEffect(moon) { limits = withContext(Dispatchers.IO) { moon.limits() } }
     val heat = when (spot) { HeatSpot.Nozzle -> st.nozzle; HeatSpot.Bed -> st.bed; HeatSpot.Chamber -> st.chamber }
@@ -72,7 +73,7 @@ internal fun HeatDialog(spot: HeatSpot, st: PrinterStatus, moon: Moonraker, onCl
             Column {
                 if (st.printing) Text("A print is under way: it goes on at the temperature you set, until its own G-code sets another.", Modifier.padding(bottom = 12.dp), style = MaterialTheme.typography.bodyMedium)
                 OutlinedTextField(text, { if (it.length <= 3) text = it.filter { c -> c.isDigit() } }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("Heat to") }, suffix = { Text("°C") },
-                    isError = text.isNotEmpty() && top != null && !fits, supportingText = { Text(if (top == null) "Asking the printer for its limit" else "This printer goes up to $top °C") },
+                    isError = text.isNotEmpty() && top != null && !fits, supportingText = { Text(if (top == null) "Asking the printer for its limit" else if (limits?.told == false) "Up to $top °C from here: the printer doesn't say how hot it may get" else "This printer goes up to $top °C") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { if (fits) onSet(wanted!!) }))
                 FlowRow(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     for ((name, t) in PRESETS.getValue(spot)) if (top == null || t <= top) FilterChip(wanted == t, { text = t.toString() }, label = { Text("$name $t°") })
@@ -91,7 +92,7 @@ internal fun HeatDialog(spot: HeatSpot, st: PrinterStatus, moon: Moonraker, onCl
 
 /** Fan, speed, flow and light; the nozzle's height while it prints, the head's place while it doesn't. Folded away until it is wanted. */
 @Composable
-internal fun ControlsCard(st: PrinterStatus, moon: Moonraker, pending: String?, onCommand: (String, () -> Unit) -> Unit) {
+internal fun ControlsCard(st: PrinterStatus, moon: Printer, pending: String?, onCommand: (String, () -> Unit) -> Unit) {
     var open by rememberSaveable { mutableStateOf(false) }
     var confirmStop by remember { mutableStateOf(false) }
     Card {
@@ -100,17 +101,18 @@ internal fun ControlsCard(st: PrinterStatus, moon: Moonraker, pending: String?, 
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text("Controls", style = MaterialTheme.typography.titleSmall)
-                Text(if (st.active) "Fan, speed, flow, nozzle height" else "Fan, light, move the head", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(listOfNotNull("Fan".takeIf { Can.Fan in moon.can }, "speed".takeIf { st.active && Can.Speed in moon.can }, "flow".takeIf { st.active && Can.Flow in moon.can },
+                    "nozzle height".takeIf { st.active && st.zOffset != null }, "light".takeIf { st.light != null }, "move the head".takeIf { !st.active && Can.Move in moon.can }).joinToString(", "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Icon(if (open) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
         }
         if (!open) return@Card
         val idle = pending == null
-        st.fan?.let { now -> Dial("Part fan", (now * 100).roundToInt(), 0..100, 5, idle) { v -> onCommand("fan") { moon.setFan(v / 100f) } } }
+        if (Can.Fan in moon.can && (st.fan != null || moon.guesses)) Dial("Part fan", st.fan?.let { (it * 100).roundToInt() }, 0, 0..100, 5, idle) { v -> onCommand("fan") { moon.setFan(v / 100f) } }
         if (st.active) {
-            st.speed?.let { now -> Dial("Speed", (now * 100).roundToInt(), 30..200, 5, idle) { v -> onCommand("speed") { moon.setSpeed(v) } } }
-            st.flow?.let { now -> Dial("Flow", (now * 100).roundToInt(), 80..120, 1, idle) { v -> onCommand("flow") { moon.setFlow(v) } } }
-            st.zOffset?.let { z ->
+            if (Can.Speed in moon.can && (st.speed != null || moon.guesses)) Dial("Speed", st.speed?.let { (it * 100).roundToInt() }, 100, moon.speeds, 5, idle) { v -> onCommand("speed") { moon.setSpeed(v) } }
+            if (Can.Flow in moon.can && (st.flow != null || moon.guesses)) Dial("Flow", st.flow?.let { (it * 100).roundToInt() }, 100, moon.flows, 1, idle) { v -> onCommand("flow") { moon.setFlow(v) } }
+            st.zOffset?.takeIf { Can.NozzleHeight in moon.can }?.let { z ->
                 Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Nozzle height", style = MaterialTheme.typography.bodyMedium)
@@ -128,7 +130,9 @@ internal fun ControlsCard(st: PrinterStatus, moon: Moonraker, pending: String?, 
                 Switch(on, null, enabled = idle)
             }
         }
-        if (!st.active) MovePad(st, moon, pending, onCommand)
+        if (moon.guesses && (st.fan == null || (st.active && (st.speed == null || st.flow == null)))) Text("A dash means the printer doesn't say what it is set to now. It can still be changed.",
+            Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (!st.active && Can.Move in moon.can) MovePad(st, moon, pending, onCommand)
         HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
         TextButton(onClick = { confirmStop = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Icon(Icons.Outlined.Dangerous, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Emergency stop")
@@ -138,38 +142,41 @@ internal fun ControlsCard(st: PrinterStatus, moon: Moonraker, pending: String?, 
         onDismissRequest = { confirmStop = false },
         icon = { Icon(Icons.Outlined.Dangerous, null, tint = MaterialTheme.colorScheme.error) },
         title = { Text("Stop everything now?") },
-        text = { Text("The motors and heaters are cut at once, wherever the head is. " + (if (st.active) "The print is lost. " else "") + "Klipper has to be restarted before the printer does anything again.") },
+        text = { Text("The motors and heaters are cut at once, wherever the head is. " + (if (st.active) "The print is lost. " else "") + moon.afterStop) },
         confirmButton = { Button(onClick = { confirmStop = false; onCommand("stop") { moon.emergencyStop() } }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError)) { Text("Stop now") } },
         dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Cancel") } },
     )
 }
 
-/** A share in percent on a slider: told to the printer when the finger lifts, and showing the printer's own value until then. */
+/** A share in percent on a slider: told to the printer when the finger lifts, and showing the printer's own value until then ([rest] and a dash while that isn't known). */
 @Composable
-private fun Dial(label: String, now: Int, range: IntRange, step: Int, enabled: Boolean, onSet: (Int) -> Unit) {
+private fun Dial(label: String, now: Int?, rest: Int, range: IntRange, step: Int, enabled: Boolean, onSet: (Int) -> Unit) {
     var held by remember { mutableStateOf<Int?>(null) }
     // the printer's answer has caught up with what was asked of it
     LaunchedEffect(now, enabled) { if (enabled) held = null }
-    val shown = held ?: now
+    val shown = held ?: now ?: rest
     Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.width(72.dp), style = MaterialTheme.typography.bodyMedium)
         Slider(shown.coerceIn(range).toFloat(), { held = ((it / step).roundToInt() * step).coerceIn(range) }, Modifier.weight(1f).semantics { contentDescription = label }, enabled = enabled,
             valueRange = range.first.toFloat()..range.last.toFloat(), onValueChangeFinished = { held?.let { if (it != now) onSet(it) else held = null } })
-        Text("$shown %", Modifier.width(60.dp), style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.End, maxLines = 1)
+        Text(if (held == null && now == null) "–" else "$shown %", Modifier.width(60.dp), style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.End, maxLines = 1)
     }
 }
 
 /** The head, moved by hand: the way it goes on the plate, seen from the front, with the height beside it. */
 @Composable
-private fun MovePad(st: PrinterStatus, moon: Moonraker, pending: String?, onCommand: (String, () -> Unit) -> Unit) {
+private fun MovePad(st: PrinterStatus, moon: Printer, pending: String?, onCommand: (String, () -> Unit) -> Unit) {
     var step by rememberSaveable { mutableFloatStateOf(10f) }
     val idle = pending == null
-    val flat = st.homed.contains('x') && st.homed.contains('y')
-    val high = st.homed.contains('z')
+    // a printer that doesn't say whether it is homed is moved all the same, with a warning in its place
+    val homed = st.homed ?: "xyz"
+    val flat = homed.contains('x') && homed.contains('y')
+    val high = homed.contains('z')
     fun go(axis: Char, mm: Float) = onCommand("move") { moon.move(axis, mm) }
     Text("Move the head", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodyMedium)
     Text(
         if (pending == "home") "Finding its zero points…"
+        else if (st.homed == null) "The app can't see where the head is. Home first, then move in small steps, and make sure nothing is in the way."
         else if (!flat || !high) "The printer has to be homed first. Make sure nothing is in the way."
         else st.position?.let { "X %.1f · Y %.1f · Z %.1f mm".format(it[0], it[1], it[2]) } ?: "",
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -194,7 +201,7 @@ private fun MovePad(st: PrinterStatus, moon: Moonraker, pending: String?, onComm
             PadButton(Icons.Outlined.KeyboardArrowDown, "Less room between nozzle and bed", idle && high) { go('z', -step) }
         }
     }
-    TextButton(onClick = { onCommand("motors") { moon.motorsOff() } }, enabled = idle && st.homed.isNotEmpty(), modifier = Modifier.heightIn(min = 48.dp)) { Text("Let go of the motors") }
+    TextButton(onClick = { onCommand("motors") { moon.motorsOff() } }, enabled = idle && homed.isNotEmpty(), modifier = Modifier.heightIn(min = 48.dp)) { Text("Let go of the motors") }
 }
 
 @Composable
@@ -206,7 +213,7 @@ private fun PadButton(icon: ImageVector, label: String, enabled: Boolean, strong
 /** The G-code files on the printer, the newest first: print one again, or delete it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun RemoteFilesSheet(moon: Moonraker, busy: Boolean, ready: Boolean, onClose: () -> Unit, onPrint: (String) -> Unit) {
+internal fun RemoteFilesSheet(moon: Printer, busy: Boolean, ready: Boolean, onClose: () -> Unit, onPrint: (RemoteFile) -> Unit) {
     var list by remember { mutableStateOf<Result<List<RemoteFile>>?>(null) }
     var again by remember { mutableIntStateOf(0) }
     var q by remember { mutableStateOf("") }
@@ -235,7 +242,7 @@ internal fun RemoteFilesSheet(moon: Moonraker, busy: Boolean, ready: Boolean, on
                     val context = LocalContext.current
                     val date = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
                     LazyColumn(Modifier.weight(1f)) {
-                        items(shown, key = { it.name }) { f ->
+                        items(shown, key = { it.path }) { f ->
                             ListItem(
                                 headlineContent = { Text(f.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
                                 supportingContent = { Text(listOfNotNull(f.modified.takeIf { it > 0 }?.let { date.format(Date((it * 1000).toLong())) }, Formatter.formatShortFileSize(context, f.size)).joinToString(" · "), maxLines = 1) },
@@ -251,7 +258,7 @@ internal fun RemoteFilesSheet(moon: Moonraker, busy: Boolean, ready: Boolean, on
     }
     chosen?.let { f ->
         var facts by remember(f) { mutableStateOf<JobFile?>(null) }
-        LaunchedEffect(f) { facts = withContext(Dispatchers.IO) { moon.file(f.name) } }
+        LaunchedEffect(f) { facts = withContext(Dispatchers.IO) { moon.file(f.path) } }
         val can = ready && !busy
         AlertDialog(
             onDismissRequest = { chosen = null },
@@ -265,7 +272,7 @@ internal fun RemoteFilesSheet(moon: Moonraker, busy: Boolean, ready: Boolean, on
                     Text(if (can) "The printer starts right away: it heats up and moves. Make sure the bed is clear and the right filament is loaded." else "It can be printed once the printer has nothing else to do.", Modifier.padding(top = 10.dp))
                 }
             },
-            confirmButton = { if (can) Button(onClick = { chosen = null; onPrint(f.name) }) { Text("Start print") } else TextButton(onClick = { chosen = null }) { Text("OK") } },
+            confirmButton = { if (can) Button(onClick = { chosen = null; onPrint(f) }) { Text("Start print") } else TextButton(onClick = { chosen = null }) { Text("OK") } },
             dismissButton = if (can) ({ TextButton(onClick = { chosen = null }) { Text("Cancel") } }) else null,
         )
     }
@@ -278,7 +285,7 @@ internal fun RemoteFilesSheet(moon: Moonraker, busy: Boolean, ready: Boolean, on
                 TextButton(onClick = {
                     deleting = null
                     scope.launch {
-                        problem = withContext(Dispatchers.IO) { runCatching { moon.delete(f.name) } }.exceptionOrNull()?.let { it.message ?: "The printer didn't delete it" }
+                        problem = withContext(Dispatchers.IO) { runCatching { moon.delete(f.path) } }.exceptionOrNull()?.let { it.message ?: "The printer didn't delete it" }
                         again++
                     }
                 }) { Text("Delete") }

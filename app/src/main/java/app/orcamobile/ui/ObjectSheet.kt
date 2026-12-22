@@ -5,8 +5,13 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
@@ -31,8 +36,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -45,15 +52,22 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.orcamobile.AppState
 import app.orcamobile.CutPlan
+import app.orcamobile.JointKind
+import app.orcamobile.JointPlan
+import app.orcamobile.JointShape
+import app.orcamobile.JointSpots
 import app.orcamobile.ObjectTab
 import app.orcamobile.PaintKind
 import app.orcamobile.Sheet
+import app.orcamobile.model.LayerCurve
 import app.orcamobile.model.LayerRecipe
+import app.orcamobile.model.LayerStroke
 import app.orcamobile.model.Mat3
 import app.orcamobile.model.PlacedObject
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 fun toolIcon(t: ObjectTab): ImageVector = when (t) {
@@ -304,10 +318,13 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     var pos by remember(o.id, axis) { mutableFloatStateOf(len / 2f) }
     var keepLow by remember { mutableStateOf(true) }
     var keepHigh by remember { mutableStateOf(true) }
-    var flip by remember { mutableStateOf(true) }
+    var flip by remember { mutableStateOf(false) }
+    var tilt by remember(o.id, axis) { mutableFloatStateOf(0f) }
+    var turn by remember(o.id, axis) { mutableFloatStateOf(0f) }
     // the plane the 3D view draws through the model while this tool is open
     val at = pos.coerceIn(0f, len)
-    LaunchedEffect(o.id, axis, at) { s.cutPlan = CutPlan(axis, at) }
+    val cut = CutPlan(axis, at, near = tilt != 0f, tilt = tilt, turn = if (tilt == 0f) 0f else turn)
+    LaunchedEffect(o.id, cut) { s.cutPlan = cut }
     DisposableEffect(Unit) { onDispose { s.cutPlan = null } }
     val parts = when (axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
 
@@ -329,25 +346,173 @@ private fun CutTool(s: AppState, o: PlacedObject) {
         listOf("¼" to 0.25f, "½" to 0.5f, "¾" to 0.75f).forEach { (label, f) -> AssistChip(onClick = { pos = len * f }, label = { Text(label) }) }
         Text(when (axis) { 0 -> "from the left side"; 1 -> "from the front"; else -> "up from the plate" }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+    LabeledSlider("Tilt", tilt, -80f..80f, "°", step = 1f) { tilt = it.coerceIn(-85f, 85f) }
+    if (tilt != 0f) {
+        LabeledSlider("Turn", turn, -90f..90f, "°", step = 1f) { turn = it.coerceIn(-180f, 180f) }
+        Hint("Tilt leans the cut about the middle of the model. Turn is the way it leans.")
+    }
     SectionLabel("Keep")
     CheckRow("The ${parts.first} part", keepLow) { keepLow = it }
     CheckRow("The ${parts.second} part", keepHigh) { keepHigh = it }
-    if (axis == 2 && keepHigh) CheckRow("Turn the top part over, cut face down", flip) { flip = it }
+    if (axis == 2 && keepHigh) CheckRow("Turn the top part over, cut face up", flip) { flip = it }
+    Connectors(s, o, cut)
     Spacer(Modifier.height(8.dp))
-    Button(onClick = { s.cutSelected(axis, at, keepLow, keepHigh, flip) }, enabled = keepLow || keepHigh, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
+    val plan = s.jointPlan
+    val spots = s.jointSpots?.takeIf { plan != null && it.of == o.id && it.plan == plan && it.cut == cut }
+    Button(onClick = { s.cutSelected(cut, keepLow, keepHigh, flip, spots) }, enabled = (keepLow || keepHigh) && (plan == null || spots != null && spots.fits.all { it }), modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
         Icon(Icons.Outlined.HorizontalSplit, null); Spacer(Modifier.width(8.dp)); Text("Cut", fontWeight = FontWeight.SemiBold)
     }
     if (!keepLow && !keepHigh) Hint("Keep at least one of the two parts.")
-    else if (keepLow && keepHigh) Hint("The ${parts.first} part stays where it is; the ${parts.second} part is put down next to it.")
+    else if (keepLow && keepHigh) Hint("The ${parts.first} part stays where it is; the ${parts.second} part is put down next to it" + (if (tilt != 0f && axis == 2 && !flip) ", standing on its cut face." else "."))
     if (o.painted) Hint("A cut can't carry over what is painted on this model: the pieces come out unpainted and print with the filament of their part.")
     // the settings of the model and of its parts go to both pieces; what has a place of its own in the model can't
-    if (o.extras.isNotEmpty() || o.ranges.isNotEmpty()) {
+    val drawn = o.layers?.byHand == true
+    if (o.extras.isNotEmpty() || o.ranges.isNotEmpty() || drawn) {
         val lost = listOfNotNull(
             if (o.extras.any { it.isModifier }) "modifiers" else null,
-            if (o.extras.any { !it.isModifier }) "cut-outs and support shapes" else null,
+            if (o.extras.any { !it.isModifier && it.shape?.art == null }) "cut-outs and support shapes" else null,
+            if (o.extras.any { it.shape?.art != null }) "text and drawings" else null,
             if (o.ranges.isEmpty()) null else "height ranges",
+            if (drawn) "layer heights drawn by hand" else null,
         )
         Hint("The pieces keep this model's own settings, but not its " + (if (lost.size > 1) lost.dropLast(1).joinToString(", ") + " or " else "") + lost.last() + ".")
+    }
+}
+
+/** The connectors of a cut: what they are, how big, how many. Where they go is shown on the model, and changed on a drawing of the cut face. */
+@Composable
+private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
+    val plan = s.jointPlan
+    LaunchedEffect(o.id, o.xf, o.sources, cut, plan) {
+        if (plan == null) { s.jointSpots = null; return@LaunchedEffect }
+        if (s.jointSpots?.let { it.of == o.id && it.cut == cut && it.plan == plan } == true) return@LaunchedEffect
+        delay(120)   // a slider on the move
+        s.findJoints(o, cut, plan)
+    }
+    // places chosen by hand belong to this cut face
+    LaunchedEffect(o.id, o.xf, cut.axis, cut.tilt, cut.turn) { s.jointPlan?.let { if (it.own != null && s.jointSpots?.let { j -> j.of == o.id && j.cut.faces(cut) } != true) s.jointPlan = it.copy(own = null) } }
+    SectionLabel("Connectors")
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        (listOf<JointKind?>(null) + JointKind.entries).forEach { k ->
+            FilterChip(selected = plan?.kind == k, onClick = {
+                val single = k == JointKind.Dovetail
+                s.jointPlan = when {
+                    k == null -> null
+                    plan?.kind == k -> plan
+                    plan != null && !single && plan.kind != JointKind.Dovetail -> if (k == JointKind.Snaps) plan.copy(kind = k, size = max(4f, plan.size), depth = max(4f, plan.depth)) else plan.copy(kind = k)
+                    else -> {
+                        // something in proportion to the face and to the thinner of the two pieces
+                        val size = o.size()
+                        val wide = minOf(size[(cut.axis + 1) % 3], size[(cut.axis + 2) % 3])
+                        val deep = minOf(cut.pos, size[cut.axis] - cut.pos)
+                        if (single) (wide / 3).roundToInt().coerceIn(3, 40).let { JointPlan(k, it.toFloat(), minOf(it / 2, (deep / 3).roundToInt()).coerceIn(2, 15).toFloat(), guess = true) }
+                        else {
+                            val least = if (k == JointKind.Snaps) 4 else 2
+                            JointPlan(k, (wide / 5).roundToInt().coerceIn(least, 8).toFloat(), (deep / 3).roundToInt().coerceIn(least, 8).toFloat(), guess = true)
+                        }
+                    }
+                }
+            }, label = { Text(k?.label ?: "None") })
+        }
+    }
+    if (plan == null) return
+    fun set(p: JointPlan) { s.jointPlan = p.copy(guess = false) }
+    Text(when (plan.kind) {
+        JointKind.Pegs -> "Pegs on one part go into holes in the other."
+        JointKind.Dowels -> "Both parts get holes. The dowels are put on the plate as models of their own."
+        JointKind.Snaps -> "Split pegs on one part bend together and click into holes in the other."
+        JointKind.Dovetail -> "A tongue on one part slides into a slot in the other, from the side."
+    },
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
+    val tail = plan.kind == JointKind.Dovetail
+    if (plan.kind == JointKind.Pegs || plan.kind == JointKind.Dowels) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        JointShape.entries.forEach { FilterChip(selected = plan.shape == it, onClick = { set(plan.copy(shape = it)) }, label = { Text(it.label) }) }
+        if (plan.kind == JointKind.Pegs) FilterChip(selected = plan.taper, onClick = { set(plan.copy(taper = !plan.taper)) }, label = { Text("Tapered") })
+    }
+    val least = if (plan.kind == JointKind.Snaps) 4f else 2f
+    LabeledSlider(if (tail) "Width" else "Size", plan.size, least..(if (tail) 60f else 30f), "mm", step = 0.5f) { set(plan.copy(size = it.coerceIn(if (plan.kind == JointKind.Snaps) 4f else 1f, if (tail) 300f else 100f))) }
+    LabeledSlider("Depth", plan.depth, 2f..30f, "mm", step = 0.5f) { set(plan.copy(depth = it.coerceIn(1f, 100f))) }
+    LabeledSlider("Gap", plan.gap, 0f..0.5f, "mm", step = 0.05f, format = { "%.2f".format(it) }) { set(plan.copy(gap = it.coerceIn(0f, 1f))) }
+    val spots = s.jointSpots?.takeIf { it.of == o.id && it.cut.faces(cut) }
+    val count = plan.own?.size ?: plan.count
+    if (tail) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Which way it slides", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        if (plan.shift != 0f) TextButton(onClick = { set(plan.copy(shift = 0f)) }) { Text("To the middle") }
+        OutlinedButton(onClick = { set(plan.copy(across = !plan.across, shift = 0f)) }) { Text("Turn") }
+    } else Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (count == 1) "1 connector" else "$count connectors", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        if (plan.own != null) TextButton(onClick = { set(plan.copy(own = null, count = plan.own.size.coerceIn(1, 12))) }) { Text("Place for me") }
+        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count - 1)) }, enabled = count > 1) { Icon(Icons.Outlined.Remove, "One connector less") }
+        Spacer(Modifier.width(8.dp))
+        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count + 1)) }, enabled = count < 12) { Icon(Icons.Filled.Add, "One connector more") }
+    }
+    if (spots != null) CutFace(spots) { u, v, reach -> s.tapJoint(u, v, reach) }
+    val bad = spots?.fits?.count { !it } ?: 0
+    val warn = when {
+        spots == null || spots.plan != plan || spots.cut != cut -> null
+        tail && bad > 0 -> "There isn't enough material for this dovetail here. Make it narrower or less deep, turn it, or move it."
+        bad > 0 -> (if (bad == 1) "The connector in red doesn't" else "The $bad connectors in red don't") + " fit there. Tap to take away, or make them smaller."
+        plan.own == null && spots.at.isEmpty() -> "There is no room for connectors like this here. Make them smaller or less deep, or move the cut."
+        plan.own == null && spots.at.size < plan.count -> "There is only room for ${spots.at.size} like this."
+        else -> null
+    }
+    if (spots == null || spots.plan != plan || spots.cut != cut) Hint("Looking for solid places on the cut face…")
+    else if (warn != null) Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 6.dp))
+    else Hint(if (tail) "Tap the cut face to move the dovetail there." else "Tap the cut face to add a connector, or a connector to take it away.")
+    if (plan.kind == JointKind.Snaps) Hint("Print a small test first: how firmly they hold depends on the material and on the gap.")
+    if (tail && cut.axis == 2) Hint("The slot prints best with its opening up: turn the top part over.")
+    if ((plan.kind == JointKind.Pegs || plan.kind == JointKind.Snaps) && (cut.axis != 2 || cut.tilt != 0f)) Hint("These pegs stick out ${if (cut.tilt == 0f) "sideways" else "at an angle"}. Turn that part before printing, or use dowels.")
+}
+
+/** The cut face seen square on, filling the width, with the connectors on it. [onTap] gets the place on the face and how far (mm) a finger reaches. */
+@Composable
+private fun CutFace(spots: JointSpots, onTap: (Float, Float, Float) -> Unit) {
+    // the way it is looked at: from above, from the right, or from the front, so that up on the plate is up here
+    val swap = spots.cut.axis == 1
+    val h = if (swap) 1 else 0
+    val box = remember(spots.face) {
+        val b = floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+        for (ring in spots.face) for (i in 0 until ring.size / 2) {
+            val x = ring[i * 2 + h]; val y = ring[i * 2 + 1 - h]
+            b[0] = minOf(b[0], x); b[1] = minOf(b[1], y); b[2] = max(b[2], x); b[3] = max(b[3], y)
+        }
+        b
+    }
+    if (box[2] <= box[0] || box[3] <= box[1]) return
+    val face = MaterialTheme.colorScheme.secondaryContainer
+    val line = MaterialTheme.colorScheme.onSurfaceVariant
+    val good = MaterialTheme.colorScheme.primary
+    val bad = MaterialTheme.colorScheme.error
+    val now by rememberUpdatedState(spots)
+    val tap by rememberUpdatedState(onTap)
+    fun scale(w: Float, height: Float, pad: Float) = minOf((w - 2 * pad) / (box[2] - box[0]), (height - 2 * pad) / (box[3] - box[1]))
+    Canvas(
+        Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .semantics { contentDescription = if (spots.plan.kind == JointKind.Dovetail) "The cut face with a dovetail" else "The cut face with ${spots.at.size} connectors" }
+            .pointerInput(box, swap) {
+                detectTapGestures { p ->
+                    val k = scale(size.width.toFloat(), size.height.toFloat(), 12.dp.toPx())
+                    val x = (p.x - size.width / 2f) / k + (box[0] + box[2]) / 2; val y = (size.height / 2f - p.y) / k + (box[1] + box[3]) / 2
+                    if (now.cut.axis == 1) tap(y, x, 16.dp.toPx() / k) else tap(x, y, 16.dp.toPx() / k)
+                }
+            }
+    ) {
+        val k = scale(size.width, size.height, 12.dp.toPx())
+        fun at(x: Float, y: Float) = Offset(size.width / 2 + (x - (box[0] + box[2]) / 2) * k, size.height / 2 - (y - (box[1] + box[3]) / 2) * k)
+        val path = Path().apply { fillType = PathFillType.EvenOdd }
+        for (ring in spots.face) {
+            for (i in 0 until ring.size / 2) at(ring[i * 2 + h], ring[i * 2 + 1 - h]).let { if (i == 0) path.moveTo(it.x, it.y) else path.lineTo(it.x, it.y) }
+            path.close()
+        }
+        drawPath(path, face); drawPath(path, line, style = Stroke(1.5.dp.toPx()))
+        spots.at.forEachIndexed { i, _ ->
+            val ring = spots.outline(i)
+            val peg = Path()
+            for (n in 0 until ring.size / 2) at(ring[n * 2 + h], ring[n * 2 + 1 - h]).let { if (n == 0) peg.moveTo(it.x, it.y) else peg.lineTo(it.x, it.y) }
+            peg.close()
+            val c = if (spots.fits.getOrElse(i) { true }) good else bad
+            drawPath(peg, c.copy(alpha = 0.55f)); drawPath(peg, c, style = Stroke(2.dp.toPx()))
+        }
     }
 }
 
@@ -377,18 +542,21 @@ private fun CheckRow(label: String, checked: Boolean, onChange: (Boolean) -> Uni
 // ---------------------------------------------------------------- variable layer height
 
 /** What the engine answered for a recipe: the profile as z, height pairs and what it adds up to. */
-private class LayerPlan(val profile: FloatArray, val layers: Int, val plainLayers: Int, val minH: Float, val maxH: Float, val plainH: Float, val height: Float)
+private class LayerPlan(val profile: FloatArray, val layers: Int, val plainLayers: Int, val firstH: Float, val minH: Float, val maxH: Float, val plainH: Float, val height: Float)
 
 @Composable
 private fun LayersTool(s: AppState, o: PlacedObject) {
     val saved = o.layers
+    // switched off by a slip and on again, it is as it was: a drawing isn't lost to one tap
+    var before by remember(o.id) { mutableStateOf<LayerRecipe?>(null) }
     Row(
-        Modifier.fillMaxWidth().toggleable(saved != null, role = Role.Switch) { s.setLayers(o.id, if (it) LayerRecipe() else null) }.heightIn(min = 56.dp).padding(top = 6.dp),
+        Modifier.fillMaxWidth().toggleable(saved != null, role = Role.Switch) { if (!it) before = saved; s.setLayers(o.id, if (it) before ?: LayerRecipe() else null) }.heightIn(min = 56.dp).padding(top = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
             Text("Variable layer height", style = MaterialTheme.typography.bodyLarge)
-            Text("Thin layers where the surface curves, thick ones where it runs straight up", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // by hand the room goes to the graph
+            if (saved?.byHand != true) Text("Thin layers where detail counts, thick ones where it doesn't", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.width(12.dp))
         Switch(saved != null, null)
@@ -406,28 +574,117 @@ private fun LayersTool(s: AppState, o: PlacedObject) {
         val r = runCatching { s.layerProfile(o, recipe) }.getOrNull()
         if (r == null || !r.optBoolean("ok")) { problem = r?.optString("error")?.ifEmpty { null } ?: "Couldn't work out the layers"; return@LaunchedEffect }
         val a = r.getJSONArray("profile")
-        plan = LayerPlan(FloatArray(a.length()) { a.getDouble(it).toFloat() }, r.optInt("layers"), r.optInt("plainLayers"),
+        plan = LayerPlan(FloatArray(a.length()) { a.getDouble(it).toFloat() }, r.optInt("layers"), r.optInt("plainLayers"), r.optDouble("firstHeight", 0.0).toFloat(),
             r.optDouble("minHeight", 0.0).toFloat(), r.optDouble("maxHeight", 0.0).toFloat(), r.optDouble("layerHeight", 0.0).toFloat(), r.optDouble("height", 0.0).toFloat())
         problem = null
     }
     val p = plan
-    if (p != null) {
+    fun change(to: LayerRecipe) { recipe = to; s.setLayers(o.id, to) }
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        listOf("From the shape", "By hand").forEachIndexed { i, label ->
+            // drawing starts from what is there, or goes on where it was left
+            SegmentedButton(selected = recipe.byHand == (i == 1), onClick = {
+                if (recipe.byHand != (i == 1)) change(if (i == 0) recipe.copy(byHand = false) else recipe.copy(byHand = true, hand = recipe.hand ?: p?.profile))
+            }, shape = SegmentedButtonDefaults.itemShape(i, 2), icon = {}) { Text(label, maxLines = 1) }
+        }
+    }
+    if (recipe.byHand && p != null) HandLayers(s, o, recipe, p) { change(it) }
+    else if (p != null) {
         LayerGraph(p, Modifier.fillMaxWidth().height(132.dp).padding(top = 8.dp))
-        val diff = p.layers - p.plainLayers
-        Text("${p.layers} layers" + when { diff > 0 -> ", $diff more than at a fixed %.2f mm".format(p.plainH); diff < 0 -> ", ${-diff} fewer than at a fixed %.2f mm".format(p.plainH); else -> ", the same as at a fixed %.2f mm".format(p.plainH) },
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+        LayerCount(p)
     } else if (problem == null) Box(Modifier.fillMaxWidth().height(132.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp) }
     problem?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp)) }
 
+    if (!recipe.byHand) RecipeControls(recipe, { recipe = it }) { s.setLayers(o.id, recipe) }
+    LayerLimits(s)
+}
+
+/** How many layers that makes, against the even ones of the process. */
+@Composable
+private fun LayerCount(p: LayerPlan) {
+    val diff = p.layers - p.plainLayers; val plain = "at a fixed %.2f mm".format(p.plainH)
+    Text("${p.layers} layers, " + when { diff > 0 -> "$diff more than $plain"; diff < 0 -> "${-diff} fewer than $plain"; else -> "the same as $plain" },
+        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+}
+
+/**
+ * Layer heights drawn with a finger on their graph. A tap only picks a height on the model (the 3D view shows it as a
+ * plane through it), a drag draws; the two sliders do the same with numbers, for a place or a layer height to the hundredth.
+ */
+@Composable
+private fun HandLayers(s: AppState, o: PlacedObject, recipe: LayerRecipe, p: LayerPlan, onChange: (LayerRecipe) -> Unit) {
+    val top = p.height
+    if (top <= 0f || p.maxH - p.minH < 0.005f) { Hint("This printer has a single layer height to offer: there is nothing to draw."); return }
+    // what is on screen, ahead of what is saved while a finger is down
+    var grid by remember(o.id, recipe.hand, top) { mutableStateOf(LayerCurve.grid(recipe.hand ?: p.profile, top)) }
+    val now by rememberUpdatedState(recipe)
+    val undo = remember(o.id) { mutableStateListOf<FloatArray?>() }
+    var stroke by remember(o.id) { mutableStateOf<LayerStroke?>(null) }
+    var spot by remember(o.id) { mutableFloatStateOf(top / 2) }
+    var reach by remember(o.id) { mutableFloatStateOf((top / 10).coerceIn(1f, 20f)) }
+    val at = spot.coerceIn(0f, top)
+    fun save(g: FloatArray) { undo.add(now.hand); onChange(now.copy(byHand = true, hand = LayerCurve.packed(g, top))) }
+    fun draw(z: Float, h: Float) {
+        val k = stroke ?: LayerStroke(grid, top, reach, p.minH, p.maxH).also { stroke = it }
+        grid = k.to(z, h); spot = z
+    }
+    fun lift() { if (stroke != null) { stroke = null; save(grid) } }
+
+    LaunchedEffect(o.id, at) { s.cutPlan = CutPlan(2, at, near = true) }
+    DisposableEffect(Unit) { onDispose { s.cutPlan = null } }
+
+    val low = max(0f, p.minH - (p.maxH - p.minH) * 0.12f); val high = p.maxH + (p.maxH - p.minH) * 0.12f
+    val current by rememberUpdatedState(::draw); val done by rememberUpdatedState(::lift)
+    // the graph is what this is about: it comes into view by itself, with its buttons
+    val seen = remember { BringIntoViewRequester() }
+    LaunchedEffect(Unit) { delay(80); seen.bringIntoView() }
+    Column(Modifier.fillMaxWidth().bringIntoViewRequester(seen)) {
+        Text("%.1f mm up: layers of %.2f mm".format(at, LayerCurve.on(grid, at, top)), style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 10.dp))
+        LayerGraph(p, Modifier.fillMaxWidth().height(138.dp).padding(top = 6.dp), LayerCurve.pairs(grid, top), low, high, at, Modifier.pointerInput(o.id, top, low, high) {
+            awaitEachGesture {
+                fun z(x: Float) = (x / size.width).coerceIn(0f, 1f) * top
+                // to the hundredth of a millimetre, which is as fine as a printer moves
+                fun h(y: Float) = ((low + (1 - y / size.height) * (high - low)) * 100).roundToInt() / 100f
+                // from the first touch on it is the graph's: the sheet must not scroll or close under a finger that draws
+                val down = awaitFirstDown(requireUnconsumed = false); down.consume()
+                spot = z(down.position.x)
+                var drawing = false
+                while (true) {
+                    val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                    if (!c.pressed) { c.consume(); break }
+                    if (!drawing && (c.position - down.position).getDistance() > viewConfiguration.touchSlop) { drawing = true; current(z(down.position.x), h(down.position.y)) }
+                    if (drawing) current(z(c.position.x), h(c.position.y))
+                    c.consume()
+                }
+                if (drawing) done()
+            }
+        })
+        LayerCount(p)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { val was = undo.removeAt(undo.size - 1); onChange(now.copy(hand = was)) }, enabled = undo.isNotEmpty()) { Text("Undo") }
+            TextButton(onClick = { save(LayerCurve.smooth(grid, top, reach)) }) { Text("Smooth") }
+            TextButton(onClick = { save(FloatArray(grid.size) { p.plainH.coerceIn(p.minH, p.maxH) }) }) { Text("Make even") }
+        }
+    }
+    LabeledSlider("At", at, 0f..top, "mm") { spot = it.coerceIn(0f, top) }
+    LabeledSlider("Layer", LayerCurve.on(grid, at, top), p.minH..p.maxH, "mm", onDone = { lift() }, step = 0.01f, format = { "%.2f".format(it) }) { draw(at, it) }
+    LabeledSlider("Reach", reach, 0.5f..max(1f, min(top / 2, 50f)), "mm") { reach = it.coerceIn(0.2f, top) }
+    Hint("Drag on the graph to draw: up for thicker layers, down for finer ones. Tap it to pick a height, which shows on the model. Reach is how far a change fades out above and below." +
+        (if (p.firstH > 0f) " The first layer keeps its own height." else "") + (if (o.ranges.any { "layer_height" in it.settings }) " The layer heights of this model's height ranges wait until this is off." else ""))
+}
+
+@Composable
+private fun RecipeControls(recipe: LayerRecipe, onMove: (LayerRecipe) -> Unit, onDone: () -> Unit) {
+    fun set(r: LayerRecipe) { onMove(r); onDone() }
     SectionLabel("Detail")
-    Slider(recipe.quality, { recipe = recipe.copy(quality = it) }, Modifier.semantics { contentDescription = "Detail, from finer to faster" },
-        valueRange = 0f..1f, onValueChangeFinished = { s.setLayers(o.id, recipe) })
+    Slider(recipe.quality, { onMove(recipe.copy(quality = it)) }, Modifier.semantics { contentDescription = "Detail, from finer to faster" },
+        valueRange = 0f..1f, onValueChangeFinished = onDone)
     Row {
         Text("Finer", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text("Faster", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Row(
-        Modifier.fillMaxWidth().toggleable(recipe.smooth, role = Role.Switch) { recipe = recipe.copy(smooth = it); s.setLayers(o.id, recipe) }.heightIn(min = 48.dp).padding(top = 6.dp),
+        Modifier.fillMaxWidth().toggleable(recipe.smooth, role = Role.Switch) { set(recipe.copy(smooth = it)) }.heightIn(min = 48.dp).padding(top = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
@@ -439,12 +696,17 @@ private fun LayersTool(s: AppState, o: PlacedObject) {
     if (recipe.smooth) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Reach", Modifier.width(56.dp), style = MaterialTheme.typography.labelLarge)
-            Slider(recipe.radius.toFloat(), { recipe = recipe.copy(radius = it.roundToInt().coerceIn(1, 10)) }, Modifier.weight(1f).semantics { contentDescription = "How far the smoothing reaches" },
-                valueRange = 1f..10f, steps = 8, onValueChangeFinished = { s.setLayers(o.id, recipe) })
+            Slider(recipe.radius.toFloat(), { onMove(recipe.copy(radius = it.roundToInt().coerceIn(1, 10))) }, Modifier.weight(1f).semantics { contentDescription = "How far the smoothing reaches" },
+                valueRange = 1f..10f, steps = 8, onValueChangeFinished = onDone)
             Text("${recipe.radius}", Modifier.width(32.dp).padding(start = 8.dp), style = MaterialTheme.typography.bodyMedium)
         }
-        CheckRow("Never thicken the thinnest layers", recipe.keepMin) { recipe = recipe.copy(keepMin = it); s.setLayers(o.id, recipe) }
+        CheckRow("Never thicken the thinnest layers", recipe.keepMin) { set(recipe.copy(keepMin = it)) }
     }
+}
+
+/** What Orca can't do together with layers of different heights, said here and not only at slicing. */
+@Composable
+private fun LayerLimits(s: AppState) {
     // Orca refuses variable layers next to organic tree supports, its default kind of tree: say so here, not at slicing
     var organic by remember { mutableStateOf(false) }
     val edits = s.overrides["print"]!!
@@ -463,39 +725,45 @@ private fun LayersTool(s: AppState, o: PlacedObject) {
 
 /** Layer height along the height of the model: bottom at the left, top at the right, the fixed layer height dashed. */
 @Composable
-private fun LayerGraph(p: LayerPlan, modifier: Modifier) {
+private fun LayerGraph(
+    p: LayerPlan, modifier: Modifier, profile: FloatArray = p.profile, low: Float = 0f, high: Float = max(p.maxH, p.plainH) * 1.08f, mark: Float? = null, touch: Modifier = Modifier,
+) {
     val line = MaterialTheme.colorScheme.primary
     val fill = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
     val grid = MaterialTheme.colorScheme.outlineVariant
     val ref = MaterialTheme.colorScheme.onSurfaceVariant
-    val top = max(p.maxH, p.plainH) * 1.08f
-    Column(modifier.semantics { contentDescription = "Layer height from %.2f to %.2f millimetres along the model's %.0f millimetres of height".format(p.profile.minHeight(), p.profile.maxHeight(), p.height) }) {
+    val top = high; val marked = MaterialTheme.colorScheme.onSurface
+    Column(modifier.semantics { contentDescription = "Layer height from %.2f to %.2f millimetres along the model's %.0f millimetres of height".format(profile.minHeight(), profile.maxHeight(), p.height) }) {
         Row(Modifier.weight(1f)) {
             Column(Modifier.width(40.dp).fillMaxHeight(), verticalArrangement = Arrangement.SpaceBetween) {
                 Text("%.2f".format(top), style = MaterialTheme.typography.labelSmall, color = ref)
                 Text("mm", style = MaterialTheme.typography.labelSmall, color = ref)
-                Text("0", style = MaterialTheme.typography.labelSmall, color = ref)
+                Text(if (low > 0f) "%.2f".format(low) else "0", style = MaterialTheme.typography.labelSmall, color = ref)
             }
-            Canvas(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh)) {
+            Canvas(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(8.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh).then(touch)) {
                 val w = size.width; val h = size.height
-                if (p.height <= 0f || top <= 0f || p.profile.size < 4) return@Canvas
+                if (p.height <= 0f || top <= 0f || profile.size < 4) return@Canvas
                 fun x(z: Float) = (z / p.height).coerceIn(0f, 1f) * w
-                fun y(v: Float) = h - (v / top).coerceIn(0f, 1f) * h
+                fun y(v: Float) = h - ((v - low) / (top - low)).coerceIn(0f, 1f) * h
                 for (f in listOf(0.25f, 0.5f, 0.75f)) drawLine(grid, Offset(0f, h * f), Offset(w, h * f), 1f)
                 val curve = Path(); val area = Path()
-                area.moveTo(x(p.profile[0]), h)
+                area.moveTo(x(profile[0]), h)
                 var i = 0
-                while (i + 1 < p.profile.size) {
-                    val px = x(p.profile[i]); val py = y(p.profile[i + 1])
+                while (i + 1 < profile.size) {
+                    val px = x(profile[i]); val py = y(profile[i + 1])
                     if (i == 0) curve.moveTo(px, py) else curve.lineTo(px, py)
                     area.lineTo(px, py)
                     i += 2
                 }
-                area.lineTo(x(p.profile[p.profile.size - 2]), h); area.close()
+                area.lineTo(x(profile[profile.size - 2]), h); area.close()
                 drawPath(area, fill)
                 drawPath(curve, line, style = Stroke(width = 2.dp.toPx()))
                 // what the process would use everywhere
                 drawLine(ref, Offset(0f, y(p.plainH)), Offset(w, y(p.plainH)), 1.dp.toPx(), pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 8f)))
+                if (mark != null) {
+                    drawLine(marked, Offset(x(mark), 0f), Offset(x(mark), h), 1.5.dp.toPx())
+                    drawCircle(marked, 5.dp.toPx(), Offset(x(mark), y(LayerCurve.at(profile, mark))))
+                }
             }
         }
         Row(Modifier.padding(start = 40.dp, top = 2.dp)) {

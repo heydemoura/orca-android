@@ -37,6 +37,7 @@
                 <data android:mimeType="application/vnd.ms-pki.stl" />
                 <data android:mimeType="model/3mf" />
                 <data android:mimeType="model/step" />
+                <data android:mimeType="image/svg+xml" />
                 <data android:mimeType="application/step" />
                 <data android:mimeType="application/x-step" />
                 <data android:mimeType="application/octet-stream" />
