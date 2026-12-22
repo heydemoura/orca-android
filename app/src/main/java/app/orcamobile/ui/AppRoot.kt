@@ -577,10 +577,10 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
     val host = remember { PrintHost(s.host) }
     var attempt by remember { mutableStateOf(0) }
     // null while the printer is being asked
-    var answer by remember { mutableStateOf<Result<PrintHost.State?>?>(if (host.asksState) null else Result.success(null)) }
+    var answer by remember { mutableStateOf<Result<PrintHost.State?>?>(null) }
     // where the spools in the printer's filament box differ from what the plate was sliced for
     var spools by remember { mutableStateOf<List<String>>(emptyList()) }
-    if (host.asksState) LaunchedEffect(attempt) {
+    LaunchedEffect(attempt) {
         answer = null
         val asked = withContext(Dispatchers.IO) { runCatching { host.state() } }
         spools = if (asked.getOrNull() is PrintHost.State.Ready) s.spoolNotes() else emptyList()

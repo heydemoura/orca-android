@@ -413,8 +413,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var uploadProgress by mutableStateOf(0f)
     /** What happened to the current G-code file, e.g. "Sent to http://… · printing". Cleared by a new slice. */
     var sendStatus by mutableStateOf<String?>(null)
-    /** The printer in use is one the app can watch and ask about its spools: a Klipper printer. */
-    val canWatch: Boolean get() = host.configured && host.type == HostType.Moonraker
+    /** There is a printer to show on its page. */
+    val canWatch: Boolean get() = host.configured
+    /** The printer in use is one that can be asked about its spools: a Klipper printer. */
+    val asksSpools: Boolean get() = host.configured && host.type == HostType.Moonraker
     /** The screen the printer page was opened from, which Back leads to. */
     private var deviceBack = Screen.Plate
     /** The printer's spools, shown with what taking them would change until the user has said yes or no. */
@@ -2903,7 +2905,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 PrintHost.Sent.Uploaded, PrintHost.Sent.NotStarted -> "Uploaded to $where"
             }
             result?.sent = sendStatus
-            if (sent == PrintHost.Sent.Started && host.type == HostType.Moonraker) PrintWatch.begin(app, host, f.name)
+            if (sent == PrintHost.Sent.Started) PrintWatch.begin(app, host, f.name)
             val late = "The file is on the printer, but the print didn't start. Check that the printer is ready, then start it from there."
             if (sent == PrintHost.Sent.NotStarted) toast = late
             Work.end(app, "${f.name} is on the printer", if (sent == PrintHost.Sent.NotStarted) late else sendStatus.orEmpty())
@@ -2946,7 +2948,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------------- the printer itself ----------------
-    /** The page that shows what the printer is doing; a printer that can't be asked gets its connection settings. */
+    /** The page that shows what the printer is doing; without a printer, the connection settings. */
     fun openDevice() {
         if (!canWatch) { sheet = Sheet.Connection; return }
         if (screen != Screen.Device) deviceBack = screen
@@ -2956,7 +2958,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** The spools the printer holds, or null when it has no box for them, isn't a Klipper printer or doesn't answer. */
     suspend fun printerSpools(): FilamentBox? =
-        if (!canWatch) null else withContext(Dispatchers.IO) { runCatching { Moonraker(host).filaments() }.getOrNull() }
+        if (!asksSpools) null else withContext(Dispatchers.IO) { runCatching { Moonraker(host).filaments() }.getOrNull() }
 
     /** Which preset each of the printer's spools would print with on this plate, place by place. */
     suspend fun spoolPlan(box: FilamentBox): List<SpoolPlan> {

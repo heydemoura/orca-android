@@ -3,62 +3,6 @@ package app.orcamobile.net
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A heater or a sensor: what it reads, and what it is set to (null for a sensor, 0 for a heater that is off). */
-data class Heat(val now: Float, val target: Float?) {
-    val heating: Boolean get() = target != null && target > 0f
-}
-
-/** What a Klipper printer says it is doing: as much as it takes to keep an eye on a print from a phone. */
-data class PrinterStatus(
-    val name: String,
-    /** Klipper itself: "ready", "startup", "shutdown", "error", "disconnected". */
-    val klippy: String,
-    val klippyMessage: String,
-    /** The job: "standby", "printing", "paused", "complete", "cancelled", "error". */
-    val job: String,
-    val jobMessage: String,
-    val file: String,
-    /** 0..1, when the printer has a job to count through. */
-    val progress: Float?,
-    /** Seconds spent printing, and since the job began (heating and pauses included). */
-    val printSeconds: Double,
-    val totalSeconds: Double,
-    val layer: Int?,
-    val layers: Int?,
-    val nozzle: Heat?,
-    val bed: Heat?,
-    val chamber: Heat?,
-    /** The part cooling fan, 0..1. */
-    val fan: Float?,
-    /** The speed the print runs at against what was sliced: 1 = as sliced. */
-    val speed: Float?,
-    /** The plastic pushed out against what was sliced: 1 = as sliced. */
-    val flow: Float? = null,
-    /** How far the nozzle was moved up or down from where the printer thinks the bed is, mm. */
-    val zOffset: Float? = null,
-    /** The axes the printer knows the place of ("xyz" once homed), and where the head is. */
-    val homed: String = "",
-    val position: List<Float>? = null,
-    /** The printer's light, on or off; null when it has none the app knows. */
-    val light: Boolean? = null,
-    /** The chamber has a heater of its own, not only a sensor or a fan. */
-    val chamberHeats: Boolean = false,
-) {
-    val ready: Boolean get() = klippy == "ready"
-    val printing: Boolean get() = ready && job == "printing"
-    val paused: Boolean get() = ready && job == "paused"
-    val active: Boolean get() = printing || paused
-}
-
-/** What the printer knows of a G-code file it holds: the slicer's own figures, and the picture inside the file. */
-class JobFile(val name: String, val estimate: Double?, val layers: Int?, val picture: ByteArray?)
-
-/** How hot the printer lets its nozzle and its bed get, as its own configuration says it. */
-class HeatLimits(val nozzle: Int, val bed: Int, val chamber: Int?)
-
-/** A G-code file on the printer. [name] is its path from the folder prints are kept in; [modified] in seconds. */
-data class RemoteFile(val name: String, val size: Long, val modified: Double)
-
 /** A spool in a printer's filament box: its place (the tool number it prints as, from 0), and what the printer knows of it. */
 data class Spool(val place: Int, val label: String, val material: String, val color: Int?)
 
@@ -86,17 +30,14 @@ class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>) {
  * (`MoonrakerPrinterAgent`) and its web page. What changes something on the printer is under "commands".
  * Blocking; call off the main thread.
  */
-class Moonraker(cfg: HostConfig) {
-    private val http = PrintHost(cfg)
+class Moonraker(cfg: HostConfig) : Printer(cfg) {
+    override val can = Can.entries.toSet()
     /** What this printer has (asked once): its heaters, fans and boxes differ from machine to machine. */
     private var objects: Set<String>? = null
     private var name: String? = null
-    private var camera: String? = null
-    private var cameraSought = 0L
 
-    val address: String = cfg.url.removePrefix("http://").removePrefix("https://").trimEnd('/')
-    /** Where the printer's own web page usually is. */
-    val webPage: String get() = http.hostAddress
+    /** On the usual port, not the one Moonraker listens on. */
+    override val webPage: String get() = http.hostAddress
 
     private fun result(path: String): JSONObject = JSONObject(http.get(path, quick = true)).getJSONObject("result")
 
@@ -121,13 +62,14 @@ class Moonraker(cfg: HostConfig) {
     private fun JSONObject.intOrNull(key: String): Int? = if (isNull(key)) null else optInt(key, -1).takeIf { it >= 0 }
 
     /** Throws [PrintHostException] when the printer can't be reached at all. */
-    fun status(): PrinterStatus {
+    override fun status(): PrinterStatus {
         val info = result("/server/info")
         val klippy = info.optString("klippy_state").ifBlank { "disconnected" }
         if (name == null) name = runCatching { result("/printer/info").optString("hostname") }.getOrNull()?.takeIf { it.isNotBlank() }
         if (klippy != "ready") {
             val why = runCatching { result("/printer/info").optString("state_message") }.getOrDefault("")
-            return PrinterStatus(name ?: "", klippy, why.trim(), "standby", "", "", null, 0.0, 0.0, null, null, null, null, null, null, null)
+            return PrinterStatus(name ?: "", klippy, why.trim(), "standby", "", "", null, 0.0, 0.0, null, null, null, null, null, null, null, stopped = Stopped(klippyWords(klippy),
+                "Nothing can be printed until Klipper is ready again.", if (klippy == "shutdown" || klippy == "error") "Restart Klipper" else null, "Restarting…"))
         }
         val all = objects()
         val chamber = chamberKey(all); val fan = fanKey(all); val light = lightKey(all)
@@ -161,7 +103,7 @@ class Moonraker(cfg: HostConfig) {
     }
 
     /** What the printer keeps about one of its G-code files, or null when it knows nothing of it. */
-    fun file(name: String): JobFile? = runCatching {
+    override fun file(name: String): JobFile? = runCatching {
         val m = result("/server/files/metadata?filename=" + http.enc(name))
         // the picture nearest to what a phone shows it at; its path is given from the file's own folder
         val thumbs = m.optJSONArray("thumbnails") ?: JSONArray()
@@ -181,7 +123,7 @@ class Moonraker(cfg: HostConfig) {
     private var limits: HeatLimits? = null
 
     /** What the heaters may be set to. Asked once: it only changes with the printer's configuration. */
-    fun limits(): HeatLimits = limits ?: runCatching {
+    override fun limits(): HeatLimits = limits ?: runCatching {
         val all = objects()
         val cfg = result("/printer/objects/query?configfile=settings").getJSONObject("status").getJSONObject("configfile").getJSONObject("settings")
         fun top(key: String?) = key?.let { cfg.optJSONObject(it.lowercase()) ?: cfg.optJSONObject(it) }?.optDouble("max_temp", Double.NaN)?.takeIf { !it.isNaN() && it > 0 }?.toInt()
@@ -190,49 +132,67 @@ class Moonraker(cfg: HostConfig) {
     }.getOrNull()?.also { limits = it } ?: HeatLimits(260, 100, null)
 
     // ---------------- commands: each changes something on the printer, and returns once it has been carried out ----------------
-    fun pause() { http.post("/printer/print/pause") }
-    fun resume() { http.post("/printer/print/resume") }
-    fun cancel() { http.post("/printer/print/cancel") }
+    /** Those meant for people: a name with an underscore in front is one macro's helper for another, and the page has its own buttons for pausing and the like. */
+    override fun macros(): List<Macro> {
+        val names = objects().filter { it.startsWith("gcode_macro ") }.map { it.substringAfter(' ') }
+            .filter { !it.startsWith("_") && !STANDARD.matches(it) }
+        val told = if (names.isEmpty()) null else runCatching { result("/printer/objects/query?configfile=settings").getJSONObject("status").getJSONObject("configfile").getJSONObject("settings") }.getOrNull()
+        // "G-Code macro" is what Klipper says for one whose author said nothing
+        return names.map { n -> Macro(n, told?.optJSONObject("gcode_macro " + n.lowercase())?.text("description")?.takeIf { !it.equals("G-Code macro", true) }.orEmpty()) }.sortedBy { it.name.lowercase() }
+    }
+
+    override fun history(): List<PastPrint> {
+        val a = result("/server/history/list?limit=50&order=desc").optJSONArray("jobs") ?: return emptyList()
+        return (0 until a.length()).mapNotNull { a.optJSONObject(it) }.map { j ->
+            PastPrint(j.text("filename"), when (j.text("status")) {
+                "completed" -> PastPrint.End.Finished; "cancelled" -> PastPrint.End.Cancelled; "in_progress" -> PastPrint.End.Running; else -> PastPrint.End.Failed
+            }, j.num("start_time") ?: 0.0, j.num("print_duration") ?: 0.0, j.num("filament_used"))
+        }
+    }
+
+    override fun pause() { http.post("/printer/print/pause") }
+    override fun resume() { http.post("/printer/print/resume") }
+    override fun cancel() { http.post("/printer/print/cancel") }
 
     private fun run(gcode: String) { http.post("/printer/gcode/script?script=" + http.enc(gcode)) }
 
-    fun setNozzle(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=$degrees")
-    fun setBed(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=$degrees")
+    override fun setNozzle(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=$degrees")
+    override fun setBed(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=$degrees")
     /** Only a chamber with a heater can be set; one that is merely measured can't. */
-    fun setChamber(degrees: Int) { chamberKey(objects())?.takeIf { it.startsWith("heater_generic ") }?.let { run("SET_HEATER_TEMPERATURE HEATER=${it.substringAfter(' ')} TARGET=$degrees") } }
+    override fun setChamber(degrees: Int) { chamberKey(objects())?.takeIf { it.startsWith("heater_generic ") }?.let { run("SET_HEATER_TEMPERATURE HEATER=${it.substringAfter(' ')} TARGET=$degrees") } }
     /** Through M106, which every printer has or maps to the fans it really has. */
-    fun setFan(share: Float) = run(if (share <= 0f) "M107" else "M106 S${(share * 255).toInt().coerceIn(1, 255)}")
-    fun setSpeed(percent: Int) = run("M220 S$percent")
-    fun setFlow(percent: Int) = run("M221 S$percent")
+    override fun setFan(share: Float) = run(if (share <= 0f) "M107" else "M106 S${(share * 255).toInt().coerceIn(1, 255)}")
+    override fun setSpeed(percent: Int) = run("M220 S$percent")
+    override fun setFlow(percent: Int) = run("M221 S$percent")
     /** Moves the nozzle nearer to the bed or away from it while it prints, by [mm]. */
-    fun nudgeZ(mm: Float) = run("SET_GCODE_OFFSET Z_ADJUST=${plain(mm)} MOVE=1")
-    fun setLight(on: Boolean) { lightKey(objects())?.let { run("SET_PIN PIN=${it.substringAfter(' ')} VALUE=${if (on) 1 else 0}") } }
-    /** [axes] "" homes all of them. */
-    fun home(axes: String = "") = run(("G28 " + axes.uppercase().toList().joinToString(" ")).trim())
+    override fun nudgeZ(mm: Float) = run("SET_GCODE_OFFSET Z_ADJUST=${plain(mm)} MOVE=1")
+    override fun setLight(on: Boolean) { lightKey(objects())?.let { run("SET_PIN PIN=${it.substringAfter(' ')} VALUE=${if (on) 1 else 0}") } }
+    override fun home() = run("G28")
     /** Moves the head by [mm] along one axis and leaves the printer's own state (absolute or relative, speed) as it was. */
-    fun move(axis: Char, mm: Float) =
+    override fun move(axis: Char, mm: Float) =
         run("SAVE_GCODE_STATE NAME=orca_mobile\nG91\nG1 ${axis.uppercaseChar()}${plain(mm)} F${if (axis == 'z') 600 else 6000}\nRESTORE_GCODE_STATE NAME=orca_mobile")
-    fun motorsOff() = run("M84")
+    override fun motorsOff() = run("M84")
     /** Stops everything at once, heaters too. Klipper has to be restarted after it. */
-    fun emergencyStop() { http.post("/printer/emergency_stop") }
-    fun restartKlipper() { http.post("/printer/firmware_restart") }
+    override fun emergencyStop() { http.post("/printer/emergency_stop") }
+    override fun run(macro: Macro) = run(macro.path)
+    override fun recover() { http.post("/printer/firmware_restart") }
 
     /** The G-code files on the printer, the newest first. */
-    fun files(): List<RemoteFile> {
+    override fun files(): List<RemoteFile> {
         val a = JSONObject(http.get("/server/files/list?root=gcodes", quick = true)).getJSONArray("result")
         return (0 until a.length()).map { a.getJSONObject(it) }
             .map { RemoteFile(it.optString("path").ifEmpty { it.optString("filename") }, it.optLong("size"), it.optDouble("modified", 0.0)) }
             .filter { it.name.isNotEmpty() && !it.name.startsWith(".") && !it.name.contains("/.") }.sortedByDescending { it.modified }
     }
-    fun start(file: String) { http.post("/printer/print/start?filename=" + http.enc(file)) }
-    fun delete(file: String) { http.delete("/server/files/gcodes/" + file.split('/').joinToString("/") { http.enc(it) }) }
+    override fun start(file: String) { http.post("/printer/print/start?filename=" + http.enc(file)) }
+    override fun delete(file: String) { http.delete("/server/files/gcodes/" + file.split('/').joinToString("/") { http.enc(it) }) }
 
     /**
      * The spools the printer holds, from whichever kind of box it has; null for a printer without one. The same
      * sources, in the same order, as the desktop's filament sync: lanes kept in Moonraker's database (AFC and
      * others), a Happy Hare unit, a Creality CFS.
      */
-    fun filaments(): FilamentBox? {
+    override fun filaments(): FilamentBox? {
         val all = objects()
         // lanes that are all empty still say how many places there are, if nothing else has more to say
         val lanes = lanes()
@@ -295,63 +255,20 @@ class Moonraker(cfg: HostConfig) {
         if (boxes == 0) null else FilamentBox(FilamentBox.CFS, boxes * 4, spools)
     }.getOrNull()
 
-    /** Whether Moonraker knows of a camera on this printer. */
-    fun hasCamera(): Boolean = runCatching {
-        val cams = result("/server/webcams/list").optJSONArray("webcams") ?: return false
-        (0 until cams.length()).any { cams.getJSONObject(it).let { c -> c.optBoolean("enabled", true) && c.optString("snapshot_url").isNotBlank() } }
-    }.getOrDefault(false)
-
-    /**
-     * A picture from the printer's camera, or null when it has none that answers. Moonraker knows the camera's
-     * address as the printer's web page uses it, which is seldom a whole address: the usual places are tried once
-     * and the one that answers is kept.
-     */
-    fun snapshot(): ByteArray? {
-        camera?.let { return http.bytes(it) }
-        // looking for it asks several addresses that may each take their time not to answer: not at every picture
-        val now = System.currentTimeMillis()
-        if (cameraSought != 0L && now - cameraSought < 15_000) return null
-        cameraSought = now
-        val cams = runCatching { result("/server/webcams/list").optJSONArray("webcams") }.getOrNull() ?: return null
-        val said = (0 until cams.length()).map { cams.getJSONObject(it) }.firstOrNull { it.optBoolean("enabled", true) && it.optString("snapshot_url").isNotBlank() }
-            ?.optString("snapshot_url") ?: return null
-        val tries = if (said.startsWith("http://") || said.startsWith("https://")) {
-            // an address written for the printer itself ("http://127.0.0.1:8080/…") means the printer, seen from here
-            val own = runCatching { java.net.URL(said) }.getOrNull()?.takeIf { it.host in setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]") }
-            listOf(if (own == null) said else http.hostAddress + (if (own.port > 0) ":${own.port}" else "") + own.file)
-        } else {
-            val path = if (said.startsWith("/")) said else "/$said"
-            // the web page's own port, those of Creality's K1 pages, and the camera server itself
-            listOf(http.hostAddress + path, http.hostAddress + ":4408" + path, http.hostAddress + ":4409" + path, http.hostAddress + ":8080/?action=snapshot")
-        }
-        // a web page answering in the camera's place (a printer's own page does, for any address) is not a picture
-        for (url in tries) http.bytes(url)?.takeIf { isPicture(it) }?.let { camera = url; return it }
-        return null
-    }
-
-    /**
-     * The camera as moving pictures: every frame goes to [onFrame] until it answers false. The camera servers of
-     * Klipper printers that give single pictures ("action=snapshot") give the same ones as an endless stream. Returns
-     * false when this one doesn't, for the caller to go on with single pictures. Call [snapshot] first: it finds the camera.
-     */
-    fun stream(onFrame: (ByteArray) -> Boolean): Boolean {
-        val url = camera?.takeIf { it.contains("action=snapshot") }?.replace("action=snapshot", "action=stream") ?: return false
-        return http.stream(url, onFrame)
+    override fun cameraSaid(): String? {
+        val cams = result("/server/webcams/list").optJSONArray("webcams") ?: return null
+        return (0 until cams.length()).map { cams.getJSONObject(it) }.firstOrNull { it.optBoolean("enabled", true) && it.optString("snapshot_url").isNotBlank() }?.optString("snapshot_url")
     }
 
     companion object {
+        private val STANDARD = Regex("[GMT]\\d+(\\.\\d+)?|PAUSE|RESUME|CANCEL_PRINT", RegexOption.IGNORE_CASE)
         private val LIGHT = Regex("(^|_)(led|light|lights|caselight|case_light|chamber_light)$", RegexOption.IGNORE_CASE)
 
-        /** A length for a command: never in the "1.0E-2" form Klipper can't read. */
-        private fun plain(mm: Float) = String.format(java.util.Locale.US, "%.3f", mm)
-
-        /** Whether these bytes start like a JPEG, PNG, GIF, WebP or BMP file. */
-        internal fun isPicture(b: ByteArray): Boolean {
-            if (b.size < 16) return false
-            fun at(i: Int) = b[i].toInt() and 0xFF
-            return (at(0) == 0xFF && at(1) == 0xD8) || (at(0) == 0x89 && at(1) == 0x50 && at(2) == 0x4E && at(3) == 0x47) ||
-                (at(0) == 0x47 && at(1) == 0x49 && at(2) == 0x46) || (at(0) == 0x42 && at(1) == 0x4D) ||
-                (at(0) == 0x52 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x46 && at(8) == 0x57 && at(9) == 0x45)
+        private fun klippyWords(state: String) = when (state) {
+            "startup" -> "Klipper is starting"
+            "shutdown" -> "Klipper has shut down"
+            "error" -> "Klipper reports an error"
+            else -> "Klipper isn't running"
         }
 
         /** Creality's numbers for plain spools, as the desktop reads them (`CrealityCfs.cpp`). */

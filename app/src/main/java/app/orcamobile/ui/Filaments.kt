@@ -110,7 +110,7 @@ fun SlotBar(s: AppState) {
             Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Remove")
         }
         // a Klipper printer with a filament box (a CFS, a Happy Hare unit, lanes) can say what it holds
-        if (s.canWatch) {
+        if (s.asksSpools) {
             Spacer(Modifier.weight(1f))
             TextButton(onClick = { s.offerSpools() }, enabled = !s.spoolAsking) {
                 if (s.spoolAsking) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.Sync, null, Modifier.size(18.dp))

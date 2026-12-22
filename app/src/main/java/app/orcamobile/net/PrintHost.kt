@@ -38,7 +38,7 @@ class PrintHostException(msg: String, val code: Int = 0) : Exception(msg)
 
 /** Upload G-code to a networked printer and optionally start it. Blocking; call off the main thread. */
 class PrintHost(private val cfg: HostConfig) {
-    private val base: String get() {
+    internal val base: String get() {
         var u = cfg.url.trim().trimEnd('/')
         if (!u.startsWith("http://") && !u.startsWith("https://")) u = "http://$u"
         return u
@@ -68,6 +68,10 @@ class PrintHost(private val cfg: HostConfig) {
 
     private var duetBoard = "board"
 
+    /** Opens a session for [Duet], and keeps its key for the requests that follow. Null: a board on its own. */
+    internal fun duetSession(): String? = duetConnect().also { session = it.orEmpty() }
+    private var session = ""
+
     /**
      * Duet boards speak one of two APIs: standalone boards the rr_ one, boards with a Raspberry Pi (SBC mode) the
      * DuetSoftwareFramework REST one. Returns null for standalone, else the SBC session key (may be empty).
@@ -94,16 +98,15 @@ class PrintHost(private val cfg: HostConfig) {
         data class NotReady(val why: String) : State
     }
 
-    /** Whether [state] has anything to say for this kind of printer. Only Klipper is asked so far. */
-    val asksState: Boolean get() = cfg.type == HostType.Moonraker
-
     /**
      * Asked before a print is started, so a printer that is in the middle of a job isn't sent another one.
-     * Null when the printer isn't asked or its answer isn't understood. Throws when it can't be reached.
+     * Null when its answer isn't understood. Throws when it can't be reached.
      */
     fun state(): State? {
-        if (!asksState) return null
         return try {
+            if (cfg.type != HostType.Moonraker) return Printer.of(cfg).status().let { st ->
+                if (!st.ready) State.NotReady(st.stopped?.title ?: "it isn't ready") else if (st.active) State.Busy(st.paused, st.progress) else State.Ready
+            }
             val klippy = JSONObject(get("/server/info", quick = true)).getJSONObject("result").optString("klippy_state")
             if (klippy != "ready") return State.NotReady("Klipper is ${klippy.ifBlank { "not running" }}")
             val status = JSONObject(get("/printer/objects/query?print_stats&virtual_sdcard", quick = true)).getJSONObject("result").getJSONObject("status")
@@ -156,7 +159,7 @@ class PrintHost(private val cfg: HostConfig) {
                 }
             }
             HostType.PrusaLink -> {
-                val c = open("/api/v1/files/usb/" + enc(remoteName), "PUT")
+                val c = open("/api/v1/files/${prusaStorage()}/" + enc(remoteName), "PUT")
                 c.setRequestProperty("Content-Type", "text/x.gcode")
                 c.setRequestProperty("Overwrite", "?1")
                 if (startPrint) c.setRequestProperty("Print-After-Upload", "?1")
@@ -199,6 +202,18 @@ class PrintHost(private val cfg: HostConfig) {
         return if (startPrint) Sent.Started else Sent.Uploaded
     }
 
+    /**
+     * Where a Prusa printer keeps its prints: the USB stick in most, a folder of its own on a Raspberry Pi. Without an
+     * answer it is taken for the stick.
+     */
+    internal fun prusaStorage(): String {
+        val a = try { JSONObject(get("/api/v1/storage", quick = true)).optJSONArray("storage_list") } catch (e: PrintHostException) { if (e.code == 404) null else throw e } catch (e: org.json.JSONException) { null } ?: return "usb"
+        val all = (0 until a.length()).mapNotNull { a.optJSONObject(it) }
+        val good = all.firstOrNull { it.optBoolean("available", true) && !it.optBoolean("read_only") }
+        if (good == null && all.isNotEmpty()) throw PrintHostException("The printer has nowhere to put the file. Is its USB stick in?")
+        return good?.optString("path")?.trim('/')?.ifEmpty { null } ?: "usb"
+    }
+
     private fun multipart(path: String, file: File, name: String, fields: Map<String, String>, onProgress: (Float) -> Unit): String {
         val boundary = "----OrcaMobile" + System.nanoTime()
         val c = open(path, "POST")
@@ -237,6 +252,7 @@ class PrintHost(private val cfg: HostConfig) {
         c.connectTimeout = 8000
         c.readTimeout = readTimeout
         if (cfg.apiKey.isNotBlank()) c.setRequestProperty("X-Api-Key", cfg.apiKey.trim())
+        if (session.isNotEmpty()) c.setRequestProperty("X-Session-Key", session)
         c.setRequestProperty("User-Agent", "OrcaMobile/0.1")
         return c
     }
@@ -250,6 +266,20 @@ class PrintHost(private val cfg: HostConfig) {
         c.setFixedLengthStreamingMode(0)
         c.doOutput = true
         c.outputStream.close()
+        return check(c)
+    }
+
+    /** The same with something to say: JSON, or plain G-code. */
+    internal fun post(path: String, body: JSONObject): String = send(path, "POST", body.toString(), "application/json")
+    internal fun post(path: String, text: String): String = send(path, "POST", text, "text/plain")
+    internal fun put(path: String): String = send(path, "PUT", "", null)
+    private fun send(path: String, method: String, body: String, type: String?): String {
+        val c = open(path, method)
+        if (type != null) c.setRequestProperty("Content-Type", type)
+        val bytes = body.toByteArray()
+        c.setFixedLengthStreamingMode(bytes.size)
+        c.doOutput = true
+        c.outputStream.use { it.write(bytes) }
         return check(c)
     }
 
@@ -328,10 +358,15 @@ class PrintHost(private val cfg: HostConfig) {
             val said = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull().orEmpty()
             if (code == 403 && (said.contains("loaded", true) || said.contains("in use", true)))
                 throw PrintHostException("The printer is printing a file with this name, so it can't be replaced right now.", code)
+            if (cfg.type == HostType.Duet) throw PrintHostException("The Duet refused the password", code)
             throw PrintHostException(if (cfg.apiKey.isBlank()) "The printer asks for an API key" else "The printer refused the API key", code)
         }
         if (code == 404) throw PrintHostException("That address answered, but not as ${cfg.type.label}. Check the connection type.", code)
         if (cfg.type == HostType.Moonraker && code >= 400) klipperSays(body)?.let { throw PrintHostException(it, code) }
+        // OctoPrint says why in {"error": …}, PrusaLink in {"title": …, "text": …}
+        if (code >= 400) runCatching { JSONObject(body) }.getOrNull()?.let { o -> listOf("error", "text", "title", "message").map { o.text(it) }.firstOrNull { it.isNotBlank() && !it.startsWith("{") } }
+            ?.let { throw PrintHostException("The printer says: ${it.take(200)}", code) }
+        if (code == 409) throw PrintHostException("The printer can't do that right now.", code)
         if (code !in 200..299) throw PrintHostException("The printer answered with an error ($code) ${body.take(160)}".trim(), code)
         return body
     }

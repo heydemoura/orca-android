@@ -7,7 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import app.orcamobile.net.HostConfig
-import app.orcamobile.net.Moonraker
+import app.orcamobile.net.HostType
+import app.orcamobile.net.Printer
 import app.orcamobile.net.PrinterStatus
 import org.json.JSONObject
 import kotlin.concurrent.thread
@@ -45,6 +46,9 @@ object PrintWatch {
         schedule(ctx, FIRST)
     }
 
+    /** The print was ended by hand from this phone: there is nothing left to tell. */
+    fun forget(ctx: Context) = stop(ctx)
+
     /** An update of the app or a restart of the phone takes the next look off Android's list: it is put back. */
     fun resume(ctx: Context) { if (current(ctx) != null) schedule(ctx, FIRST) }
 
@@ -64,8 +68,11 @@ object PrintWatch {
     internal fun look(ctx: Context) {
         val job = current(ctx) ?: return
         val file = job.optString("file"); val name = file.substringAfterLast('/')
-        val moon = Moonraker(HostConfig.fromJson(job.optJSONObject("host")))
+        val host = HostConfig.fromJson(job.optJSONObject("host"))
+        val moon = Printer.of(host)
         val st = runCatching { moon.status() }.getOrNull()
+        // PrusaLink names the file on the printer without its folder
+        fun same(a: String) = a == file || (host.type == HostType.PrusaLink && a == name)
         // it was switched off, or another print took its place, while the printer was being asked
         if (current(ctx)?.toString() != job.toString()) return
         fun keep(change: JSONObject.() -> Unit) { prefs(ctx).edit().putString("job", job.apply(change).toString()).apply() }
@@ -76,22 +83,25 @@ object PrintWatch {
                 if (misses >= MISSES) over("The printer doesn't answer", "How $name ended isn't known: ${moon.address} hasn't answered for a while.")
                 else { keep { put("misses", misses) }; schedule(ctx, 5 * 60_000L) }
             }
-            // Klipper stops by itself when something is wrong with the machine; while it starts there is no telling yet
-            st.klippy == "startup" -> schedule(ctx, FIRST)
-            !st.ready -> over("The printer has stopped", "Klipper shut down or lost the printer while $name was printing.")
-            st.file != file || st.job == "standby" -> stop(ctx)   // it does something else by now: nothing to say about this one
+            // a printer stops by itself when something is wrong with the machine; while it starts there is no telling yet
+            st.health == "startup" -> schedule(ctx, FIRST)
+            !st.ready -> over("The printer has stopped", (st.stopped?.title?.let { "$it. " } ?: "") + "It happened while $name was printing.")
+            // these forget a print as soon as it is over, or someone took it off the printer's screen: that it ended is known, how isn't
+            (st.job == "ended" && same(st.file)) || (host.type != HostType.Moonraker && job.optBoolean("seen") && (st.job == "ended" || (st.job == "standby" && (same(st.file) || st.file.isEmpty())))) ->
+                over("$name has ended", "The printer doesn't say whether it was finished or stopped.")
+            !same(st.file) || st.job == "standby" -> stop(ctx)   // it does something else by now: nothing to say about this one
             st.job == "complete" -> over("$name is printed", "It took ${span(st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds)}.")
             st.job == "cancelled" -> over("$name was cancelled", if (st.printSeconds >= 60) "It stopped after ${span(st.printSeconds)}." else "It stopped right after it began.")
             st.job == "error" -> over("$name was stopped by an error", st.jobMessage.ifEmpty { "Have a look at the printer." })
             st.paused -> {
                 // a pause waits for someone (a filament that ran out, a change by hand): said once each time
                 if (!job.optBoolean("paused")) WorkService.tellPrint(ctx, "$name is paused", st.jobMessage.ifEmpty { "The printer is waiting. It may need filament." })
-                keep { put("paused", true); put("misses", 0) }
+                keep { put("paused", true); put("seen", true); put("misses", 0) }
                 schedule(ctx, LONGEST)
             }
             else -> {
                 if (!job.has("estimate")) moon.file(file)?.estimate?.let { e -> job.put("estimate", e) }
-                keep { put("paused", false); put("misses", 0) }
+                keep { put("paused", false); put("seen", true); put("misses", 0) }
                 schedule(ctx, next(st, job.optDouble("estimate", Double.NaN).takeIf { !it.isNaN() }))
             }
         }
@@ -109,6 +119,7 @@ object PrintWatch {
      * where both are known their middle is taken, as the printer's own web pages do.
      */
     fun remaining(st: PrinterStatus, estimate: Double?): Double? {
+        if (st.left != null) return st.left.takeIf { it >= 0 }
         val spent = st.printSeconds
         val byFile = st.progress?.takeIf { it > 0.02f && it < 1f && spent > 60 }?.let { spent / it - spent }
         val bySlicer = estimate?.let { it - spent }?.takeIf { it > 0 }

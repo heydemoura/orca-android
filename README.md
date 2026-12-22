@@ -18,13 +18,13 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **Open models** (STL, STEP, OBJ, 3MF, AMF) from the phone or straight from another app, and lay out several plates.
 * **Edit and paint**: move, rotate, scale, cut, arrange; paint filament colours, supports, seams and fuzzy skin.
 * **Slice with Orca's own presets**, multi-material included, and check the G-code layer by layer.
-* **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch a
-  Klipper printer work.
+* **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch
+  it print.
 
 ## Status
 
 > [!NOTE]
-> **Early preview (0.13.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.14.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -44,14 +44,13 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink and Duet, over the local network. |
-| Printer page | Klipper/Moonraker only: status, progress, pause, resume, cancel, temperatures, fan, speed, flow, nozzle height, moving the head, live camera, the files on the printer, a notification when a print ends, and the spools in a CFS or similar unit. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all four. Temperatures, fan, speed, flow, moving the head and emergency stop on Klipper, OctoPrint and Duet; the camera on Klipper, OctoPrint and PrusaLink; macros on Klipper and Duet; the print history and the spools in a CFS or similar unit on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* The printer page for OctoPrint, PrusaLink and Duet (they are sent to, not watched).
 * A few desktop tools (connectors on cuts, text and SVG, hand-edited layer
   heights). The full list is under [Not there yet](#not-there-yet).
 
@@ -182,26 +181,34 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   goes into the tower and purging, and a lighter drawing while the view moves on slow GPUs.
 * **Sending**: Klipper/Moonraker, OctoPrint, PrusaLink and Duet (standalone and SBC). Printers are found by mDNS
   and, for Moonraker, by asking each address of the local network. "Print" asks before it starts the machine and
-  reports what the printer answered (started, queued, or only uploaded). A Klipper printer is first asked what
+  reports what the printer answered (started, queued, or only uploaded). The printer is first asked what
   it is doing: one that is printing, paused or not ready is offered the file for later ("Upload only") instead
-  of a print it can't take. The other host types are not asked yet.
+  of a print it can't take.
 * **The plate's picture in the G-code**: the thumbnails a printer profile asks for (its `thumbnails` setting:
   sizes, and PNG, JPG or QOI) are in the file, so the printer's screen and its web page show the print next to
   its name. The desktop takes them from its OpenGL view; there is none where the engine slices on a phone, so
   the engine draws them itself (`draw_picture` in `native/jni/orcacore.cpp`, a small depth-buffered rasteriser):
   the models seen from the front left as in the desktop's picture, lit the same way, in their filament colours,
   part by part and with what was painted. Bambu printers take theirs from the project file, as on the desktop.
-* **The printer's page** (Klipper/Moonraker, `ui/PrinterPage.kt`, `net/Moonraker.kt`): the desktop's Device tab
+* **The printer's page** (`ui/PrinterPage.kt`): the desktop's Device tab
   cut down to what is looked at from a phone. The Wi-Fi icon of the plate, and "Watch" after a print was sent,
   open it: the job with its picture, how far it is, the layer, the time left and when it will be done; nozzle,
   bed and chamber temperatures, set with a tap (up to the limit in the printer's own configuration); pause,
   resume and cancel (asked first); live video from the camera, or a picture every second and a half where there is
-  none, switched on by hand; Klipper's own words when it is starting, shut down or in error, with a button to
-  restart it, and a plain message when nothing answers; a link to the printer's own web page. The printer is
+  none, switched on by hand; the printer's own words when it is starting, stopped or in error, with a button to
+  restart or reconnect it, and a plain message when nothing answers; a link to the printer's own web page. The printer is
   asked every two seconds while the page is on screen.
   * **Controls** (`ui/PrinterControls.kt`), folded away until wanted: fan, light and the emergency stop (asked
     first); speed, flow and the nozzle's height in 0.02 mm steps while it prints; homing, moving the head and letting
     go of the motors while it doesn't.
+  * **What each system lets the app do** (`net/Printer.kt`, one class for each: `Moonraker.kt`, `OctoPrint.kt`,
+    `PrusaLink.kt`, `Duet.kt`). PrusaLink shows temperatures and controls the job, and lets nobody set a temperature or
+    move the head. OctoPrint doesn't say how fast the fan turns, which speed is set or whether the axes are homed: a dash
+    stands for what isn't known. A Duet needs RepRapFirmware 3; on its own (without a Raspberry Pi) it doesn't say
+    whether the last print was finished or stopped, and the page and the notification say so.
+  * **Macros** (Klipper and Duet): those in the printer's configuration, run after a second tap with their own default
+    values. Klipper's helpers (a name starting with `_`) and its replacements for standard commands are left out.
+  * **Print history** (Klipper): the last 50 prints, how each ended, how long it took and the filament it used.
   * **Files on the printer**: the G-code it holds, newest first, to start again or delete.
   * **"Tell me when it ends"** (`PrintWatch.kt`): a notification when the print ends, pauses or fails, also with the
     app closed. No service stays running: the phone looks when the print should be done and every ten minutes at
@@ -247,7 +254,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 
 * `app/` – Kotlin + Compose app: plates (3D view, model tools, filament slots), projects, preset pickers and
   settings editors, G-code preview with a layer slider, network upload/print
-  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what a Klipper printer is doing.
+  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what the printer is doing.
 * `native/` – how `liborcacore.so` is built:
   * `docker/Dockerfile` – build container (Debian trixie + cmake/ninja/autotools), used with NDK r27d.
   * `toolchains/<abi>.cmake` – NDK toolchain wrappers (API 28, c++_static).
@@ -318,8 +325,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the page). The
   values a page opens with are the last ones sliced, also after a change of printer ("Back to Orca's values"
   brings that printer's).
-* The printer's page: OctoPrint, PrusaLink and Duet printers (they are sent to, not watched); macros and the console,
-  the print history, webcams that only offer WebRTC (those show as still pictures), and a spool manager (Spoolman).
+* The printer's page: the console and values for a macro, a Duet's camera, PrusaLink with a user name and password (it
+  takes the API key), webcams that only offer WebRTC (those show as still pictures), and a spool manager (Spoolman).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
 * Bambu Lab LAN printing, Creality Print on
@@ -370,6 +377,10 @@ What the page can change was checked against the same simulator, extended to car
 and turned off, fan, speed, flow, nozzle height, light, homing, moving the head, letting go of the motors, starting and
 deleting a file it holds, the emergency stop and the restart after it, live video, and the notifications that a print
 ended or was paused arriving with the app closed. None of these commands was sent to a real printer.
+OctoPrint's page was checked against the real server (OctoPrint 2.0.3) with its own virtual printer, each command looked
+up in its serial log. PrusaLink and Duet (on its own and with a Raspberry Pi) were checked against simulators written from
+their published specifications, not against real ones. For each, a print was started from the app, and the notification that it
+ended came with the app closed.
 STEP files were checked with four from Orca's own sources (a bracket, an assembly of three solids, a cone, a surface
 model) and a broken one, one of them sliced to G-code; none of them is a large assembly. Taking apart was checked with a box, its lid and two pins
 in one file, turned by 45°. Slicing all plates: three plates, one of them refused, one cancelled midway, and a change
