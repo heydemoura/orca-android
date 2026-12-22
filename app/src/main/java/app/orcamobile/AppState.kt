@@ -91,6 +91,15 @@ data class PlateTab(val id: Long, val name: String, val objects: String = "[]", 
     }
 }
 
+/** One plate sliced, kept until the plate or a setting changes: its G-code file and what Orca said about it. */
+class PlateResult(val file: File, val stats: GcodeStats, val usage: List<FilamentUse>, val toolChanges: Int, val warnings: List<String>) {
+    /** Where the file was sent, as the preview says it; null while it is only here. */
+    var sent by mutableStateOf<String?>(null)
+}
+
+/** Every plate being sliced one after the other, or sent: the [at]-th (from 1) of [of], called [name]. */
+class Batch(val at: Int, val of: Int, val name: String)
+
 /** What one filament slot uses in a sliced plate: all of it, and the volume that went into the prime tower and into purging. */
 data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val mm3: Double, val towerMm3: Double, val flushMm3: Double) {
     val used get() = grams > 0.0 || meters > 0.0
@@ -99,7 +108,7 @@ data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val
 }
 
 enum class Screen { Plate, Preview, Device }
-enum class Sheet { None, Printer, Filament, Process, Object, ModelSettings, Shape, Connection, Setup, Calibration, Projects, About }
+enum class Sheet { None, Printer, Filament, Process, Object, ModelSettings, Shape, Connection, Setup, Calibration, Projects, About, Sliced }
 /** A refusal from Orca's checks before slicing. [kind] "mixed_temps" is the one the app can lift on request. */
 /** [title] where the dialog should not say that Orca refused the plate: a job that was cut short, for one. */
 class SliceProblem(val message: String, val kind: String, val title: String? = null)
@@ -325,6 +334,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private var nextPlateId = 1L
     /** The plate the G-code at hand was sliced from, while nothing has changed since; null when it is a test's, a file's or out of date. */
     private var resultPlate: Long? = null
+    /** The plates sliced since they or the settings last changed, by [PlateTab.id]. The one at hand (in the preview) is one of them. */
+    val results = mutableStateMapOf<Long, PlateResult>()
+    /** All plates are being sliced ([sliceAll]): which one it is at. */
+    var slicingAll by mutableStateOf<Batch?>(null)
+        private set
+    private var stopAll = false
+    /** The sliced plates are being sent ([sendAll]): which one it is at. */
+    var sendingAll by mutableStateOf<Batch?>(null)
+        private set
+    /** Why Orca wouldn't slice a plate when all of them were asked for, by [PlateTab.id]. */
+    val refusals = mutableStateMapOf<Long, String>()
     /** The prime tower was tapped: the plate toolbar is about it until something else is. */
     var towerSelected by mutableStateOf(false)
     /** Purge volume in mm³ for every filament pair (row = from, column = to), as Orca works it out from the colours. */
@@ -864,7 +884,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
         setOverride("printer", "printable_area", if (same) null else "0x0,${n(w)}x0,${n(w)}x${n(d)},0x${n(d)}")
     }
 
-    fun saveHost(h: HostConfig) { host = h; save() }
+    fun saveHost(h: HostConfig) {
+        // what was sent went to the printer it was sent to
+        if (h.url != host.url || h.type != host.type) { results.values.forEach { it.sent = null }; sendStatus = null }
+        host = h; save()
+    }
 
     private fun save() {
         prefs.edit().apply {
@@ -882,11 +906,21 @@ class AppState(app: Application) : AndroidViewModel(app) {
         touchProject()
     }
 
+    /** A setting changed: no plate's G-code is what would be sliced now. */
     private fun markDirty() {
+        results.clear(); refusals.clear()
+        plateDirty()
+    }
+
+    /** Something on the plate on screen changed. The other plates stay sliced. */
+    private fun plateDirty() {
+        forgetResult(plateAt)
         dirtySinceSlice = true; resultPlate = null
         leavePreview()
         refreshPlateInfo()
     }
+
+    private fun forgetResult(i: Int) { plates.getOrNull(i)?.id?.let { results.remove(it); refusals.remove(it) } }
 
     /** Where the view stood before it was pointed at the preview of a calibration test, to go back to with the plate. */
     private var cameraBeforeTest: FloatArray? = null
@@ -898,8 +932,30 @@ class AppState(app: Application) : AndroidViewModel(app) {
         camera.frame(floatArrayOf(b[0] - bed.originX, b[1] - bed.originY, 0f, b[3] - bed.originX, b[4] - bed.originY, b[5]), 1.5f)
     }
 
-    /** Opens the preview of the G-code at hand. */
-    fun showPreview() { if (calibSliced != null) frameTest(); screen = Screen.Preview }
+    /** Opens the preview: of the plate on screen when it is sliced, else of the G-code at hand (a test's, or a file's). */
+    fun showPreview() {
+        val id = plates.getOrNull(plateAt)?.id
+        val mine = id?.let { results[it] }
+        if (id == null || mine == null || resultPlate == id) { if (calibSliced != null) frameTest(); screen = Screen.Preview; return }
+        viewModelScope.launch {
+            if (busy != null || slicing) return@launch
+            busy = "Loading the preview"
+            try { takeResult(id, mine); screen = Screen.Preview }
+            catch (e: Exception) { results.remove(id); dirtySinceSlice = true; toast = "The sliced file is gone. Slice this plate again." }
+            finally { busy = null }
+        }
+    }
+
+    /** Makes the G-code of a plate sliced earlier the one at hand. Only its file was kept: the moves are read again. */
+    private suspend fun takeResult(id: Long, r: PlateResult) {
+        val colors = slots.map { it.color }
+        toolpaths = null
+        val (tp, _) = withContext(Dispatchers.Default) { Gcode.parse(r.file, palette = colors) }
+        gcodeFile = r.file; toolpaths = tp; stats = r.stats; usage = r.usage; toolChanges = r.toolChanges
+        sliceWarnings.clear(); sliceWarnings.addAll(r.warnings); sendStatus = r.sent
+        colorByFilament = r.usage.count { it.used } > 1
+        calibSliced = null; dirtySinceSlice = false; resultPlate = id
+    }
 
     /** From the preview back to the plate, seen from where it was seen before. */
     fun leavePreview() {
@@ -922,9 +978,30 @@ class AppState(app: Application) : AndroidViewModel(app) {
         return dst
     }
 
-    private fun unreadable(name: String) =
-        if (name.endsWith(".step", true) || name.endsWith(".stp", true)) "STEP files can't be opened yet. Export the model as STL or 3MF and add that."
-        else "Couldn't read $name. Supported: STL, 3MF, OBJ, AMF and G-code."
+    private fun unreadable(name: String) = "Couldn't read $name. Supported: STL, STEP, 3MF, OBJ, AMF and G-code."
+
+    private fun isStep(name: String) = name.endsWith(".step", true) || name.endsWith(".stp", true)
+
+    /** A picked file as the engine reads it back every time: [files] with what each is called, or no names where the file says. */
+    private class Readied(val files: List<File>, val names: List<String>?)
+
+    /**
+     * A STEP file holds solids, not triangles: it is meshed once, when it comes in, each of its solids into a file of its
+     * own, and [copy] isn't needed any more. Any other file is ready as it is. Throws when there is no solid in it.
+     */
+    private suspend fun readied(copy: File, name: String): Readied {
+        if (!isStep(name)) return Readied(listOf(copy), null)
+        val said = busy
+        busy = "Meshing $name"
+        try {
+            val r = withContext(engine) { JSONObject(OrcaCore.importStep(JSONObject().put("path", copy.absolutePath).put("out", copy.absolutePath.substringBeforeLast('.')).toString())) }
+            if (!r.optBoolean("ok")) throw IllegalArgumentException(r.optString("error"))
+            val title = name.substringBeforeLast('.')
+            val parts = r.getJSONArray("parts").let { a -> List(a.length()) { a.getJSONObject(it) } }
+            return Readied(parts.map { File(it.getString("path")) },
+                parts.mapIndexed { i, p -> p.optString("name").trim().ifEmpty { if (parts.size == 1) title else "$title ${i + 1}" } })
+        } finally { busy = said; copy.delete() }
+    }
 
     /** Files from the picker: one is simply added; several may be the parts of one model, which only the user knows. */
     fun importPicked(uris: List<Uri>) {
@@ -953,8 +1030,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val dst = copyIn(uri, name)
-            val added = try { addModelFiles(listOf(dst), name.substringBeforeLast('.')) }
-            catch (e: Exception) { dst.delete(); toast = unreadable(name); return@launch }
+            var ready: Readied? = null
+            val added = try { ready = readied(dst, name); addModelFiles(ready.files, name.substringBeforeLast('.'), ready.names) }
+            catch (e: Exception) { dst.delete(); ready?.files?.forEach { it.delete() }; toast = unreadable(name); return@launch }
             if (name.endsWith(".3mf", true)) offerProject(dst, name.substringBeforeLast('.'), added)
             // The dialog about the project's settings says what its models brought along; without one, a note does.
             if (projectOffer == null && toast == null && added.own.any)
@@ -1047,11 +1125,15 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val copies = ArrayList<File>()
         try {
             val names = uris.map { displayName(it) }
-            for ((i, uri) in uris.withIndex()) copies.add(copyIn(uri, names[i]))
-            addModelFiles(copies, names.first().substringBeforeLast('.'), names.map { it.substringBeforeLast('.') })
+            val called = ArrayList<String>()
+            for ((i, uri) in uris.withIndex()) {
+                val r = readied(copyIn(uri, names[i]), names[i])
+                copies.addAll(r.files); called.addAll(r.names?.takeIf { it.size > 1 } ?: listOf(names[i].substringBeforeLast('.')))
+            }
+            addModelFiles(copies, names.first().substringBeforeLast('.'), called)
         } catch (e: Exception) {
             copies.forEach { it.delete() }
-            toast = "Couldn't read those files as one model. Supported: STL, 3MF, OBJ and AMF."
+            toast = "Couldn't read those files as one model. Supported: STL, STEP, 3MF, OBJ and AMF."
         }
     }
 
@@ -1059,22 +1141,26 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun importPart(uri: Uri) = viewModelScope.launch {
         val o = selected ?: return@launch
         val name = displayName(uri)
-        var dst: File? = null
+        var dst: List<File> = emptyList()
         busy = "Adding ${name.substringBeforeLast('.')}"
         try {
-            dst = copyIn(uri, name)
+            dst = listOf(copyIn(uri, name))
+            val ready = readied(dst[0], name)
+            dst = ready.files
             val m = withContext(engine) { loadModel(o.sources.map { File(it) } + dst, o.pick) }
             val had = o.parts.size
             if (m.parts.size <= had) throw IllegalArgumentException("nothing printable in $name")
             // the parts the model already had keep their names and filaments; one new part takes the file's name
-            val parts = m.parts.mapIndexed { i, p -> if (i < had) o.parts[i] else if (m.parts.size == had + 1) p.copy(name = name.substringBeforeLast('.')) else p }
+            val parts = m.parts.mapIndexed { i, p ->
+                if (i < had) o.parts[i] else if (m.parts.size == had + 1) p.copy(name = name.substringBeforeLast('.')) else ready.names?.getOrNull(i - had)?.let { p.copy(name = it) } ?: p
+            }
             // The centre of the model moves with what was added: shift it back so the parts it had stay where they
             // are on the plate. The two meshes start with the same triangle, each measured from its own centre.
             val d = if (o.mesh.triangles.size >= 3 && m.mesh.triangles.size >= 3)
                 Mat3.apply(o.xf, o.mesh.triangles[0] - m.mesh.triangles[0], o.mesh.triangles[1] - m.mesh.triangles[1], o.mesh.triangles[2] - m.mesh.triangles[2])
             else floatArrayOf(0f, 0f, 0f)
             // likewise what the model had of its own; what the added file gives its own parts and modifiers comes with them
-            val n = o.copy(sources = o.sources + dst.absolutePath, mesh = m.mesh, x = o.x + d[0], y = o.y + d[1], parts = parts,
+            val n = o.copy(sources = o.sources + dst.map { it.absolutePath }, mesh = m.mesh, x = o.x + d[0], y = o.y + d[1], parts = parts,
                 partSlots = List(parts.size) { o.partSlot(it) }, paints = m.paints,
                 paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, rb = m.mesh.rotatedBounds(o.xf), marks = m.marks,
                 partSettings = List(parts.size) { if (it < had) o.settingsOf(it) else m.partSettings.getOrElse(it) { emptyMap() } },
@@ -1089,8 +1175,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
             focusPart = parts.size - 1
             commitPlate()
         } catch (e: Exception) {
-            dst?.delete()
-            toast = if (isGcode(name)) "That is a sliced file, not a model" else "Couldn't read $name as a part. Supported: STL, 3MF, OBJ and AMF."
+            dst.forEach { it.delete() }
+            toast = if (isGcode(name)) "That is a sliced file, not a model" else "Couldn't read $name as a part. Supported: STL, STEP, 3MF, OBJ and AMF."
         } finally { busy = null }
     }
 
@@ -1151,7 +1237,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     (if (more == 1) "${plateName(firstNew)} was added for its second one." else "${plateName(firstNew)} to ${plateName(plates.size - 1)} were added for the others.")
                 else if (made.size > 1) toast = "${made.size} models in $name: each is on the plate as a model of its own."
             }
-            persistPlate(); markDirty()
+            persistPlate(); plateDirty()
             // which of the file's filaments each slot now stands for
             val numbers = models.flatMap { (_, m) -> m!!.numbers }.distinct()
             val stands = if (!numbered) mapOf(0 to (numbers.firstOrNull() ?: 1))
@@ -1276,7 +1362,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             slots.add(FilamentSlot(slots[0].preset, color, slots[0].overrides.toMap()))
         }
         if (slots.size > before) {
-            save()
+            save(); results.clear(); refusals.clear()
             toast = (if (slots.size - before == 1) "This file comes in ${numbers.size} colours: filament ${slots.size} was added for it."
                      else "This file comes in ${numbers.size} colours: filaments ${before + 1} to ${slots.size} were added for it.") + " Give them their material under Filament."
         }
@@ -1302,7 +1388,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun update(id: Long, f: (PlacedObject) -> PlacedObject) {
         val i = objects.indexOfFirst { it.id == id }; if (i < 0) return
-        objects[i] = f(objects[i]); markDirty()
+        objects[i] = f(objects[i]); plateDirty()
     }
 
     /** A move or an edit is finished: save it, and get the prime tower out of the way if something now sits on it. */
@@ -1312,7 +1398,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val gone = objects.filter { it.id == id }.flatMap { it.sources }
         objects.removeAll { it.id == id }
         if (selectedId == id) { selectedId = null; layFlatMode = false; cutPlan = null }
-        persistPlate(); markDirty(); dropUnused(gone)
+        persistPlate(); plateDirty(); dropUnused(gone)
     }
 
     /**
@@ -1331,7 +1417,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun duplicate(id: Long) {
         val o = objects.firstOrNull { it.id == id } ?: return
-        place(o.copy(id = nextId++), near = o); selectedId = objects.last().id; persistPlate(); markDirty()
+        place(o.copy(id = nextId++), near = o); selectedId = objects.last().id; persistPlate(); plateDirty()
     }
 
     /**
@@ -1378,7 +1464,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun clearPlate() {
         val gone = objects.flatMap { it.sources }
-        objects.clear(); selectedId = null; cutPlan = null; persistPlate(); markDirty(); dropUnused(gone)
+        objects.clear(); selectedId = null; cutPlan = null; persistPlate(); plateDirty(); dropUnused(gone)
     }
 
     /** After the bed changed: keep the layout, centred on the new bed; re-arrange only if something no longer fits. */
@@ -1414,7 +1500,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val cx = (o.rb[0] + o.rb[3]) / 2; val cy = (o.rb[1] + o.rb[4]) / 2
             objects[i] = objects[i].copy(x = ox + px - cx, y = oy + py - cy)
         }
-        settleTower(); persistPlate(); markDirty()
+        settleTower(); persistPlate(); plateDirty()
     }
 
     // ---------------- prime tower ----------------
@@ -1448,7 +1534,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (c != t) { tower = c; saveTower() }
     }
 
-    fun moveTower(dx: Float, dy: Float) { tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }; dirtySinceSlice = true; resultPlate = null }
+    fun moveTower(dx: Float, dy: Float) { tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }; forgetResult(plateAt); dirtySinceSlice = true; resultPlate = null }
 
     private fun saveTower() { tower?.let { prefs.edit().putString("tower", "${it.x},${it.y}").apply(); touchProject() } }
 
@@ -1513,7 +1599,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         if (plates.isEmpty()) plates.add(PlateTab(nextPlateId++, ""))
         plateAt = (saved?.optInt("at") ?: 0).coerceIn(0, plates.size - 1)
-        resultPlate = null
+        resultPlate = null; results.clear(); refusals.clear()
     }
 
     /**
@@ -1571,7 +1657,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         // the bed may have changed while the plate wasn't on screen
         if (objects.any { isOutside(it) }) arrange()
         // the G-code at hand is this plate's again when it was sliced from it and nothing has changed since
-        dirtySinceSlice = resultPlate != p.id
+        dirtySinceSlice = p.id !in results
         refreshPlateInfo()
         touchProject()
     }
@@ -1582,6 +1668,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (i !in plates.indices || i == plateAt || !mayLeavePlate()) return@launch
         busy = "Opening ${plateName(i)}"
         try { parkPlate(); bringPlate(i) } finally { busy = null }
+    }
+
+    /** Shows plate [i] from the list of sliced plates, in the [preview] when it is sliced. */
+    fun openPlate(i: Int, preview: Boolean) = viewModelScope.launch {
+        if (i !in plates.indices) return@launch
+        sheet = Sheet.None
+        if (i != plateAt) showPlate(i).join()
+        if (preview && i == plateAt) showPreview()
     }
 
     /** One more plate, empty, after the others. It is the one on screen from then on. */
@@ -1602,6 +1696,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         boot.join()
         if (plates.size < 2 || !mayLeavePlate()) return@launch
         val gone = objects.flatMap { it.sources }
+        // the files are named after the numbers of their plates, which change from here on
+        for (i in plateAt until plates.size) forgetResult(i)
         plates.removeAt(plateAt)
         val next = plateAt.coerceAtMost(plates.size - 1)
         busy = "Opening ${plateName(next)}"
@@ -1623,6 +1719,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val i = plateAt
         parkPlate()
         val p = plates[i]
+        for (k in i + 1 until plates.size) forgetResult(k)
         plates.add(i + 1, PlateTab(nextPlateId++, if (p.name.isBlank()) "" else "${p.name} - Copy".take(40), p.objects, p.tower))
         // the one on screen has its models there, not in its text
         plates[i] = p.copy(objects = "[]", tower = null)
@@ -1655,7 +1752,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (selectedId == id) { selectedId = null; layFlatMode = false; cutPlan = null }
         sheet = Sheet.None
         // the other plate first: were the app closed in between, the model would be on both rather than on neither
-        savePlates(); persistPlate(); markDirty()
+        forgetResult(t)
+        savePlates(); persistPlate(); plateDirty()
         toast = "${o.name} is on ${plateName(t)} now"
     }
 
@@ -1805,9 +1903,80 @@ class AppState(app: Application) : AndroidViewModel(app) {
             if (made.size > 1) place(made[1], near = made[0])
             // the sheet steps aside so the parts can be seen; the first one stays selected for whatever comes next
             selectedId = made[0].id; cutPlan = null; if (sheet == Sheet.Object) sheet = Sheet.None
-            settleTower(); persistPlate(); markDirty(); dropUnused(o.sources)
+            settleTower(); persistPlate(); plateDirty(); dropUnused(o.sources)
         } catch (e: Exception) {
             toast = "The cut didn't work"
+        } finally { busy = null }
+    }
+
+    /**
+     * Takes the selected model apart, every piece staying where it is. [apart]: into models of their own, which are its
+     * parts when it has several, else the pieces of it that don't touch each other. Otherwise those pieces become the
+     * parts of the same model, each free to have its own filament and settings.
+     */
+    fun splitSelected(apart: Boolean) = viewModelScope.launch {
+        val o = selected ?: return@launch
+        if (busy != null || slicing) return@launch
+        busy = "Taking ${o.name} apart"
+        var files = emptyList<File>()
+        try {
+            val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
+            val byParts = apart && o.parts.size > 1
+            val req = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick).put("by", if (byParts) "parts" else "shells")
+                .put("out", prefix).put("most", MAX_PIECES)
+            val r = withContext(engine) { JSONObject(OrcaCore.splitMesh(req.toString())) }
+            if (!r.optBoolean("ok")) {
+                toast = when (r.optString("kind")) {
+                    "whole" -> "${o.name} is a single piece: there is nothing to take apart"
+                    "many" -> "${o.name} comes apart into ${r.optInt("count")} pieces, more than the $MAX_PIECES the app can handle one by one"
+                    else -> r.optString("error", "That didn't work")
+                }
+                return@launch
+            }
+            val pieces = r.getJSONArray("pieces").let { a -> List(a.length()) { a.getJSONObject(it) } }
+            files = pieces.map { File(it.getString("path")) }
+            val from = pieces.map { it.getInt("from") }
+            if (!apart && pieces.size == o.parts.size) { files.forEach { it.delete() }; toast = "Its parts are in one piece each already"; return@launch }
+            // several pieces of one part go by its name and a number
+            val name = pieces.indices.map { i ->
+                val part = o.parts.getOrNull(from[i])?.name ?: o.name
+                val whole = if (o.parts.size == 1) o.name else part
+                if (from.count { it == from[i] } == 1) whole else "$whole ${from.take(i + 1).count { it == from[i] }}"
+            }
+            if (apart) {
+                val made = pieces.mapIndexed { i, p ->
+                    val m = withContext(engine) { loadModel(listOf(files[i])) }
+                    val c = p.getJSONArray("c")
+                    // where the middle of the piece stands on the plate with the model as it is turned and sized
+                    val at = Mat3.apply(o.xf, c.getDouble(0).toFloat(), c.getDouble(1).toFloat(), c.getDouble(2).toFloat())
+                    val slot = o.partSlot(from[i]).takeIf { it >= 0 } ?: o.filament
+                    PlacedObject(nextId++, name[i], listOf(files[i].absolutePath), -1, m.mesh, o.x + at[0], o.y + at[1], o.xf, filament = slot, layers = o.layers,
+                        parts = listOf(ModelPart(name[i], m.mesh.triangleCount)), settings = o.settings + o.settingsOf(from[i]))
+                }
+                objects.removeAll { it.id == o.id }
+                // each stays in its place as long as it has it to itself: a lid that lay on its box is put down beside it
+                var moved = 0
+                for (n in made) {
+                    val f = n.footprint()
+                    val free = objects.none { val b = it.footprint(); f[0] < b[2] && f[2] > b[0] && f[1] < b[3] && f[3] > b[1] }
+                    if (free) objects.add(n) else { place(n, near = n); moved++ }
+                }
+                selectedId = null; sheet = Sheet.None
+                toast = "${o.name} is ${made.size} models now" + if (moved > 0) ". Those that stood on or inside another are beside it." else ""
+            } else {
+                val m = withContext(engine) { loadModel(files) }
+                // the middle of the model moves if a sliver at its edge was left out
+                val shift = Mat3.apply(o.xf, m.origin[0], m.origin[1], m.origin[2])
+                val n = o.copy(sources = files.map { it.absolutePath }, pick = -1, mesh = m.mesh, x = o.x + shift[0], y = o.y + shift[1], rb = m.mesh.rotatedBounds(o.xf),
+                    parts = m.parts.mapIndexed { i, p -> p.copy(name = name.getOrElse(i) { p.name }) }, partSlots = from.map { o.partSlot(it) }, paints = emptyList(), paintSlots = emptyList(), marks = 0,
+                    partSettings = from.map { o.settingsOf(it) }, extras = o.extras.filter { it.made }.map { it.copy(shape = it.shape!!.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) }, extraMesh = NO_TRIANGLES)
+                objects[objects.indexOfFirst { it.id == o.id }] = n
+                toast = "${o.name} has ${n.parts.size} parts now. Each can have a filament and settings of its own."
+            }
+            settleTower(); persistPlate(); plateDirty(); dropUnused(o.sources)
+        } catch (e: Exception) {
+            if (objects.none { x -> files.any { it.absolutePath in x.sources } }) files.forEach { it.delete() }
+            toast = "Taking it apart didn't work"
         } finally { busy = null }
     }
 
@@ -2491,6 +2660,22 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (objects.isEmpty()) { toast = "Add a model first"; return@launch }
         if (!coreReady) { toast = coreStatus; return@launch }
         if (busyElsewhere()) return@launch
+        misfit()?.let { sliceProblem = SliceProblem(it, "failed", "This plate can't be printed as it is"); return@launch }
+        slicePlate()
+    }
+
+    /** What stands beside the plate or is taller than the printer, in words; null when everything fits. The engine itself doesn't look. */
+    private fun misfit(): String? {
+        val out = objects.filter { isOutside(it) }
+        return when (out.size) {
+            0 -> null
+            1 -> "${out[0].name} doesn't fit where it stands. Move it, turn it or make it smaller."
+            else -> "${out.size} models don't fit where they stand, ${out[0].name} among them. Move or turn them, or make them smaller."
+        }
+    }
+
+    /** Slices the plate on screen. False when that didn't come to a G-code file. */
+    private suspend fun slicePlate(): Boolean {
         infoJob?.join()
         settleTower()
         // Printers take plain file names. A model named in another script would come out as underscores only: the
@@ -2502,7 +2687,50 @@ class AppState(app: Application) : AndroidViewModel(app) {
         tower?.let { req.put("tower", JSONObject().put("x", it.x.toDouble()).put("y", it.y.toDouble())) }
         // with several plates the file says which one it is: two plates may well start with the same model
         val which = if (plates.size > 1) "_plate_${plateAt + 1}" else ""
-        runSlice(req, if (objects.size == 1) "$base$which.gcode" else "${base}_and_${objects.size - 1}_more$which.gcode", null)
+        return runSlice(req, if (objects.size == 1) "$base$which.gcode" else "${base}_and_${objects.size - 1}_more$which.gcode", null)
+    }
+
+    /**
+     * Slices every plate of the project that has models and isn't sliced already, one after the other, and shows
+     * what came of each. A plate is put on screen for it, the way it is when it is opened by hand: what still needed a
+     * place gets one, and the prime tower is as big as that plate needs. One that Orca refuses doesn't stop the others.
+     */
+    fun sliceAll() = viewModelScope.launch {
+        if (!coreReady) { toast = coreStatus; return@launch }
+        if (busyElsewhere() || slicingAll != null || !mayLeavePlate()) return@launch
+        val todo = plates.indices.filter { plateModels(it) > 0 && plates[it].id !in results }
+        if (plates.indices.none { plateModels(it) > 0 }) { toast = "Add a model first"; return@launch }
+        if (todo.isEmpty()) { sheet = Sheet.Sliced; return@launch }
+        val home = plates[plateAt].id
+        val app = getApplication<Application>()
+        stopAll = false; refusals.clear(); sheet = Sheet.None
+        sliceProgress = 0; sliceMessage = "Preparing"; sliceStopping = false; sliceStoppable = true
+        slicingAll = Batch(1, todo.size, plateName(todo[0]))
+        // one job from the first plate to the last: Android lets an app that is out of sight go on with a job, not start one
+        Work.begin(app, if (todo.size == 1) "Slicing ${plateName(todo[0])}" else "Slicing ${todo.size} plates", "Preparing") { stopAll = true; sliceStopping = true; OrcaCore.cancel() }
+        var done = 0
+        try {
+            for ((n, i) in todo.withIndex()) {
+                if (stopAll) break
+                slicingAll = Batch(n + 1, todo.size, plateName(i))
+                sliceProgress = 0; sliceMessage = "Preparing"
+                if (i != plateAt) { parkPlate(); bringPlate(i) }
+                // a model whose file is gone doesn't come back with its plate
+                if (objects.isEmpty()) { refusals[plates[i].id] = "Its models can't be read any more"; continue }
+                if (stopAll) break
+                misfit()?.let { refusals[plates[i].id] = it }
+                if (plates[i].id !in refusals && slicePlate()) done++
+            }
+            val back = plates.indexOfFirst { it.id == home }
+            if (back >= 0 && back != plateAt) { parkPlate(); bringPlate(back) }
+        } finally {
+            slicingAll = null; slicing = false
+            val failed = refusals.size
+            if (stopAll) Work.end(app)
+            else Work.end(app, if (failed == 0) "Every plate is sliced" else "$done of ${todo.size} plates sliced",
+                if (failed == 0) "Ready to print" else "Orca couldn't slice ${if (failed == 1) "one of them" else "$failed of them"}")
+        }
+        if (stopAll && done == 0) toast = "Slicing cancelled" else sheet = Sheet.Sliced
     }
 
     /** A calibration test being sliced: enough to note down what its result will be worked out from. */
@@ -2523,25 +2751,34 @@ class AppState(app: Application) : AndroidViewModel(app) {
         runSlice(req, Calib.fileName(test, v), CalibJob(test, v, slot, facts))
     }
 
-    /** One slice from the request to the preview: the plate's, or that of a calibration test ([calib]). */
-    private suspend fun runSlice(req: JSONObject, name: String, calib: CalibJob?) {
+    /**
+     * One slice from the request to the preview: the plate's, or that of a calibration test ([calib]). While all
+     * plates are sliced it is one of several: it is noted down, and what goes wrong with it too, and nothing is opened.
+     * Returns whether there is a G-code file now.
+     */
+    private suspend fun runSlice(req: JSONObject, name: String, calib: CalibJob?): Boolean {
         slicing = true; sliceProgress = 0; sliceMessage = "Preparing"
         sliceStopping = false; sliceStoppable = true
         // The G-code is made beside the one in use and takes its place once it is whole: a slice that fails or is
         // stopped leaves the last result as it was, still there to preview and to print.
         val fresh = File(outDir, "new").apply { deleteRecursively(); mkdirs() }
         val made = File(fresh, name)
-        val out = File(outDir, name)
+        val all = slicingAll
+        val plateId = if (calib == null) plates.getOrNull(plateAt)?.id else null
+        // each plate has a folder of its own, a test another
+        val home = File(outDir, plateId?.let { "plate$it" } ?: "test")
+        val out = File(home, name)
         req.put("output", made.absolutePath)
         val colors = slots.map { it.color }
         // the slice goes on with the screen off or another app in front, and says so in the notifications
         val app = getApplication<Application>()
         noteJob("slice", out.name)
-        Work.begin(app, "Slicing ${out.name}", "Preparing") { sliceStopping = true; OrcaCore.cancel() }
+        if (all == null) Work.begin(app, "Slicing ${out.name}", "Preparing") { sliceStopping = true; OrcaCore.cancel() }
         val res = withContext(engine) {
             JSONObject(OrcaCore.slice(req.toString(), object : OrcaCore.Progress {
                 override fun onProgress(percent: Int, message: String) {
-                    Work.update(message, percent / 100f)
+                    if (all == null) Work.update(message, percent / 100f)
+                    else Work.update((if (all.of > 1) "${all.at} of ${all.of} · " else "") + message, (all.at - 1 + percent / 100f) / all.of)
                     viewModelScope.launch(Dispatchers.Main) { sliceProgress = percent; sliceMessage = message }
                 }
             }))
@@ -2552,6 +2789,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
             fresh.deleteRecursively()
             val message = res.optString("error", "Slicing failed")
             val kind = res.optString("kind")
+            if (all != null) {
+                if (!stopAll && plateId != null) refusals[plateId] = message.substringBefore("If you still want to print, you can enable the option in Preferences").trim()
+                return false
+            }
             if (kind.isEmpty() && message == "Slicing cancelled") Work.end(app)
             else Work.end(app, "Orca couldn't slice ${out.name}", message.lineSequence().firstOrNull().orEmpty())
             // Why Orca wouldn't slice comes with an explanation, and often a way out: that gets a dialog, and where
@@ -2561,14 +2802,19 @@ class AppState(app: Application) : AndroidViewModel(app) {
             // a test that can't be made is a matter of its values: back to the page that has them
             else if (calib != null) { sliceProblem = SliceProblem(message, "failed", "Orca can't make this test"); calibPage = calib.test.id; sheet = Sheet.Calibration }
             else sliceProblem = SliceProblem(message.substringBefore("If you still want to print, you can enable the option in Preferences").trim(), kind.ifEmpty { "failed" })
-            return
+            return false
         }
-        sliceMessage = "Loading preview"; sliceStoppable = false
-        Work.update("Loading the preview", null, stoppable = false)
+        if (all == null) {
+            sliceMessage = "Loading preview"; sliceStoppable = false
+            Work.update("Loading the preview", null, stoppable = false)
+        } else sliceMessage = "Reading what came of it"
         val (tp, st) = try { withContext(Dispatchers.Default) { Gcode.parse(made, palette = colors) } }
-            catch (e: Throwable) { Work.end(app); jobOver(); slicing = false; fresh.deleteRecursively(); throw e }
-        // one result at a time: the one before only wastes cache space from here on
-        outDir.listFiles()?.forEach { if (it != fresh) it.deleteRecursively() }
+            catch (e: Throwable) { if (all == null) Work.end(app); jobOver(); slicing = false; fresh.deleteRecursively(); throw e }
+        // The result of a plate stays until the plate changes, so any of them can be printed. Whatever else there is,
+        // an older slice, a test, a file opened from elsewhere, only wastes cache space from here on.
+        val kept = results.filterKeys { it != plateId }.values.mapNotNullTo(HashSet()) { it.file.parentFile }
+        outDir.listFiles()?.forEach { if (it != fresh && it !in kept) it.deleteRecursively() }
+        home.mkdirs()
         if (!made.renameTo(out)) { made.copyTo(out, overwrite = true); made.delete() }
         fresh.deleteRecursively()
         sliceWarnings.clear(); sendStatus = null
@@ -2594,11 +2840,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
             prefs.edit().putString("calib_${job.test.id}", rec.toJson().toString()).apply()
         }
         slicing = false; dirtySinceSlice = false; calibSliced = calib?.test?.id
-        resultPlate = if (calib == null) plates.getOrNull(plateAt)?.id else null
-        showPreview()
+        resultPlate = plateId
+        if (plateId != null) { results[plateId] = PlateResult(out, stats!!, usage, toolChanges, sliceWarnings.toList()); refusals.remove(plateId) }
         jobOver()
+        if (all != null) return true
+        showPreview()
         Work.end(app, "${out.name} is sliced",
             listOfNotNull(stats?.printTime?.takeIf { it.isNotBlank() }, stats?.filamentGrams?.takeIf { it.isNotBlank() }?.let { "$it g" }).joinToString(" · ").ifEmpty { "Ready to print" })
+        return true
     }
 
     // ---------------- calibration ----------------
@@ -2635,11 +2884,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
     // half a file and a print that never starts.
     fun send(startPrint: Boolean) = Work.scope.launch {
         val f = gcodeFile ?: return@launch
+        val result = resultPlate?.let { results[it] }
         if (!host.configured) { sheet = Sheet.Connection; return@launch }
         if (uploading || busyElsewhere()) return@launch
         uploading = true; uploadProgress = 0f
         val app = getApplication<Application>()
-        val where = host.url.removePrefix("http://").removePrefix("https://").trimEnd('/')
+        val where = printerAddress
         noteJob("send", f.name)
         Work.begin(app, "Sending ${f.name}", "To $where")
         try {
@@ -2652,6 +2902,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 PrintHost.Sent.Queued -> "Sent to $where · added to the print queue"
                 PrintHost.Sent.Uploaded, PrintHost.Sent.NotStarted -> "Uploaded to $where"
             }
+            result?.sent = sendStatus
+            if (sent == PrintHost.Sent.Started && host.type == HostType.Moonraker) PrintWatch.begin(app, host, f.name)
             val late = "The file is on the printer, but the print didn't start. Check that the printer is ready, then start it from there."
             if (sent == PrintHost.Sent.NotStarted) toast = late
             Work.end(app, "${f.name} is on the printer", if (sent == PrintHost.Sent.NotStarted) late else sendStatus.orEmpty())
@@ -2660,6 +2912,37 @@ class AppState(app: Application) : AndroidViewModel(app) {
             toast = e.message ?: "Upload failed"
             Work.end(app, "${f.name} didn't reach the printer", e.message ?: "Upload failed")
         } finally { uploading = false; jobOver(); if (Work.now.value != null) Work.end(app) }
+    }
+
+    private val printerAddress: String get() = host.url.removePrefix("http://").removePrefix("https://").trimEnd('/')
+
+    /** Puts the G-code of every sliced plate on the printer, one after the other. None is started: a print needs a clear bed. */
+    fun sendAll() = Work.scope.launch {
+        if (!host.configured) { sheet = Sheet.Connection; return@launch }
+        if (uploading || busyElsewhere()) return@launch
+        val todo = plates.indices.mapNotNull { i -> results[plates[i].id]?.takeIf { it.sent == null }?.let { plateName(i) to it } }
+        if (todo.isEmpty()) return@launch
+        val app = getApplication<Application>()
+        val where = printerAddress
+        uploading = true; uploadProgress = 0f
+        noteJob("send", if (todo.size == 1) todo[0].second.file.name else "${todo.size} plates")
+        Work.begin(app, if (todo.size == 1) "Sending ${todo[0].first}" else "Sending ${todo.size} plates", "To $where")
+        try {
+            for ((n, plate) in todo.withIndex()) {
+                val (name, r) = plate
+                sendingAll = Batch(n + 1, todo.size, name); uploadProgress = 0f
+                withContext(Dispatchers.IO) {
+                    PrintHost(host).upload(r.file, r.file.name, false) { p -> uploadProgress = p; Work.update("$name, to $where", (n + p) / todo.size) }
+                }
+                r.sent = "Uploaded to $where"
+                if (resultPlate?.let { results[it] } === r) sendStatus = r.sent
+            }
+            Work.end(app, if (todo.size == 1) "${todo[0].first} is on the printer" else "${todo.size} plates are on the printer", "Start each from the printer once the bed is clear.")
+        } catch (e: Exception) {
+            val name = sendingAll?.name ?: "A plate"
+            toast = "$name: ${e.message ?: "Upload failed"}"
+            Work.end(app, "$name didn't reach the printer", e.message ?: "Upload failed")
+        } finally { sendingAll = null; uploading = false; jobOver(); if (Work.now.value != null) Work.end(app) }
     }
 
     // ---------------- the printer itself ----------------
@@ -2738,7 +3021,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         // The screen is gone for good (the app was swiped away): a slice has nowhere left to show its result.
-        if (slicing) { OrcaCore.cancel(); jobOver(); Work.end(getApplication()) }
+        if (slicing || slicingAll != null) { stopAll = true; OrcaCore.cancel(); jobOver(); Work.end(getApplication()) }
         projectJob?.cancel(); writeProject()
         engine.close()
     }
@@ -2749,6 +3032,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         const val MAX_SLOTS = 16
         /** As many plates as a project of the desktop can have. */
         const val MAX_PLATES = 36
+        /** The most pieces a model is taken apart into: beyond it, it is a scan or a mesh full of holes, not an assembly. */
+        const val MAX_PIECES = 60
         /** What was painted on a model in the app is kept in a file of this kind, among the model's own files. */
         const val PAINT_EXT = ".orcapaint"
         /** Past this many triangles a model is more than a phone can paint on smoothly. */

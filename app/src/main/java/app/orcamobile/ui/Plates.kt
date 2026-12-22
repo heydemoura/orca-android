@@ -78,7 +78,7 @@ fun PlateStrip(s: AppState) {
                         Column(Modifier.widthIn(max = 150.dp)) {
                             Text(s.plateName(i), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             // the plate in view has its models read at start-up: until then it isn't known to be empty
-                            Text(if (on && !s.plateReady) "Opening" else modelsOn(n), style = MaterialTheme.typography.labelSmall, maxLines = 1,
+                            Text(if (on && !s.plateReady) "Opening" else modelsOn(n) + if (s.plates[i].id in s.results) " · sliced" else "", style = MaterialTheme.typography.labelSmall, maxLines = 1,
                                 color = if (on) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         if (on) Icon(Icons.Filled.ArrowDropDown, "Rename, copy or remove this plate")

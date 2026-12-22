@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- a print that is being watched is watched again after the phone was restarted (PrintWatch) -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
     <application
         android:label="Orca Mobile"
@@ -34,6 +36,9 @@
                 <data android:mimeType="application/sla" />
                 <data android:mimeType="application/vnd.ms-pki.stl" />
                 <data android:mimeType="model/3mf" />
+                <data android:mimeType="model/step" />
+                <data android:mimeType="application/step" />
+                <data android:mimeType="application/x-step" />
                 <data android:mimeType="application/octet-stream" />
                 <!-- presets exported from desktop OrcaSlicer: a JSON each, or a zip of them (.orca_printer, .orca_filament) -->
                 <data android:mimeType="application/json" />
@@ -41,6 +46,12 @@
             </intent-filter>
         </activity>
         <service android:name=".WorkService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <receiver android:name=".PrintWatchReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.files" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
         </provider>

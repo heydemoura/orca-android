@@ -50,6 +50,7 @@
 #include "libslic3r/GCode/WipeTowerEstimate.hpp"
 #include "libslic3r/miniz_extension.hpp"
 #include "libslic3r/Format/bbs_3mf.hpp"
+#include "libslic3r/Format/STEP.hpp"
 #include "libslic3r/AABBTreeIndirect.hpp"
 #include "libslic3r/TriangleSelector.hpp"
 #include "libslic3r/Flow.hpp"
@@ -3666,6 +3667,126 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         for (auto& path : written) fs::remove(path, ec);
         return out(env, err(e.what()));
     }
+}
+
+// Takes a model apart, without moving anything: into its parts when it has several and `by` is "parts",
+// or into the pieces of its surface that don't touch each other ("shells", the desktop's own its_split).
+// The pieces are written as STL files in the frame of the model as load_merged leaves it (no transform
+// baked in), so the app keeps the model's turn and size and works out from c where each piece stands.
+// Painting doesn't come along: it is stored by triangle of the whole.
+// Request: {path | paths[], object?, by:"parts"|"shells", out:"<path prefix>", most?: pieces allowed}
+// Answer: {pieces:[{path, from (which part of the model it came out of), c:[x,y,z], triangles}]}
+FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
+{
+    std::vector<std::string> written;
+    try {
+        json req = json::parse(jstr(env, jreq));
+        Model model;
+        FileCache files;
+        ModelObject* mo = load_merged(model, sources_of(req), req.value("object", -1), files);
+        const bool shells = req.value("by", std::string("shells")) == "shells";
+        const std::string prefix = req.at("out").get<std::string>();
+        const size_t most = req.value("most", size_t(200));
+
+        struct Piece { indexed_triangle_set its; int from; };
+        std::vector<Piece> found;
+        int part = 0;
+        for (const ModelVolume* v : mo->volumes) {
+            if (!v->is_model_part()) continue;
+            TriangleMesh mesh = v->mesh();
+            const Transform3d t = v->get_matrix();
+            mesh.transform(t, t.linear().determinant() < 0);
+            std::vector<indexed_triangle_set> its;
+            if (shells) its = its_split(mesh.its);
+            else its.push_back(mesh.its);
+            for (indexed_triangle_set& one : its) {
+                its_remove_degenerate_faces(one);
+                its_compactify_vertices(one);
+                // a stray sliver of a few flat triangles is no piece of its own
+                if (one.indices.size() < 4 || bounding_box(one).size().minCoeff() < 1e-3) continue;
+                found.push_back({std::move(one), part});
+            }
+            ++part;
+        }
+        if (found.size() < 2) return out(env, json{{"ok", false}, {"kind", "whole"}, {"error", "This model is a single piece"}});
+        if (found.size() > most)
+            return out(env, json{{"ok", false}, {"kind", "many"}, {"count", found.size()}, {"error", "This model comes apart into " + std::to_string(found.size()) + " pieces, too many to handle one by one"}});
+
+        json pieces = json::array();
+        for (size_t i = 0; i < found.size(); ++i) {
+            const std::string name = "p" + std::to_string(i + 1), path = prefix + "_" + name + ".stl";
+            if (!its_write_stl_binary(path.c_str(), name.c_str(), found[i].its)) throw Slic3r::RuntimeError("Couldn't write " + path);
+            written.push_back(path);
+            const auto c = bounding_box(found[i].its).center();
+            pieces.push_back({{"path", path}, {"from", found[i].from}, {"c", {c.x(), c.y(), c.z()}}, {"triangles", found[i].its.indices.size()}});
+        }
+        return out(env, json{{"ok", true}, {"pieces", pieces}});
+    } catch (const std::exception& e) {
+        LOGE("splitMesh: %s", e.what());
+        boost::system::error_code ec;
+        for (auto& path : written) fs::remove(path, ec);
+        return out(env, err(e.what()));
+    }
+}
+
+// A STEP file (CAD solids) turned into the meshes a slicer works with, the way the desktop does it:
+// one mesh per solid, in the file's own places, with the desktop's default fineness (0.003 mm off the
+// true surface, 0.5 rad between facets). A file that comes to more triangles than `most` that way is
+// meshed again more coarsely until it fits: a phone has less room than a desktop. Every later step
+// (cutting, painting, saving, slicing) works on the files written here, never on the STEP file again.
+// Request: {path, out:"<path prefix>", most?} -> {ok, parts:[{path, name}], triangles, deflection}
+FN(importStep)(JNIEnv* env, jobject, jstring jreq)
+{
+    std::vector<std::string> written;
+    json result;
+    try {
+        json req = json::parse(jstr(env, jreq));
+        const std::string prefix = req.at("out").get<std::string>();
+        const size_t most = req.value("most", size_t(1500000));
+        double used = 0.003;
+        auto fineness = [&](Slic3r::Step& step, double& linear, double& angle, bool&) {
+            for (int round = 0; round < 6; ++round) {
+                if (step.get_triangle_num(linear, angle) <= most) break;
+                linear *= 4.;
+                angle = std::min(angle * 1.25, 1.0);
+                step.clean_mesh_data();
+            }
+            used = linear;
+            return 1;
+        };
+        Model model = Model::read_from_step(req.at("path").get<std::string>(), LoadStrategy::AddDefaultInstances, nullptr, nullptr, fineness, 0.003, 0.5, false);
+        json parts = json::array();
+        size_t triangles = 0;
+        for (const ModelObject* mo : model.objects)
+            for (const ModelVolume* v : mo->volumes) {
+                TriangleMesh mesh = v->mesh();
+                if (mesh.its.indices.empty()) continue;
+                // the model is centred when it is read: the volumes' own places put them back together
+                const Transform3d t = v->get_matrix();
+                mesh.transform(t, t.linear().determinant() < 0);
+                const std::string path = prefix + "_s" + std::to_string(parts.size() + 1) + ".stl";
+                if (!its_write_stl_binary(path.c_str(), "step", mesh.its)) throw Slic3r::RuntimeError("Couldn't write " + path);
+                written.push_back(path);
+                triangles += mesh.its.indices.size();
+                parts.push_back({{"path", path}, {"name", v->name}});
+            }
+        if (parts.empty()) throw Slic3r::RuntimeError("There is no solid in this file");
+        result = json{{"ok", true}, {"parts", parts}, {"triangles", triangles}, {"deflection", used}};
+    } catch (const std::exception& e) {
+        LOGE("importStep: %s", e.what());
+        result = err(e.what());
+    } catch (...) {   // OCCT has exceptions of its own kind
+        LOGE("importStep: the STEP reader gave up");
+        result = err("The STEP reader couldn't make sense of this file");
+    }
+    if (!result.value("ok", false)) {
+        boost::system::error_code ec;
+        for (auto& path : written) fs::remove(path, ec);
+    }
+#ifdef M_PURGE
+    mallopt(M_PURGE, 0);
+#endif
+    return out(env, result);
 }
 
 // One model for the viewer and what the app needs to know about it, as two entries appended to

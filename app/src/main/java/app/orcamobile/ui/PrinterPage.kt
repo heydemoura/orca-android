@@ -1,14 +1,21 @@
 package app.orcamobile.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -31,15 +38,18 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import app.orcamobile.AppState
+import app.orcamobile.PrintWatch
 import app.orcamobile.Sheet
 import app.orcamobile.SpoolOffer
 import app.orcamobile.SpoolPlan
@@ -49,6 +59,7 @@ import app.orcamobile.net.JobFile
 import app.orcamobile.net.Moonraker
 import app.orcamobile.net.PrinterStatus
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -79,6 +90,19 @@ fun PrinterScreen(s: AppState) {
     // the name the printer gave last, kept while it doesn't answer
     var name by remember(moon) { mutableStateOf("") }
     var confirmCancel by remember { mutableStateOf(false) }
+    var heating by remember { mutableStateOf<HeatSpot?>(null) }
+    var files by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    // whether the end of a print is told with a notification (see PrintWatch)
+    var told by remember { mutableStateOf(PrintWatch.wanted(context)) }
+    val mayNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (!ok) { told = false; PrintWatch.want(context, false); s.toast = "Notifications are off for this app. They can be allowed in Android's settings." }
+    }
+    fun tellMe(on: Boolean) {
+        told = on; PrintWatch.want(context, on)
+        if (on && Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            mayNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
     val scope = rememberCoroutineScope()
     val owner = LocalLifecycleOwner.current
 
@@ -102,6 +126,9 @@ fun PrinterScreen(s: AppState) {
     }
     val st = answer?.getOrNull()
     val ready = st?.ready == true
+    // a print started from anywhere is watched once it has been seen here
+    val watched = st?.takeIf { it.active }?.file.orEmpty()
+    LaunchedEffect(watched, told) { if (told && watched.isNotEmpty()) PrintWatch.begin(context.applicationContext, s.host, watched) }
     LaunchedEffect(moon, ready, boxAsked) {
         if (!ready) return@LaunchedEffect
         box = withContext(Dispatchers.IO) { runCatching { moon.filaments() }.getOrNull() }
@@ -142,14 +169,25 @@ fun PrinterScreen(s: AppState) {
                     }
                     st == null -> Trouble(Icons.Outlined.CloudOff, "No answer from the printer", answer?.exceptionOrNull()?.message ?: "${moon.address} didn't answer.",
                         "This page keeps asking, and shows the printer as soon as it is back.")
-                    !st.ready -> Trouble(Icons.Outlined.ErrorOutline, klippyWords(st.klippy), reflow(st.klippyMessage), "Nothing can be printed until Klipper is ready again.")
-                    else -> Job(st, file, pending,
+                    !st.ready -> {
+                        Trouble(Icons.Outlined.ErrorOutline, klippyWords(st.klippy), reflow(st.klippyMessage), "Nothing can be printed until Klipper is ready again.")
+                        if (st.klippy == "shutdown" || st.klippy == "error") FilledTonalButton(onClick = { command("restart") { moon.restartKlipper() } }, enabled = pending == null,
+                            modifier = Modifier.padding(top = 12.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
+                            Icon(Icons.Outlined.RestartAlt, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text(if (pending == "restart") "Restarting…" else "Restart Klipper")
+                        }
+                    }
+                    else -> JobCard(st, file, pending,
                         onPause = { command("pause") { moon.pause() } },
                         onResume = { command("resume") { moon.resume() } },
-                        onCancel = { confirmCancel = true })
+                        onCancel = { confirmCancel = true },
+                        told = told, onTell = { on -> tellMe(on) })
                 }
             }
-            if (st != null && st.ready) Temperatures(st)
+            if (st != null && st.ready) {
+                Temperatures(st) { heating = it }
+                ControlsCard(st, moon, pending) { word, run -> command(word, run) }
+            }
+            if (st != null) ListRow("Files on the printer", "Print one again, or make room", Icons.Outlined.Folder) { files = true }
             if (camera) CameraCard(moon)
             box?.let { SpoolsCard(s, it) { boxAsked++ } }
             val ctx = LocalContext.current
@@ -157,6 +195,15 @@ fun PrinterScreen(s: AppState) {
                 runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(moon.webPage))) }.onFailure { s.toast = "No app here opens web pages" }
             }
         }
+    }
+    val target = heating
+    if (target != null && st != null && st.ready) HeatDialog(target, st, moon, onClose = { heating = null }) { degrees ->
+        heating = null
+        command("heat") { when (target) { HeatSpot.Nozzle -> moon.setNozzle(degrees); HeatSpot.Bed -> moon.setBed(degrees); HeatSpot.Chamber -> moon.setChamber(degrees) } }
+    }
+    if (files) RemoteFilesSheet(moon, busy = st?.active == true, ready = st?.ready == true, onClose = { files = false }) { name ->
+        files = false
+        command("start") { moon.start(name); PrintWatch.begin(context.applicationContext, s.host, name) }
     }
     if (confirmCancel) AlertDialog(
         onDismissRequest = { confirmCancel = false },
@@ -169,7 +216,7 @@ fun PrinterScreen(s: AppState) {
 }
 
 @Composable
-private fun Card(content: @Composable ColumnScope.() -> Unit) {
+internal fun Card(content: @Composable ColumnScope.() -> Unit) {
     Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), content = content)
     }
@@ -207,30 +254,12 @@ private fun klippyWords(state: String) = when (state) {
     else -> "Klipper isn't running"
 }
 
-/** "3 h 17 min", "12 min", "under a minute". */
-internal fun span(seconds: Double): String {
-    val minutes = (seconds / 60).roundToInt()
-    return when {
-        minutes < 1 -> "under a minute"
-        minutes < 60 -> "$minutes min"
-        else -> "${minutes / 60} h ${minutes % 60} min"
-    }
-}
+internal fun span(seconds: Double): String = PrintWatch.span(seconds)
 
-/**
- * Seconds still to go. The printer knows how much of the file it has read, the file how long the slicer thought it
- * would take: each is off in its own way (a file's first layers are slow; a slicer doesn't know the machine), so
- * where both are known their middle is taken, as the printer's own web pages do.
- */
-internal fun remaining(st: PrinterStatus, file: JobFile?): Double? {
-    val spent = st.printSeconds
-    val byFile = st.progress?.takeIf { it > 0.02f && it < 1f && spent > 60 }?.let { spent / it - spent }
-    val bySlicer = file?.estimate?.let { it - spent }?.takeIf { it > 0 }
-    return if (byFile != null && bySlicer != null) (byFile + bySlicer) / 2 else bySlicer ?: byFile
-}
+internal fun remaining(st: PrinterStatus, file: JobFile?): Double? = PrintWatch.remaining(st, file?.estimate)
 
 @Composable
-private fun Job(st: PrinterStatus, file: JobFile?, pending: String?, onPause: () -> Unit, onResume: () -> Unit, onCancel: () -> Unit) {
+private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause: () -> Unit, onResume: () -> Unit, onCancel: () -> Unit, told: Boolean, onTell: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     val (word, tint) = when (st.job) {
         "printing" -> "Printing" to colors.primary
@@ -304,26 +333,39 @@ private fun Job(st: PrinterStatus, file: JobFile?, pending: String?, onPause: ()
                 Text(if (pending == "cancel") "Cancelling…" else "Cancel")
             }
         }
+        Row(Modifier.padding(top = 8.dp).fillMaxWidth().clip(RoundedCornerShape(4.dp)).toggleable(told, role = Role.Switch, onValueChange = onTell).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Tell me when it ends", style = MaterialTheme.typography.bodyMedium)
+                Text("Or pauses, or fails. Also with the app closed, on this Wi-Fi.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(told, null)
+        }
     }
 }
 
 @Composable
-private fun Temperatures(st: PrinterStatus) {
-    val heats = listOfNotNull(st.nozzle?.let { "Nozzle" to it }, st.bed?.let { "Bed" to it }, st.chamber?.let { "Chamber" to it })
+private fun Temperatures(st: PrinterStatus, onSet: (HeatSpot) -> Unit) {
+    val heats = listOfNotNull(st.nozzle?.let { HeatSpot.Nozzle to it }, st.bed?.let { HeatSpot.Bed to it }, st.chamber?.let { HeatSpot.Chamber to it })
     if (heats.isEmpty()) return
     Row(Modifier.height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        for ((label, heat) in heats) HeatTile(label, heat, Modifier.weight(1f).fillMaxHeight())
+        for ((spot, heat) in heats) {
+            // a chamber's fan has a target too, but it cools: only what heats is set from here
+            val canSet = if (spot == HeatSpot.Chamber) st.chamberHeats else true
+            HeatTile(spot.label, heat, Modifier.weight(1f).fillMaxHeight(), if (canSet) ({ onSet(spot) }) else null)
+        }
     }
 }
 
 @Composable
-private fun HeatTile(label: String, heat: Heat, modifier: Modifier) {
-    Surface(modifier, shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+private fun HeatTile(label: String, heat: Heat, modifier: Modifier, onSet: (() -> Unit)?) {
+    Surface(modifier.clip(RoundedCornerShape(16.dp)).then(if (onSet != null) Modifier.clickable(onClickLabel = "Set the temperature", role = Role.Button, onClick = onSet) else Modifier), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Thermostat, null, Modifier.size(14.dp), tint = if (heat.heating) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(4.dp))
-                Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(label, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (onSet != null) Icon(Icons.Outlined.Edit, null, Modifier.size(12.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text("%.0f °C".format(heat.now), style = MaterialTheme.typography.titleMedium, maxLines = 1)
             val target = heat.target
@@ -333,12 +375,13 @@ private fun HeatTile(label: String, heat: Heat, modifier: Modifier) {
     }
 }
 
-/** A picture from the camera every second and a half, for as long as it is asked for and the page is on screen. */
+/** The camera, live where it can be (else a picture every second and a half), for as long as it is asked for and the page is on screen. */
 @Composable
 private fun CameraCard(moon: Moonraker) {
     var on by rememberSaveable { mutableStateOf(false) }
     var frame by remember(moon) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(moon) { mutableStateOf(false) }
+    var live by remember(moon) { mutableStateOf(true) }
     // pictures that didn't come in a row: after a few, the one on screen is old and is shown as such
     var missed by remember(moon) { mutableIntStateOf(0) }
     val owner = LocalLifecycleOwner.current
@@ -346,6 +389,22 @@ private fun CameraCard(moon: Moonraker) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
                 val picture = withContext(Dispatchers.IO) { moon.snapshot()?.let { decodeFrame(it) } }
+                if (picture != null && live) {
+                    frame = picture; failed = false; missed = 0
+                    // moving pictures for as long as the camera sends them; one that only gives single ones is asked for those from then on
+                    val job = coroutineContext[Job]
+                    var last = 0L
+                    val streamed = withContext(Dispatchers.IO) {
+                        moon.stream { bytes ->
+                            val now = System.currentTimeMillis()
+                            // more than ten pictures a second only warm the phone
+                            if (now - last >= 100) decodeFrame(bytes)?.let { last = now; frame = it }
+                            job?.isActive != false
+                        }
+                    }
+                    if (!streamed) live = false
+                    continue
+                }
                 if (picture != null) { frame = picture; failed = false; missed = 0 } else { missed++; if (frame == null) failed = true }
                 delay(1500)
             }

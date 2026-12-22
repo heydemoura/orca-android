@@ -107,6 +107,17 @@ object OrcaCore {
      */
     external fun cutMesh(requestJson: String): String
     /**
+     * Takes a model apart without moving anything: {path | paths[], object?, by: "parts" | "shells", out, most?} ->
+     * {ok, pieces:[{path, from, c:[x, y, z], triangles}]}, each piece a file in the model's own frame, `from` the part it came
+     * out of, `c` its middle there. {ok:false, kind: "whole" | "many"} when there is nothing to take apart, or too much.
+     */
+    external fun splitMesh(requestJson: String): String
+    /**
+     * Meshes the solids of a STEP file as the desktop does, one file each: {path, out, most?} -> {ok, parts:[{path, name}],
+     * triangles, deflection}. The app works with those files from then on.
+     */
+    external fun importStep(requestJson: String): String
+    /**
      * The models in files of any format libslic3r reads (STL/3MF/OBJ/AMF), [paths] one per line. [pick] -1: all of it as
      * one model, the files being its parts; k: only the k-th object of the first file (further files are parts added
      * to it); -2: every object of the first file on its own. Returns [String facts, FloatArray triangles, String info, …]
