@@ -337,7 +337,8 @@ data class ModelPart(val name: String, val triangles: Int, val fileSlot: Int = 0
 /**
  * A volume of a model that isn't printed itself. [kind] says what it is to the model: a "modifier" (where it overlaps
  * the model, its own [settings] apply), a "negative" part (cut out of the model), a support "blocker" or "enforcer",
- * a "seam" shape (where the seam goes), or a "part": text or a drawing raised on the model, which is printed. It comes with the model's files, or was made in the app ([shape]: those
+ * a shape that says where the seam goes ("seam": to its middle on the wall, "seam_left" and "seam_right": to that end of
+ * it, "seam_in": somewhere in it, "seam_out": not in it), or a "part": text or a drawing raised on the model, which is printed. It comes with the model's files, or was made in the app ([shape]: those
  * come after the files' in a model's list); [on] says whether this one is used.
  */
 data class ModelExtra(
@@ -348,6 +349,7 @@ data class ModelExtra(
     /** Whether it can have settings of its own: a modifier, or text and drawings that are printed. */
     val hasSettings: Boolean get() = isModifier || kind == "part"
     val made: Boolean get() = shape != null
+    val isSeam: Boolean get() = kind.startsWith("seam")
 }
 
 /** How much deeper than it shows text goes into a model, or stands out of the cut it makes (mm): nothing is left between the two. */
@@ -355,19 +357,25 @@ const val ART_SINK = 0.4f
 
 /**
  * Text or a drawing, as the form of a [MadeShape] ("art"): its mesh in [file], one unit across each way, and what it was
- * made from, to change it later. [text] is null for a drawing; [ratio] is its width over its height, [gap] the room
+ * made from, to change it later. A form brought in from a file ("mesh") is kept the same way. [text] is null for either; [ratio] is its width over its height, [gap] the room
  * between letters (% of their height), [align] 0 left, 1 middle, 2 right.
  */
 data class Art(val file: String, val name: String, val ratio: Float, val text: String? = null, val font: String = "", val gap: Float = 0f, val align: Int = 1, val bold: Boolean = false)
 
 /**
  * A shape made in the app to be a modifier, a cut-out or a support shape of a model: a "box", a "cylinder" standing
- * on its own Z, or a "sphere". [m] (row-major 3×3) takes the shape at one unit across, centred on its middle, into
+ * on its own Z, a "sphere", a "cone", a "hexagon" (one unit across its flats), a "wedge" (full height on its left, none on
+ * its right), or the "mesh" of a file. The engine makes the same forms (made_form in orcacore.cpp). [m] (row-major 3×3) takes the shape at one unit across, centred on its middle, into
  * the frame of the model's mesh, and [x], [y], [z] is where its middle is there. So it turns and resizes with its
  * model like a volume of the model's file; when it is made it is set square to the plate, as the desktop does.
  * Everything here that takes the model's transform [xf] speaks in millimetres as printed.
  */
 class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: Float = 0f, val z: Float = 0f, val art: Art? = null) {
+    /** Text or a drawing: it lies on a face of the model, and is set along and out of that. */
+    val onFace: Boolean get() = form == "art"
+    /** Round about its own Z, or of the same width all round: two of its sides are one. */
+    private val even: Boolean get() = form == "cylinder" || form == "cone" || form == "hexagon"
+
     /** Its length along each of its own axes: a box's three sides; a cylinder's diameter, twice, and height; a sphere's diameter, three times. */
     fun size(xf: FloatArray): FloatArray {
         val w = Mat3.mulRaw(xf, m)
@@ -377,7 +385,7 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
     /** The shape with [mm] along its axis [axis] (see [size]). A cylinder stays round and a sphere a sphere. */
     fun sized(xf: FloatArray, axis: Int, mm: Float): MadeShape {
         val now = size(xf)
-        val axes = when { form == "sphere" -> intArrayOf(0, 1, 2); form == "cylinder" && axis < 2 -> intArrayOf(0, 1); else -> intArrayOf(axis) }
+        val axes = when { form == "sphere" -> intArrayOf(0, 1, 2); even && axis < 2 -> intArrayOf(0, 1); else -> intArrayOf(axis) }
         val n = m.copyOf()
         for (c in axes) { val f = if (now[c] > 1e-6f) mm / now[c] else 1f; for (r in 0..2) n[r * 3 + c] *= f }
         return MadeShape(form, n, x, y, z, art)
@@ -385,9 +393,16 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
 
     /** [sized], its underside staying at the height it has: it grows upwards, and sideways from its middle. */
     fun resized(xf: FloatArray, axis: Int, mm: Float): MadeShape {
-        val low = place(xf)[2] - reach(xf)[2]
+        val low = place(xf)[2] + ends(xf)[0]
         val n = sized(xf, axis, mm)
-        return n.placed(xf, 2, low + n.reach(xf)[2])
+        return n.placed(xf, 2, low - n.ends(xf)[0])
+    }
+
+    /** All of it [by] times as big, its underside staying at the height it has. */
+    fun scaled(xf: FloatArray, by: Float): MadeShape {
+        val low = place(xf)[2] + ends(xf)[0]
+        val n = MadeShape(form, FloatArray(9) { m[it] * by }, x, y, z, art)
+        return n.placed(xf, 2, low - n.ends(xf)[0])
     }
 
     /**
@@ -440,13 +455,13 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
     /** The same shape moved by a distance in the frame of the model's mesh. */
     fun shifted(dx: Float, dy: Float, dz: Float) = MadeShape(form, m, x + dx, y + dy, z + dz, art)
 
-    /** Another form in its place. A cylinder is as wide as the narrower of the two sides it makes round, a sphere as the shortest of the three. */
+    /** Another form in its place. A cylinder, a cone or a hexagon is as wide as the narrower of the two sides it makes one, a sphere as the shortest of the three. */
     fun formed(xf: FloatArray, to: String): MadeShape {
-        if (to == form) return this
+        if (to == form || to == "mesh" && art == null) return this
         val now = size(xf)
         val next = when (to) {
             "sphere" -> minOf(now[0], now[1], now[2]).let { floatArrayOf(it, it, it) }
-            "cylinder" -> minOf(now[0], now[1]).let { floatArrayOf(it, it, now[2]) }
+            "cylinder", "cone", "hexagon" -> minOf(now[0], now[1]).let { floatArrayOf(it, it, now[2]) }
             else -> now
         }
         val n = m.copyOf()
@@ -478,11 +493,11 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
         return own
     }
 
-    /** Whether each of its axes that shows runs along one of the plate's, as when it was made: all three of a box, the one a cylinder is round about. */
+    /** Whether each of its axes that shows runs along one of the plate's, as when it was made: all three of a box, the one a cylinder or a cone is round about. */
     fun isSquare(xf: FloatArray): Boolean {
         if (form == "sphere") return true
         val w = Mat3.mulRaw(xf, m); val s = size(xf); val own = along(xf)
-        for (r in 0..2) if ((form != "cylinder" || own[r] == 2) && abs(w[r * 3 + own[r]]) < 0.9999f * s[own[r]]) return false
+        for (r in 0..2) if ((form != "cylinder" && form != "cone" || own[r] == 2) && abs(w[r * 3 + own[r]]) < 0.9999f * s[own[r]]) return false
         return true
     }
 
@@ -504,9 +519,35 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
             when (form) {
                 "sphere" -> sqrt(a * a + b * b + c * c) / 2
                 "cylinder" -> (sqrt(a * a + b * b) + abs(c)) / 2
-                else -> (abs(a) + abs(b) + abs(c)) / 2
+                "box", "art" -> (abs(a) + abs(b) + abs(c)) / 2
+                else -> along(a, b, c).let { maxOf(-it[0], it[1]) }
             }
         }
+    }
+
+    /** Its lowest and its highest point, measured from the height of its middle. */
+    fun ends(xf: FloatArray): FloatArray = when (form) {
+        "sphere", "cylinder", "box", "art" -> reach(xf)[2].let { floatArrayOf(-it, it) }
+        else -> { val w = Mat3.mulRaw(xf, m); along(w[6], w[7], w[8]) }
+    }
+
+    /** The least and the most of [a]·x + [b]·y + [c]·z over the corners of its form. */
+    private fun along(a: Float, b: Float, c: Float): FloatArray {
+        val p = corners(this); var lo = 0f; var hi = 0f
+        var i = 0
+        while (i < p.size) { val v = a * p[i] + b * p[i + 1] + c * p[i + 2]; if (v < lo) lo = v; if (v > hi) hi = v; i += 3 }
+        return floatArrayOf(lo, hi)
+    }
+
+    /**
+     * Where the ray from [o] along [d] (in the axes of the plate, from the middle of the model) first meets the shape, as a
+     * fraction of [d]; null when it goes past.
+     */
+    fun hit(xf: FloatArray, o: FloatArray, d: FloatArray): Float? {
+        val inv = Mat3.inverse(Mat3.mulRaw(xf, m)) ?: return null
+        val p = place(xf)
+        val a = Mat3.apply(inv, o[0] - p[0], o[1] - p[1], o[2] - p[2]); val v = Mat3.apply(inv, d[0], d[1], d[2])
+        return solid(this).raycast(a[0], a[1], a[2], v[0], v[1], v[2])?.get(0)
     }
 
     companion object {
@@ -522,7 +563,7 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
             fun mm(v: Float) = (Math.round(v * 10f) / 10f).coerceAtLeast(1f)
             return when (form) {
                 "sphere" -> mm(minOf(model[0], model[1], model[2]) / 2).let { floatArrayOf(it, it, it) }
-                "cylinder" -> mm(minOf(model[0], model[1]) / 2).let { floatArrayOf(it, it, mm(model[2])) }
+                "cylinder", "cone", "hexagon" -> mm(minOf(model[0], model[1]) / 2).let { floatArrayOf(it, it, mm(model[2])) }
                 else -> floatArrayOf(mm(model[0] / 2), mm(model[1] / 2), mm(model[2]))
             }
         }
@@ -546,24 +587,78 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
             return MadeShape("art", Mat3.mulRaw(inv, p), a[0], a[1], a[2], art)
         }
 
-        private val drawn = HashMap<String, FloatArray>()
+        /** A form one unit across, and what is worked out from it once. */
+        private class Drawn(val solid: Mesh) {
+            /** Position + normal for every corner of every triangle. */
+            val vertices: FloatArray by lazy { solid.toVertexData() }
+            /** Every corner once. */
+            val corners: FloatArray by lazy {
+                val seen = HashSet<Triple<Float, Float, Float>>(); val t = solid.triangles
+                for (i in t.indices step 3) seen.add(Triple(t[i], t[i + 1], t[i + 2]))
+                val out = FloatArray(seen.size * 3); var k = 0
+                for ((x, y, z) in seen) { out[k++] = x; out[k++] = y; out[k++] = z }
+                out
+            }
+        }
+        private val drawn = HashMap<String, Drawn>()
 
-        /** What the viewer draws text or a drawing from; nothing when its file is gone. */
-        fun vertexData(art: Art): FloatArray = synchronized(drawn) {
+        private fun drawn(s: MadeShape): Drawn = synchronized(drawn) {
+            val file = s.art?.file?.takeIf { s.form == "art" || s.form == "mesh" }
             if (drawn.size > 40) drawn.clear()
-            drawn.getOrPut(art.file) {
-                runCatching {
-                    val b = java.nio.ByteBuffer.wrap(java.io.File(art.file).readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                    val t = FloatArray(b.getInt(80) * 9)
-                    for (i in t.indices) t[i] = b.getFloat(84 + i / 9 * 50 + 12 + i % 9 * 4)
-                    Mesh(t).toVertexData()
-                }.getOrDefault(FloatArray(0))
+            drawn.getOrPut(file ?: s.form) {
+                Drawn(Mesh(if (file != null) runCatching { readStl(java.io.File(file)) }.getOrDefault(FloatArray(0)) else when (s.form) {
+                    "cylinder" -> upright(48, 0.5f, 0.5f); "cone" -> upright(48, 0.5f, 0f); "hexagon" -> upright(6, 0.5f / cos(Math.PI / 6).toFloat(), null, Math.PI / 6)
+                    "sphere" -> sphere(32, 16); "wedge" -> wedge(); else -> box()
+                }))
             }
         }
 
-        /** What the viewer draws a shape from: its form one unit across, as position + normal for every corner of every triangle. */
-        fun vertexData(form: String): FloatArray = synchronized(drawn) {
-            drawn.getOrPut(form) { Mesh(when (form) { "cylinder" -> cylinder(48); "sphere" -> sphere(32, 16); else -> box() }).toVertexData() }
+        /** What the viewer draws a shape from: its form one unit across; nothing when its file is gone. */
+        fun vertexData(shape: MadeShape): FloatArray = drawn(shape).vertices
+        private fun corners(shape: MadeShape) = drawn(shape).corners
+        private fun solid(shape: MadeShape) = drawn(shape).solid
+
+        private fun readStl(f: java.io.File): FloatArray {
+            val b = java.nio.ByteBuffer.wrap(f.readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val t = FloatArray(b.getInt(80) * 9)
+            for (i in t.indices) t[i] = b.getFloat(84 + i / 9 * 50 + 12 + i % 9 * 4)
+            return t
+        }
+
+        /** Writes a mesh as the form of a shape: every side one unit long, its middle at the origin. Its size is for the shape to have. */
+        fun writeUnit(mesh: Mesh, to: java.io.File) {
+            val b = mesh.bounds(); val c = mesh.center(); val t = mesh.triangles
+            val k = FloatArray(3) { (b[it + 3] - b[it]).let { l -> if (l > 1e-6f) 1 / l else 0f } }
+            val out = java.nio.ByteBuffer.allocate(84 + mesh.triangleCount * 50).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            out.position(80); out.putInt(mesh.triangleCount)
+            for (i in 0 until mesh.triangleCount) {
+                repeat(3) { out.putFloat(0f) }
+                for (j in 0..8) out.putFloat((t[i * 9 + j] - c[j % 3]) * k[j % 3])
+                out.putShort(0)
+            }
+            to.writeBytes(out.array())
+        }
+
+        /** Two rings of [n] corners, [low] and [high] from the axis and one unit apart (no [high]: the same as the low one), with a floor and a ceiling. */
+        private fun upright(n: Int, low: Float, high: Float?, from: Double = 0.0): FloatArray {
+            val top = high ?: low; val out = ArrayList<Float>(n * 36)
+            fun put(r: Float, i: Int, z: Float) { val a = from + 2 * Math.PI * i / n; out.add((cos(a) * r).toFloat()); out.add((sin(a) * r).toFloat()); out.add(z) }
+            for (i in 0 until n) {
+                put(low, i, -0.5f); put(low, i + 1, -0.5f); put(top, i + 1, 0.5f)
+                put(0f, 0, -0.5f); put(low, i + 1, -0.5f); put(low, i, -0.5f)
+                if (top == 0f) continue
+                put(low, i, -0.5f); put(top, i + 1, 0.5f); put(top, i, 0.5f)
+                put(0f, 0, 0.5f); put(top, i, 0.5f); put(top, i + 1, 0.5f)
+            }
+            return out.toFloatArray()
+        }
+
+        private fun wedge(): FloatArray {
+            val h = 0.5f; val out = ArrayList<Float>(72)
+            val a = floatArrayOf(-h, -h, -h); val b = floatArrayOf(h, -h, -h); val c = floatArrayOf(h, h, -h); val d = floatArrayOf(-h, h, -h)
+            val e = floatArrayOf(-h, -h, h); val f = floatArrayOf(-h, h, h)
+            for (q in listOf(a, c, b, a, d, c, a, b, e, d, f, c, a, e, f, a, f, d, b, c, f, b, f, e)) for (v in q) out.add(v)
+            return out.toFloatArray()
         }
 
         private fun box(): FloatArray {
@@ -574,20 +669,6 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
                 // the four corners of this face, counter-clockwise seen from outside
                 val q = if (side > 0) arrayOf(-0.5f to -0.5f, 0.5f to -0.5f, 0.5f to 0.5f, -0.5f to 0.5f) else arrayOf(-0.5f to -0.5f, -0.5f to 0.5f, 0.5f to 0.5f, 0.5f to -0.5f)
                 for (k in intArrayOf(0, 1, 2, 0, 2, 3)) corner(a, h, b, q[k].first, c, q[k].second)
-            }
-            return out.toFloatArray()
-        }
-
-        private fun cylinder(n: Int): FloatArray {
-            val out = ArrayList<Float>(n * 36)
-            fun put(x: Float, y: Float, z: Float) { out.add(x); out.add(y); out.add(z) }
-            for (i in 0 until n) {
-                val a0 = 2 * Math.PI * i / n; val a1 = 2 * Math.PI * (i + 1) / n
-                val x0 = (cos(a0) / 2).toFloat(); val y0 = (sin(a0) / 2).toFloat(); val x1 = (cos(a1) / 2).toFloat(); val y1 = (sin(a1) / 2).toFloat()
-                put(x0, y0, -0.5f); put(x1, y1, -0.5f); put(x1, y1, 0.5f)
-                put(x0, y0, -0.5f); put(x1, y1, 0.5f); put(x0, y0, 0.5f)
-                put(0f, 0f, 0.5f); put(x0, y0, 0.5f); put(x1, y1, 0.5f)
-                put(0f, 0f, -0.5f); put(x1, y1, -0.5f); put(x0, y0, -0.5f)
             }
             return out.toFloatArray()
         }

@@ -47,14 +47,15 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Sheets(s: AppState, messages: SnackbarHostState) {
-    if (s.sheet == Sheet.None) return
+    // the shape in hand has a panel of its own, which leaves the model above it within reach (see ShapePanel)
+    if (s.sheet == Sheet.None || s.sheet == Sheet.Shape) return
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
-        onDismissRequest = { if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) s.commitPlate(); s.sheet = Sheet.None; s.processPage = null },
+        onDismissRequest = { if (s.sheet == Sheet.Object) s.commitPlate(); s.sheet = Sheet.None; s.processPage = null },
         sheetState = state,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        // the model stays fully visible while it is being edited, or a shape that belongs to it
-        scrimColor = if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) androidx.compose.ui.graphics.Color.Transparent else BottomSheetDefaults.ScrimColor,
+        // the model stays fully visible while it is being edited
+        scrimColor = if (s.sheet == Sheet.Object) androidx.compose.ui.graphics.Color.Transparent else BottomSheetDefaults.ScrimColor,
     ) {
         Box {
             when (s.sheet) {
@@ -65,13 +66,12 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
                 Sheet.Connection -> ConnectionSheet(s)
                 Sheet.Object -> ObjectSheet(s)
                 Sheet.ModelSettings -> ModelSettingsSheet(s)
-                Sheet.Shape -> ShapeSheet(s)
                 Sheet.Art -> ArtSheet(s)
                 Sheet.Calibration -> CalibrationSheet(s)
                 Sheet.Projects -> ProjectsSheet(s)
                 Sheet.About -> AboutSheet(s)
                 Sheet.Sliced -> SlicedSheet(s)
-                Sheet.None -> {}
+                Sheet.Shape, Sheet.None -> {}
             }
             // what the app has to say while a sheet is open is said on the sheet: the screen's own place for it is behind it
             SnackbarHost(messages, Modifier.align(Alignment.BottomCenter))

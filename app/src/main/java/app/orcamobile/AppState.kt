@@ -450,6 +450,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var shapeIndex by mutableStateOf(-1)
         private set
     var shapeTab by mutableStateOf(ShapeTab.Size)
+    /** Whether a finger on the shape moves it up and down; otherwise it slides it over the plate. */
+    var shapeLifts by mutableStateOf(false)
     /** What the filament tool is pointing at on the selected model, lit up in the 3D view: a part, or a painted colour. */
     var focusPart by mutableStateOf<Int?>(null)
     var focusPaint by mutableStateOf<Int?>(null)
@@ -2335,20 +2337,93 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     // ---------------- shapes made in the app ----------------
     /**
-     * Adds a "box", a "cylinder" or a "sphere" ([form]) to a model as a "modifier", a "negative" part (a cut-out), a
-     * support "blocker" or "enforcer" ([kind]). It starts in the middle of the model, square to the plate: half as
-     * wide as the model and as tall as it, or for a sphere half its smallest side. Returns its place among the
-     * model's extras, or -1.
+     * Adds a shape of a [form] of [MadeShape] to a model as a "modifier", a "negative" part (a cut-out), a support
+     * "blocker" or "enforcer", or a seam shape ([kind]). It starts in the middle of the model, square to the plate: half as
+     * wide as the model and as tall as it, or for a sphere half its smallest side. A seam shape starts as a narrow one
+     * across the back of the model, where a seam is mostly wanted. Returns its place among the model's extras, or -1.
      */
     fun addShape(id: Long, kind: String, form: String): Int {
         val o = objects.firstOrNull { it.id == id } ?: return -1
-        val what = when (kind) { "modifier" -> "Modifier"; "negative" -> "Cut-out"; "blocker" -> "Support blocker"; else -> "Support enforcer" }
-        val taken = o.extras.mapTo(HashSet()) { it.name }
-        val name = generateSequence(1) { it + 1 }.map { if (it == 1) what else "$what $it" }.first { it !in taken }
-        val shape = MadeShape.squareToPlate(form, o.xf, MadeShape.startSize(form, o.size()), floatArrayOf((o.rb[0] + o.rb[3]) / 2, (o.rb[1] + o.rb[4]) / 2, (o.rb[2] + o.rb[5]) / 2))
-        update(id) { it.copy(extras = it.extras + ModelExtra(name, kind, 0, shape = shape)) }
+        val seam = kind.startsWith("seam"); val size = o.size()
+        val shape = MadeShape.squareToPlate(form, o.xf, if (seam) floatArrayOf(3f, (size[1] / 5).coerceIn(4f, 12f), size[2]) else MadeShape.startSize(form, size),
+            floatArrayOf((o.rb[0] + o.rb[3]) / 2, if (seam) o.rb[4] else (o.rb[1] + o.rb[4]) / 2, (o.rb[2] + o.rb[5]) / 2))
+        update(id) { it.copy(extras = it.extras + ModelExtra(shapeName(o, kind), kind, 0, shape = shape)) }
         persistPlate()
+        if (kind == "enforcer") wantSupports(id)
         return o.extras.size
+    }
+
+    private fun kindName(kind: String) = when (kind) { "modifier" -> "Modifier"; "negative" -> "Cut-out"; "blocker" -> "Support blocker"; "enforcer" -> "Support enforcer"; else -> "Seam shape" }
+
+    /** A name for a new shape of [kind] that no other shape of the model [o] has. */
+    private fun shapeName(o: PlacedObject, kind: String): String {
+        val what = kindName(kind); val taken = o.extras.mapTo(HashSet()) { it.name }
+        return generateSequence(1) { it + 1 }.map { if (it == 1) what else "$what $it" }.first { it !in taken }
+    }
+
+    /**
+     * Makes the made shape at [index] something else to its model. The settings it had as a modifier wait in case it becomes
+     * one again. A name it was given by the app changes with it; one the person gave stays.
+     */
+    fun setShapeKind(id: Long, index: Int, kind: String) {
+        val o = objects.firstOrNull { it.id == id } ?: return; val e = o.extras.getOrNull(index)?.takeIf { it.made && it.kind != kind } ?: return
+        val own = kindName(e.kind) != kindName(kind) && Regex(Regex.escape(kindName(e.kind)) + "( \\d+)?").matches(e.name)
+        val name = if (own) shapeName(o, kind) else e.name
+        update(id) { x -> x.copy(extras = x.extras.mapIndexed { i, y -> if (i == index) y.copy(kind = kind, name = name) else y }) }
+        persistPlate()
+        if (kind == "enforcer") wantSupports(id)
+    }
+
+    fun renameShape(id: Long, index: Int, name: String) {
+        if (name.isBlank()) return
+        update(id) { x -> x.copy(extras = x.extras.mapIndexed { i, y -> if (i == index && y.made) y.copy(name = name.trim().take(60)) else y }) }
+        persistPlate()
+    }
+
+    /**
+     * An enforcer only does something while supports are on. They are switched on for its model alone, for nothing but what
+     * asks for them: what painting supports does for the whole plate.
+     */
+    private fun wantSupports(id: Long) = viewModelScope.launch {
+        val preset = runCatching { presetOptions("print") }.getOrNull() ?: return@launch
+        val o = objects.firstOrNull { it.id == id } ?: return@launch
+        fun value(key: String) = o.settings[key] ?: overrides["print"]!![key] ?: preset.optString(key)
+        if (value("enable_support") == "1") return@launch
+        setOwn(id, OwnTarget.Model, "support_type", if (value("support_type").startsWith("tree")) "tree(manual)" else "normal(manual)")
+        setOwn(id, OwnTarget.Model, "enable_support", "1")
+        toast = "Supports are now on for this model, only where an enforcer or paint asks for them."
+    }
+
+    /** Brings the form of a shape in from a file: everything in it, as one modifier of the model [id], as big as the file says, in the middle. */
+    fun addMeshShape(id: Long, uri: Uri) = viewModelScope.launch {
+        if (busy != null) return@launch
+        val file = displayName(uri); val title = file.substringBeforeLast('.')
+        var files: List<File> = emptyList()
+        val out = File(modelsDir, "${System.currentTimeMillis()}_shape.stl")
+        var kept = false
+        busy = "Opening $title"
+        try {
+            files = listOf(copyIn(uri, file))
+            files = readied(files[0], file).files
+            val mesh = withContext(engine) { loadModel(files).mesh }
+            if (mesh.triangleCount > MOST_SHAPE_TRIANGLES) throw UnreadableFile("$title is too detailed for a shape: ${mesh.triangleCount / 1000} thousand triangles. Up to ${MOST_SHAPE_TRIANGLES / 1000} thousand work.")
+            val b = mesh.bounds(); val size = FloatArray(3) { b[it + 3] - b[it] }
+            if (mesh.triangleCount == 0 || size.min() < 0.01f) throw UnreadableFile("$title is flat: a shape needs an inside.")
+            withContext(Dispatchers.IO) { MadeShape.writeUnit(mesh, out) }
+            val o = objects.firstOrNull { it.id == id } ?: return@launch
+            val at = floatArrayOf((o.rb[0] + o.rb[3]) / 2, (o.rb[1] + o.rb[4]) / 2, (o.rb[2] + o.rb[5]) / 2)
+            val plain = MadeShape.squareToPlate("mesh", o.xf, size, at)
+            val shape = MadeShape("mesh", plain.m, plain.x, plain.y, plain.z, Art(out.absolutePath, title, 1f))
+            val taken = o.extras.mapTo(HashSet()) { it.name }
+            val name = generateSequence(1) { it + 1 }.map { if (it == 1) title else "$title $it" }.first { it !in taken }
+            update(id) { it.copy(extras = it.extras + ModelExtra(name, "modifier", 0, shape = shape)) }
+            kept = true
+            persistPlate()
+            selectedId = id
+            openShape(o.extras.size, ShapeTab.Form)
+        } catch (e: Exception) {
+            toast = (e as? UnreadableFile)?.message ?: if (isGcode(file)) "That is a sliced file, not a model" else "Couldn't read $file as a shape. Supported: STL, STEP, 3MF, OBJ, AMF and SVG."
+        } finally { busy = null; files.forEach { it.delete() }; if (!kept) out.delete() }
     }
 
     /** The made shape at [index] of a model's extras, or null when that is none (any more). */
@@ -2366,7 +2441,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /** Opens the sheet that sizes and places the made shape at [index] of the selected model's extras, on [tab]. */
-    fun openShape(index: Int, tab: ShapeTab = ShapeTab.Size) { shapeIndex = index; shapeTab = tab; sheet = Sheet.Shape }
+    fun openShape(index: Int, tab: ShapeTab = ShapeTab.Size) { shapeLifts = false; shapeIndex = index; shapeTab = tab; sheet = Sheet.Shape }
 
     // ---------------- text and drawings ----------------
     /** The model's files and those of the text and drawings on it. */
@@ -3570,6 +3645,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         const val PAINT_EXT = ".orcapaint"
         /** Past this many triangles a model is more than a phone can paint on smoothly. */
         const val PAINT_MAX_TRIANGLES = 500_000
+        /** The most triangles a file can have to become a shape of a model: every layer of the model is cut with all of it. */
+        const val MOST_SHAPE_TRIANGLES = 300_000
         /** A project's picture in the lists, in pixels: sharp at the size a phone shows it. */
         const val PICTURE_SIZE = 384
 

@@ -22,6 +22,7 @@
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/log/core.hpp>
@@ -784,7 +785,71 @@ const char* extra_kind(const ModelVolume& v)
     if (v.is_negative_volume())  return "negative";
     if (v.is_support_blocker())  return "blocker";
     if (v.is_support_enforcer()) return "enforcer";
-    return "seam";   // one of the shapes that say where the seam goes
+    // the shapes that say where the seam goes
+    switch (v.type()) {
+    case ModelVolumeType::PRECISE_SEAM_LEFT:     return "seam_left";
+    case ModelVolumeType::PRECISE_SEAM_RIGHT:    return "seam_right";
+    case ModelVolumeType::PRECISE_SEAM_ENFORCED: return "seam_in";
+    case ModelVolumeType::PRECISE_SEAM_BLOCKED:  return "seam_out";
+    case ModelVolumeType::PRECISE_SEAM_NEUTRAL:  return "seam_plain";
+    default:                                     return "seam";
+    }
+}
+
+// The other way round: what the app calls a shape, as Orca's kind of volume.
+ModelVolumeType volume_type(const std::string& kind)
+{
+    static const std::map<std::string, ModelVolumeType> types{
+        {"part", ModelVolumeType::MODEL_PART}, {"negative", ModelVolumeType::NEGATIVE_VOLUME},
+        {"blocker", ModelVolumeType::SUPPORT_BLOCKER}, {"enforcer", ModelVolumeType::SUPPORT_ENFORCER},
+        {"seam", ModelVolumeType::PRECISE_SEAM_CENTER}, {"seam_left", ModelVolumeType::PRECISE_SEAM_LEFT},
+        {"seam_right", ModelVolumeType::PRECISE_SEAM_RIGHT}, {"seam_in", ModelVolumeType::PRECISE_SEAM_ENFORCED},
+        {"seam_out", ModelVolumeType::PRECISE_SEAM_BLOCKED}, {"seam_plain", ModelVolumeType::PRECISE_SEAM_NEUTRAL}};
+    const auto it = types.find(kind);
+    return it == types.end() ? ModelVolumeType::PARAMETER_MODIFIER : it->second;
+}
+
+// The body between a floor and a ceiling that have as many corners each, listed counter-clockwise as seen from
+// above; a ceiling corner may sit on another one or on its floor corner, where the sides then close to an edge or a point.
+TriangleMesh made_prism(const std::vector<Vec2f>& floor, const std::vector<Vec3f>& ceiling)
+{
+    indexed_triangle_set its;
+    const int n = int(floor.size());
+    std::map<std::array<float, 3>, int> at;
+    auto put = [&](const Vec3f& p) { return at.try_emplace({p.x(), p.y(), p.z()}, int(at.size())).first->second; };
+    std::vector<int> lo, hi;
+    for (const Vec2f& p : floor)   lo.push_back(put(Vec3f(p.x(), p.y(), -0.5f)));
+    for (const Vec3f& p : ceiling) hi.push_back(put(p));
+    its.vertices.resize(at.size());
+    for (const auto& [p, i] : at) its.vertices[i] = Vec3f(p[0], p[1], p[2]);
+    auto face = [&](int a, int b, int c) { if (a != b && b != c && a != c) its.indices.emplace_back(a, b, c); };
+    for (int i = 1; i + 1 < n; ++i) { face(lo[0], lo[i + 1], lo[i]); face(hi[0], hi[i], hi[i + 1]); }
+    for (int i = 0; i < n; ++i) { const int j = (i + 1) % n; face(lo[i], lo[j], hi[j]); face(lo[i], hi[j], hi[i]); }
+    return TriangleMesh(std::move(its));
+}
+
+// The form of a shape made in the app, one unit across and centred on its middle. The app draws the same forms
+// (MadeShape in Mesh.kt): keep the two in step.
+TriangleMesh made_form(const std::string& form)
+{
+    TriangleMesh mesh;
+    if (form == "cylinder")    { mesh = make_cylinder(0.5, 1., 2. * PI / 120.); mesh.translate(0.f, 0.f, -0.5f); return mesh; }
+    if (form == "cone")        { mesh = make_cone(0.5, 1., 2. * PI / 120.);     mesh.translate(0.f, 0.f, -0.5f); return mesh; }
+    if (form == "sphere")        return make_sphere(0.5, 2. * PI / 72.);
+    if (form == "hexagon") {   // one unit across its flats, which look along X
+        std::vector<Vec2f> lo; std::vector<Vec3f> hi;
+        for (int i = 0; i < 6; ++i) {
+            const double a = PI / 6. + i * PI / 3., r = 0.5 / std::cos(PI / 6.);
+            lo.emplace_back(float(r * std::cos(a)), float(r * std::sin(a)));
+            hi.emplace_back(lo.back().x(), lo.back().y(), 0.5f);
+        }
+        return made_prism(lo, hi);
+    }
+    if (form == "wedge")         // full height along its left side, nothing along its right
+        return made_prism({{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}},
+                          {{-0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, -0.5f}, {-0.5f, 0.5f, 0.5f}});
+    mesh = make_cube(1., 1., 1.); mesh.translate(-0.5f, -0.5f, -0.5f);
+    return mesh;
 }
 
 // One ModelObject in `model` from objects read from files, centred on the origin. Every volume of
@@ -911,13 +976,13 @@ std::vector<std::string> file_colours(const std::string& path)
 }
 
 // A shape made in the app, as one more volume of `mo`:
-// {kind, form, m[9], at[3], use, name?, config?:{}, file?}. `form` is a "box", a "cylinder" standing on its
-// own Z or a "sphere", one unit across and centred on its middle; `m` (row-major 3×3) takes that
+// {kind, form, m[9], at[3], use, name?, config?:{}, file?}. `form` is a "box", a "cylinder", a "cone" or
+// a "hexagon" standing on its own Z, a "wedge" or a "sphere" (see made_form), one unit across and centred on its middle; `m` (row-major 3×3) takes that
 // into the frame of the model's mesh (the one merge_objects leaves the model in) and `at` is where
 // its middle goes there. So it turns and resizes with the model, like a volume of the model's file.
 // `kind` says what it is to the model in the words of extra_kind: a "modifier" (with `config`, its
-// settings), a "negative" part, a support "blocker" or "enforcer". The form "art" is the mesh in `file`
-// (see artMesh), and the kind "part" is printed like a part of the model, with `config` as its settings.
+// settings), a "negative" part, a support "blocker" or "enforcer", or one of the seam shapes. The forms "art" (see
+// artMesh) and "mesh" (brought in from a file) are the mesh in `file`, and the kind "part" is printed like a part of the model, with `config` as its settings.
 void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
 {
     if (!sh.is_object() || !sh.value("use", true)) return;
@@ -936,17 +1001,13 @@ void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
     if (!t.matrix().allFinite() || !(std::abs(det) > 1e-9)) return;
     const std::string form = sh.value("form", std::string("box")), kind = sh.value("kind", std::string("modifier"));
     TriangleMesh mesh;
-    if (form == "cylinder")    { mesh = make_cylinder(0.5, 1., 2. * PI / 120.); mesh.translate(0.f, 0.f, -0.5f); }
-    else if (form == "sphere")   mesh = make_sphere(0.5, 2. * PI / 72.);
-    else if (form == "art") {
+    if (form == "art" || form == "mesh") {
         const std::string file = sh.value("file", std::string());
         if (!mesh.ReadSTLFile(file.c_str()) || mesh.empty()) throw Slic3r::RuntimeError("Couldn't read " + sh.value("name", std::string("a text or drawing")));
     }
-    else                       { mesh = make_cube(1., 1., 1.); mesh.translate(-0.5f, -0.5f, -0.5f); }
+    else mesh = made_form(form);
     mesh.transform(t, det < 0.);
-    const ModelVolumeType type = kind == "part" ? ModelVolumeType::MODEL_PART : kind == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : kind == "blocker" ? ModelVolumeType::SUPPORT_BLOCKER
-                               : kind == "enforcer" ? ModelVolumeType::SUPPORT_ENFORCER : ModelVolumeType::PARAMETER_MODIFIER;
-    ModelVolume* v = mo.add_volume(std::move(mesh), type);
+    ModelVolume* v = mo.add_volume(std::move(mesh), volume_type(kind));
     v->name = sh.value("name", std::string());
     if ((v->is_modifier() || v->is_model_part()) && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
 }
@@ -3471,6 +3532,10 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
         json w = json::array();
         if (calib) for (const std::string& note : calib->notes) w.push_back(note);
         for (auto& x : warnings) w.push_back(x.string);
+        // whether the seam shapes did what they are for comes out while the G-code is written, in the desktop's words for them
+        for (const auto& x : print.step_state_with_warnings(psGCodeExport).warnings)
+            if (x.current && x.message_id == (int)PrintStateBase::SlicingPreciseSeamWarning)
+                w.push_back(boost::replace_all_copy(boost::replace_all_copy(x.message, "Precise Seam", "Seam shapes"), "modifier", "shape"));
         char grams[32];
         snprintf(grams, sizeof grams, "%.2f", ps.total_weight);
 

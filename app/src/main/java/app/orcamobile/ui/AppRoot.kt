@@ -81,7 +81,7 @@ fun AppRoot(s: AppState) {
     }
     Scaffold(
         // a sheet covers the foot of the screen: while one is open it shows the messages itself (see Sheets)
-        snackbarHost = { if (s.sheet == Sheet.None) SnackbarHost(snackbar) },
+        snackbarHost = { if (s.sheet == Sheet.None || s.sheet == Sheet.Shape) SnackbarHost(snackbar) },
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0),
     ) { pad ->
@@ -91,6 +91,7 @@ fun AppRoot(s: AppState) {
                 Screen.Preview -> PreviewScreen(s)
                 Screen.Device -> PrinterScreen(s)
             }
+            if (s.sheet == Sheet.Shape) ShapePanel(s, Modifier.align(Alignment.BottomCenter))
             if (s.slicing || s.slicingAll != null) SlicingOverlay(s)
             s.busy?.let { BusyOverlay(it) }
         }

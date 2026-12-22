@@ -25,11 +25,14 @@ import app.orcamobile.viewer.SceneRenderer
 import app.orcamobile.viewer.SceneTower
 import app.orcamobile.viewer.SceneView
 import java.util.WeakHashMap
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 private val vertexCache = WeakHashMap<Mesh, FloatArray>()
@@ -54,8 +57,8 @@ private fun ghostColor(kind: String, dark: Boolean): Int = when (kind) {
     "modifier" -> 0xFFF2C94C.toInt()
     "blocker" -> PaintColors.OFF
     "enforcer" -> PaintColors.ON
-    "seam" -> PaintColors.FUZZY
-    else -> if (dark) 0xFFB8C0C8.toInt() else 0xFF4A5058.toInt()   // cut out of the model
+    "negative" -> if (dark) 0xFFB8C0C8.toInt() else 0xFF4A5058.toInt()
+    else -> PaintColors.FUZZY   // where the seam goes
 }
 
 @Composable
@@ -99,13 +102,18 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 // so that a quick swipe is still one unbroken line
                 var strokeX = 0f; var strokeY = 0f
                 val strokeStep = 5f * resources.displayMetrics.density
+                // a finger that lands on the shape being placed takes hold of it, as it would a stroke
+                var grip: ShapeGrip? = null
                 onPaintStart = { x, y ->
                     val p = s.paint; val o = paintObject(s)
-                    if (p == null || o == null || p.moveView || renderer.showToolpaths) false
+                    grip = if (p == null && s.sheet == Sheet.Shape && !renderer.showToolpaths) gripShape(s, renderer, x, y) else null
+                    if (grip != null) true
+                    else if (p == null || o == null || p.moveView || renderer.showToolpaths) false
                     else localRay(s, renderer, o, x, y)?.let { r -> o.mesh.raycast(r[0], r[1], r[2], r[3], r[4], r[5], s.paintClip(o)) != null } ?: false
                 }
                 var bandHeight = 0f
                 onPaintPoint = { x, y, first ->
+                    grip?.let { g -> if (!first) dragShape(s, renderer, g, x, y) }
                     val p = s.paint; val o = paintObject(s)
                     if (p != null && o != null && p.tool == PaintTool.Height) {
                         // the band stands on the finger and goes with it, as high as it is
@@ -131,6 +139,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     strokeX = x; strokeY = y
                 }
                 onPaintEnd = { tap ->
+                    if (grip != null) { grip = null; if (!tap) s.commitPlate() }
                     val p = s.paint; val o = paintObject(s)
                     if (p != null && o != null) {
                         if (p.tool == PaintTool.Brush) s.paintStroke(FloatArray(0), true)
@@ -147,6 +156,8 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     if (!renderer.showToolpaths && s.paint == null) {
                         if (s.artToPlace != null) placeArt(s, renderer, x, y)
                         else if (s.layFlatMode) layFlat(s, renderer, x, y)
+                        // with a shape in hand, a tap on another one of the model takes that instead; any other changes nothing
+                        else if (s.sheet == Sheet.Shape) otherShape(s, renderer, x, y)?.let { s.commitPlate(); s.openShape(it, s.shapeTab) }
                         else {
                             val hit = pickScene(s, renderer, x, y)
                             choose(hit)
@@ -155,7 +166,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     }
                 }
                 onLongPress = { x, y ->
-                    if (renderer.showToolpaths || s.layFlatMode || s.artToPlace != null || s.paint != null) false else {
+                    if (renderer.showToolpaths || s.layFlatMode || s.artToPlace != null || s.paint != null || s.sheet == Sheet.Shape) false else {
                         val hit = pickScene(s, renderer, x, y)
                         if (hit != null) choose(hit)
                         draggingTower = hit == Hit.Tower
@@ -221,9 +232,8 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 // Text and drawings look like what they will be: raised ones solid in the colour of their filament, engraved
                 // ones dark and level with the face they are cut into.
                 o.extras.mapIndexedNotNull { k, e ->
-                    val art = e.shape?.art
-                    if (art == null || !(e.on || o.id == sel && s.sheet == Sheet.Shape && k == s.shapeIndex)) return@mapIndexedNotNull null
-                    val data = MadeShape.vertexData(art).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
+                    if (e.shape?.onFace != true || !(e.on || o.id == sel && s.sheet == Sheet.Shape && k == s.shapeIndex)) return@mapIndexedNotNull null
+                    val data = MadeShape.vertexData(e.shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
                     val slot = (e.settings["extruder"]?.toIntOrNull() ?: 0) - 1
                     val color = SceneRenderer.displayColor(colors.getOrElse(if (slot >= 0) slot else o.filament) { colors.first() }, dark)
                     var shape: MadeShape = e.shape
@@ -245,7 +255,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 val model = modelMatrix(o, bed.originX, bed.originY)
                 val normal = Mat3.inverse(o.xf)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY
                 o.extras.mapIndexedNotNull { k, e ->
-                    if (e.shape?.art != null || !e.on && k != edited) return@mapIndexedNotNull null
+                    if (e.shape?.onFace == true || !e.on && k != edited) return@mapIndexedNotNull null
                     val id = extraId(o, k)
                     val color = SceneRenderer.displayColor(ghostColor(e.kind, dark), dark)
                     val alpha = if (edited < 0) 0.36f else if (k == edited) 0.55f else 0.16f
@@ -253,7 +263,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     if (shape != null) {
                         // one unit of its form, brought into the model's frame and from there onto the plate
                         val w = Mat3.mulRaw(o.xf, shape.m)
-                        SceneGhost(id, MadeShape.vertexData(shape.form), shapeMatrix(o, shape, bed), Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, Mat3.det(w) < 0f, color, alpha)
+                        SceneGhost(id, MadeShape.vertexData(shape), shapeMatrix(o, shape, bed), Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, Mat3.det(w) < 0f, color, alpha)
                     } else {
                         val vertices = data.getOrNull(k)?.takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
                         SceneGhost(id, vertices, model, normal, o.mirrored, color, alpha)
@@ -432,17 +442,91 @@ private fun pickScene(s: AppState, renderer: SceneRenderer, sx: Float, sy: Float
     return best ?: boxed?.let { Hit.Model(it) }
 }
 
+/** The ray under a screen point from the middle of an object, in millimetres along the plate's axes: origin, then direction. */
+private fun plateRay(s: AppState, renderer: SceneRenderer, o: PlacedObject, sx: Float, sy: Float): Pair<FloatArray, FloatArray>? {
+    val (near, far) = renderer.ray(sx, sy) ?: return null
+    return floatArrayOf(near[0] - (o.x - s.bed.originX), near[1] - (o.y - s.bed.originY), near[2] - o.lift) to FloatArray(3) { far[it] - near[it] }
+}
+
+/** The made shape in hand while a finger moves it: how it was, where on it the finger landed, and for text, on which face of the model that is. */
+private class ShapeGrip(val id: Long, val index: Int, val shape: MadeShape, val at: FloatArray, val face: Pair<FloatArray, FloatArray>?)
+
+private fun gripShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float): ShapeGrip? {
+    val o = s.objects.firstOrNull { it.id == s.selectedId } ?: return null
+    val shape = o.extras.getOrNull(s.shapeIndex)?.shape ?: return null
+    val (a, d) = plateRay(s, renderer, o, x, y) ?: return null
+    val t = shape.hit(o.xf, a, d) ?: return null
+    return ShapeGrip(o.id, s.shapeIndex, shape, FloatArray(3) { a[it] + d[it] * t }, if (shape.onFace) faceUnder(s, renderer, o, x, y) else null)
+}
+
+/** The shape of the selected model under a screen point that isn't the one in hand: its place among the extras, the nearest first. */
+private fun otherShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float): Int? {
+    val o = s.objects.firstOrNull { it.id == s.selectedId } ?: return null
+    val (a, d) = plateRay(s, renderer, o, x, y) ?: return null
+    return o.extras.indices.filter { it != s.shapeIndex && o.extras[it].on }.mapNotNull { k -> o.extras[k].shape?.hit(o.xf, a, d)?.let { k to it } }.minByOrNull { it.second }?.first
+}
+
+/** Where the model's own surface is under a screen point, from the middle of the model, and which way it looks there. */
+private fun faceUnder(s: AppState, renderer: SceneRenderer, o: PlacedObject, x: Float, y: Float): Pair<FloatArray, FloatArray>? {
+    val (near, far) = renderer.ray(x, y) ?: return null
+    val inv = Mat3.inverse(o.xf) ?: return null
+    val a = toLocal(o, s.bed, inv, near); val b = toLocal(o, s.bed, inv, far)
+    val hit = o.mesh.raycast(a[0], a[1], a[2], b[0] - a[0], b[1] - a[1], b[2] - a[2]) ?: return null
+    val n = faceNormal(inv, hit, near, far) ?: return null
+    val t = hit[0]
+    return Mat3.apply(o.xf, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t) to n
+}
+
+/**
+ * Moves the shape in hand to the finger. It keeps its height and slides over the plate, or keeps its place and goes up and
+ * down; seen from the side, where the plate is a line, it slides along the screen. Text and drawings stay on the model
+ * instead: they slide along the face they are on, and turn onto the next one with the finger.
+ */
+private fun dragShape(s: AppState, renderer: SceneRenderer, g: ShapeGrip, x: Float, y: Float) {
+    val o = s.objects.firstOrNull { it.id == g.id } ?: return
+    val e = o.extras.getOrNull(g.index)?.takeIf { it.made } ?: return
+    if (g.shape.onFace) {
+        val (at, n) = faceUnder(s, renderer, o, x, y) ?: return
+        val f = g.face
+        s.setShape(o.id, g.index, if (f != null && f.second[0] * n[0] + f.second[1] * n[1] + f.second[2] * n[2] > 0.9999f) {
+            val p = g.shape.place(o.xf)
+            (0..2).fold(g.shape) { sh, i -> sh.placed(o.xf, i, p[i] + at[i] - f.first[i]) }
+        } else {
+            val size = g.shape.size(o.xf)
+            MadeShape.onFace(o.xf, size, at, n, (size[2] / 2 - ART_SINK) * if (e.kind == "part") 1f else -1f, g.shape.art ?: return)
+        })
+        return
+    }
+    val (a, d) = plateRay(s, renderer, o, x, y) ?: return
+    val az = Math.toRadians(renderer.azimuth.toDouble())
+    val right = floatArrayOf(cos(az).toFloat(), sin(az).toFloat(), 0f)
+    val length = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+    val flat = !s.shapeLifts && abs(d[2]) > 0.2f * length
+    // the plane the finger moves on goes through the spot it took hold of
+    val n = if (flat) floatArrayOf(0f, 0f, 1f) else floatArrayOf(-right[1], right[0], 0f)
+    val across = n[0] * d[0] + n[1] * d[1] + n[2] * d[2]
+    if (abs(across) < 1e-3f * length) return
+    val t = (0..2).fold(0f) { sum, i -> sum + n[i] * (g.at[i] - a[i]) } / across
+    if (t < 0f || t > 1f) return
+    val by = FloatArray(3) { a[it] + d[it] * t - g.at[it] }
+    val p = g.shape.place(o.xf); val reach = g.shape.reach(o.xf); val ends = g.shape.ends(o.xf)
+    fun tenth(v: Float) = (v * 10f).roundToInt() / 10f
+    s.setShape(o.id, g.index, if (s.shapeLifts) {
+        // its underside goes by tenths of a millimetre above the plate, from well under it to the top of the model
+        val low = tenth(p[2] + by[2] + ends[0] - o.rb[2]).coerceIn(-(ends[1] - ends[0]), max(0f, o.size()[2]))
+        g.shape.placed(o.xf, 2, low + o.rb[2] - ends[0])
+    } else (0..1).fold(g.shape) { sh, i ->
+        val mid = (o.rb[i] + o.rb[i + 3]) / 2; val far = (o.rb[i + 3] - o.rb[i]) / 2 + reach[i]
+        val v = if (flat) by[i] else right[i] * (by[0] * right[0] + by[1] * right[1])
+        sh.placed(o.xf, i, mid + tenth(p[i] + v - mid).coerceIn(-far, far))
+    })
+}
+
 /** Puts the text or drawing that waits for it on the face of its model under a screen point. */
 private fun placeArt(s: AppState, renderer: SceneRenderer, sx: Float, sy: Float) {
     val o = s.objects.firstOrNull { it.id == s.artToPlace?.on } ?: run { s.artToPlace = null; return }
-    val (near, far) = renderer.ray(sx, sy) ?: return
-    val inv = Mat3.inverse(o.xf) ?: return
-    val a = toLocal(o, s.bed, inv, near); val b = toLocal(o, s.bed, inv, far)
-    val hit = o.mesh.raycast(a[0], a[1], a[2], b[0] - a[0], b[1] - a[1], b[2] - a[2])
-    if (hit == null) { s.toast = "Tap the model itself"; return }
-    val n = faceNormal(inv, hit, near, far) ?: return
-    val t = hit[0]
-    s.placeArt(Mat3.apply(o.xf, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t), n)
+    val (at, n) = faceUnder(s, renderer, o, sx, sy) ?: run { s.toast = "Tap the model itself"; return }
+    s.placeArt(at, n)
 }
 
 /** Which way the face of a [hit] looks on the plate, as a unit vector towards the camera. */

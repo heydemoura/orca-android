@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.24.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.25.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Creality Print on stock firmware, and ElegooLink. Bambu Lab printing is new and **has not been tried on a real Bambu Lab printer yet**.
-* A few desktop tools (shapes dragged by hand, seam shapes). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (moving the shapes a 3MF brings, the assembly view). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -123,10 +123,13 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   shapes. They are listed with what they do, each with a switch, a modifier's settings can be changed, and they
   show see-through on the plate while the model is selected. Copies keep all of it; the pieces of a cut keep the
   settings, the height ranges and the shapes made in the app. The desktop keeps this in its object list; here it is one sheet per model.
-* **Shapes made in the app** ("Add a shape" in that sheet): a box, a cylinder or a sphere added to a model as a
-  modifier, a cut-out (negative part), a support blocker or a support enforcer. It starts in the middle of the
-  model, square to the plate, and gets its form, size, place and turn in a low sheet with the model in view: the
-  camera closes in on the model and the shape is drawn stronger than the model's other shapes. Sizes and
+* **Shapes made in the app** ("Add a shape" in that sheet): a box, a cylinder, a sphere, a cone, a hexagon, a wedge or
+  **a shape from a file** (STL, OBJ, STEP, 3MF) added to a model as a modifier, a cut-out (negative part), a support
+  blocker, a support enforcer or a **seam shape**, which puts the seam where it crosses the wall: in its middle, at its
+  left or right end, or anywhere but there (Orca's Precise Seam). **Drag it with a finger**, over the plate or up and
+  down; drag text over the model and it turns with the face under it. Form, size, place and turn are in a panel
+  below, with the model in view and free to look around: a tap on another shape takes that one. What a shape does, its
+  form and its name can be changed at any time. Sizes and
   distances are in millimetres as printed (a side is called by the plate axis it runs along), the height is
   measured up from the plate, and a typed number is taken as it is. Afterwards it belongs to the model: it turns,
   resizes and is copied with it, and stays where it is when a part is added. Adding an enforcer to a model that
@@ -347,9 +350,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 * A cut leaves behind the modifiers, cut-outs and support shapes that came with a file, and raised text or drawings that
   the cut goes through. The top piece of a cut at an angle stands another way than before, so it loses its height ranges
   and drawn layers.
-* Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
-  cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
-  (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view.
+* Shapes: moving or resizing the ones a 3MF brings (they can be switched off), and that goes for the ones made here
+  once they have been saved to a 3MF and opened again. Assembly view.
 * Text and drawings: they stay flat, so on a round surface they don't follow the curve. The colours of an SVG are not
   told apart, and text inside one has to be turned into paths first. In a 3MF they travel as shapes:
   the words can't be changed after opening it.
@@ -416,6 +418,12 @@ depth; supports stop at a blocker and exist only at an enforcer (the same G-code
 in the app or written into the saved plate); a modifier follows a model turned a quarter and enlarged by half,
 and a shape made on that model comes out square to the plate; shapes made here and volumes from the file work
 side by side, each switched on its own; a shape stays in place when a file is added to its model as a part.
+The forms and seam shapes of 0.25.0: a block with one cut-out of each form measured in the G-code at five heights;
+a cube for each kind of seam shape, with the seam read back layer by layer (middle, 3 mm left, 3 mm right, inside,
+elsewhere); a T from an STL file as a cut-out, resized; the same models saved to a 3MF, opened again and sliced
+beside the originals (seams the same, hole edges within 0.02 mm); a cut through the block, each piece keeping the
+shapes that reach into it. Dragging was tried on a model that is turned, mirrored and stretched, and with text from
+the front of a cube to its side and its top.
 The printer's page was checked against a simulator that answers with what a real K1 Max with a CFS says
 (`fake_moonraker.py` in the test kit replays answers read from one, and pretends to print what it is sent):
 ready, printing, paused, finished, cancelled, stopped by an error, Klipper starting, shut down, in error and not
