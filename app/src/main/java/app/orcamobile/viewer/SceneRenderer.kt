@@ -580,9 +580,10 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
                 edges.line(x1 + m, y1 + m, z, x0 - m, y1 + m, z, c); edges.line(x0 - m, y1 + m, z, x0 - m, y0 - m, z, c)
             }
         }
-        cutPlane?.takeIf { it.size == 12 }?.let { q ->
-            for (i in intArrayOf(0, 1, 2, 0, 2, 3)) faces.put(q[i * 3], q[i * 3 + 1], q[i * 3 + 2], accent)
-            for (i in 0..3) { val j = (i + 1) % 4; edges.line(q[i * 3], q[i * 3 + 1], q[i * 3 + 2], q[j * 3], q[j * 3 + 1], q[j * 3 + 2], accent) }
+        cutPlane?.takeIf { it.size >= 9 }?.let { q ->
+            val n = q.size / 3
+            for (k in 1 until n - 1) for (i in intArrayOf(0, k, k + 1)) faces.put(q[i * 3], q[i * 3 + 1], q[i * 3 + 2], accent)
+            for (i in 0 until n) { val j = (i + 1) % n; edges.line(q[i * 3], q[i * 3 + 1], q[i * 3 + 2], q[j * 3], q[j * 3 + 1], q[j * 3 + 2], accent) }
         }
         drawLayer(false)
         val marks = marks

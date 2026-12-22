@@ -70,7 +70,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
     val cut = s.cutPlan
     val jointsOn = s.jointPlan != null
     val placing = s.artToPlace != null
-    val joints = s.jointSpots.takeIf { s.jointPlan != null && cut != null && it?.of == s.selectedId && it?.cut?.axis == cut.axis }
+    val joints = s.jointSpots.takeIf { s.jointPlan != null && cut != null && it?.of == s.selectedId && it?.cut?.faces(cut) == true }
     val focusPart = s.focusPart
     val focusPaint = s.focusPaint
     val byFilament = s.colorByFilament
@@ -238,7 +238,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             } ?: emptyList()
             renderer.tower = tower?.let { SceneTower(towerBox(it, bed, objs), it.brim, towerSelected) }
             val cutObject = if (cut != null) objs.firstOrNull { it.id == sel } else null
-            renderer.cutPlane = if (cut != null && cutObject != null) cutQuad(worldBox(cutObject, bed), cut.axis, cut.pos) else null
+            renderer.cutPlane = if (cut != null && cutObject != null) cutQuad(cutObject, bed, cut) else null
             renderer.marks = if (joints != null && cut != null && cutObject != null) jointMarks(cutObject, bed, cut, joints, dark) else emptyList()
             v.requestRender()
         }
@@ -337,26 +337,34 @@ private fun towerBox(t: Tower, bed: Bed, objs: List<PlacedObject>): FloatArray {
     return floatArrayOf(t.x - bed.originX, t.y - bed.originY, 0f, t.x + t.w - bed.originX, t.y + t.d - bed.originY, h)
 }
 
-/** The corners of the cut plane across an object's box, a little wider than the object so it shows all round. */
-private fun cutQuad(b: FloatArray, axis: Int, pos: Float): FloatArray {
+/** The outline of the cut plane across an object's box, a little wider than the object so it shows all round, and not under the plate. */
+private fun cutQuad(o: PlacedObject, bed: Bed, cut: CutPlan): FloatArray {
+    val b = worldBox(o, bed)
     val m = max(3f, 0.08f * max(b[3] - b[0], max(b[4] - b[1], b[5] - b[2])))
-    val c = b[axis] + pos
-    val x0 = b[0] - m; val x1 = b[3] + m; val y0 = b[1] - m; val y1 = b[4] + m; val z0 = 0f; val z1 = b[5] + m
-    return when (axis) {
-        0 -> floatArrayOf(c, y0, z0, c, y1, z0, c, y1, z1, c, y0, z1)
-        1 -> floatArrayOf(x0, c, z0, x1, c, z0, x1, c, z1, x0, c, z1)
-        else -> floatArrayOf(x0, y0, c, x1, y0, c, x1, y1, c, x0, y1, c)
+    val lo = floatArrayOf(b[0] - m, b[1] - m, 0f); val hi = floatArrayOf(b[3] + m, b[4] + m, b[5] + m)
+    val p = cut.pivot(o); val f = cut.frame
+    val c = doubleArrayOf(p[0] + o.x - bed.originX, p[1] + o.y - bed.originY, p[2] + o.lift)
+    val far = 4.0 * (hi[0] - lo[0] + hi[1] - lo[1] + hi[2] - lo[2])
+    // a square on the plane that is far too big, cut down to the box one side at a time
+    var ring = listOf(-1 to -1, 1 to -1, 1 to 1, -1 to 1).map { (u, v) -> DoubleArray(3) { c[it] + far * (u * f[it] + v * f[3 + it]) } }
+    for (a in 0..2) for (side in 0..1) {
+        // the plane may run along a side of the box: a hair of room keeps it
+        fun inside(q: DoubleArray) = (if (side == 0) q[a] - lo[a] else hi[a] - q[a]) + 1e-3
+        ring = ring.flatMapIndexed { i, q ->
+            val r = ring[(i + 1) % ring.size]; val dq = inside(q); val dr = inside(r)
+            listOfNotNull(q.takeIf { dq >= 0 }, if ((dq >= 0) != (dr >= 0)) DoubleArray(3) { q[it] + (r[it] - q[it]) * dq / (dq - dr) } else null)
+        }
     }
+    return FloatArray(ring.size * 3) { ring[it / 3][it % 3].toFloat() }
 }
 
 /** The outline of the cut face and the connectors on it; those that don't fit where they are in red. */
 private fun jointMarks(o: PlacedObject, bed: Bed, cut: CutPlan, spots: JointSpots, dark: Boolean): List<SceneMark> {
-    val level = o.rb[cut.axis] + cut.pos
+    val level = cut.level(o); val f = cut.frame
     fun loop(uv: FloatArray): FloatArray {
         val out = FloatArray(uv.size / 2 * 3)
         for (i in 0 until uv.size / 2) {
-            // u and v are the two axes after the cut axis
-            val p = FloatArray(3); p[cut.axis] = level; p[(cut.axis + 1) % 3] = uv[i * 2]; p[(cut.axis + 2) % 3] = uv[i * 2 + 1]
+            val p = FloatArray(3) { k -> (f[k] * uv[i * 2] + f[3 + k] * uv[i * 2 + 1] + f[6 + k] * level).toFloat() }
             out[i * 3] = p[0] + o.x - bed.originX; out[i * 3 + 1] = p[1] + o.y - bed.originY; out[i * 3 + 2] = p[2] + o.lift
         }
         return out

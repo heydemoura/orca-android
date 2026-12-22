@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.17.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.18.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* A few desktop tools (cuts at an angle, painting by height range). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (dovetail cuts, painting by height range). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -71,6 +71,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **STEP files**: read by the desktop's own reader and meshed once, when they come in, with the desktop's default
   fineness (0.003 mm); each solid is a part. A file that would come to more than 1.5 million triangles is meshed
   more coarsely until it doesn't (`importStep`).
+* **Cuts at an angle** (Cut, Tilt and Turn): the plane leans about the middle of the model, by finger or by typed
+  degrees, with pegs or dowels square to the cut face. The top piece of such a cut is put down standing on it.
 * **Taking a model apart** (Cut, Take apart): into models of their own (its parts, or the pieces that don't touch each
   other) or into parts of the same model. Every piece stays where it was; one that stood on another is put beside it.
   Up to 60 pieces (`splitMesh`).
@@ -312,7 +314,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 * Painting: the desktop's height-range and gap-fill tools, its flat circle brush (the brush here is its sphere,
   which follows the surface round an edge), and painting inside a model through a section cut.
-* Cut: snap connectors, dovetails and cuts at an angle (turn the model first). A cut drops what was painted and
+* Cut: snap connectors and dovetails. A cut drops what was painted and
   layer heights drawn by hand.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
@@ -449,6 +451,10 @@ two-model plate and for the plate with own settings, shapes and edits; the plate
 a prime tower is refused by both in the same words. The moves themselves are not the same line for line (where
 some paths start differs between the two builds). Not tried: a desktop older than the engine here (the file says
 2.5.4), Bambu Studio, and the desktop of the phone's owner.
+Cuts at an angle were checked on the VM (0.18.0): twelve through the app's own engine, in all three directions, on
+turned, stretched and mirrored models, with pegs and dowels: both pieces closed, each on its own side of the plane to
+0.002 mm, adding up to the whole, connectors of the right volume square to the face. One made in the app was sliced,
+the top piece printing its first layer over the whole cut face. None was printed.
 Layer heights drawn by hand were checked on the VM (0.17.0): eight blocks with drawings of every kind (a slope, a
 step, one stretched to twice its height, one beyond the printer's limits, a broken one, a block on its side) sliced
 on one plate, and every layer in the G-code compared with its drawing: at most 0.0001 mm apart. The same for one

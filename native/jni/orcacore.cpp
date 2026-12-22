@@ -3978,10 +3978,23 @@ static indexed_triangle_set make_dowel(const Joints& j)
     return its;
 }
 
-// A turn that brings the cut axis onto Z, where the engine cuts.
-static Matrix3d cut_turn(int axis)
+// A turn that brings the direction a cut looks in onto Z, where the engine cuts: `frame`, whose rows are the two
+// directions of the cut face and the one square to it (a cut at an angle), or else the one of `axis`.
+static Matrix3d cut_turn(const json& req)
 {
     Matrix3d turn = Matrix3d::Identity();
+    if (req.contains("frame") && req["frame"].size() == 9) {
+        Matrix3d f;
+        for (int i = 0; i < 9; ++i) f(i / 3, i % 3) = req["frame"][i].get<double>();
+        // made exactly square again: the way back is its transpose
+        const Vec3d n = f.row(2).transpose().normalized();
+        const Vec3d v = n.cross(Vec3d(f.row(0).transpose())).normalized();
+        const Vec3d u = v.cross(n);
+        if (!n.allFinite() || !v.allFinite() || v.norm() < 0.5) throw Slic3r::RuntimeError("Not a direction to cut in");
+        turn << u.x(), u.y(), u.z(), v.x(), v.y(), v.z(), n.x(), n.y(), n.z();
+        return turn;
+    }
+    const int axis = std::clamp(req.value("axis", 2), 0, 2);
     if (axis == 0) turn << 0, 1, 0,  0, 0, 1,  1, 0, 0;
     if (axis == 1) turn << 0, 0, 1,  1, 0, 0,  0, 1, 0;
     return turn;
@@ -4003,19 +4016,20 @@ static CutParts cut_parts(const ModelObject* mo, const Matrix3d& m, float z)
 
 // Where connectors can go on a cut, before it is made. Request: that of cutMesh without `out`, with
 // joints:{type:"plug"|"dowel", shape:"round"|"square"|"hexagon", taper, size, depth, gap, count | points:[[u,v]…]}.
-// u, v are the two axes after the cut axis (cut across Z: x, y; across X: y, z; across Y: z, x), from the model centre.
+// u, v are the two axes after the cut axis (cut across Z: x, y; across X: y, z; across Y: z, x), or the first two rows of
+// `frame`, from the model centre.
 // Answer: {points:[[u,v]…], fits:[bool…], face:[[u,v,u,v…]…]}: the places suggested for `count` of them, or whether
 // each of `points` will do, and the outline of the cut face.
 FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
 {
     try {
         json req = json::parse(jstr(env, jreq));
-        const int axis = std::clamp(req.value("axis", 2), 0, 2);
-        const Matrix3d m = cut_turn(axis) * read_xf(req);
+        const Matrix3d m = cut_turn(req) * read_xf(req);
         // the same model is asked about again with every move of a slider
         static CutParts last;
         static std::string last_key;
-        json key = {{"m", req.contains("paths") ? req["paths"] : req["path"]}, {"o", req.value("object", -1)}, {"xf", req.at("xf")}, {"axis", axis}};
+        json key = {{"m", req.contains("paths") ? req["paths"] : req["path"]}, {"o", req.value("object", -1)}, {"xf", req.at("xf")},
+                    {"axis", req.value("axis", 2)}, {"frame", req.value("frame", json())}};
         if (key.dump() != last_key) {
             Model model;
             FileCache files;
@@ -4049,11 +4063,11 @@ FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
     }
 }
 
-// Cut an object with a plane square to one axis. `pos` is measured along that axis in the object's
-// own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
+// Cut an object with a plane square to one axis, or in any other direction with `frame` (see cut_turn). `pos` is measured
+// along that axis or direction in the object's own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
 // own, so the two sides keep their parts (and with them their filaments); each piece is written as
 // an STL with the transform baked in, all in one frame. Colours painted on the model don't survive.
-// Request: {path | paths[], object?, xf[9], axis 0..2, pos, out:"<path prefix>", joints?: as for cutJoints, with points}
+// Request: {path | paths[], object?, xf[9], axis 0..2 | frame[9], pos, out:"<path prefix>", joints?: as for cutJoints, with points}
 // Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}], dowel?, dowels?}:
 // the file of one dowel and how many of them the holes take.
 FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
@@ -4065,8 +4079,7 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         FileCache files;
         ModelObject* mo = load_merged(model, sources_of(req), req.value("object", -1), files);
         const Matrix3d xf = read_xf(req);
-        const int axis = std::clamp(req.value("axis", 2), 0, 2);
-        const Matrix3d turn = cut_turn(axis);
+        const Matrix3d turn = cut_turn(req);
         const Matrix3d back = turn.transpose();
         const float z = (float)req.at("pos").get<double>();
         const std::string prefix = req.at("out").get<std::string>();

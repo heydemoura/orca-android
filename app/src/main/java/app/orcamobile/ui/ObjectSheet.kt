@@ -319,9 +319,12 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     var keepLow by remember { mutableStateOf(true) }
     var keepHigh by remember { mutableStateOf(true) }
     var flip by remember { mutableStateOf(false) }
+    var tilt by remember(o.id, axis) { mutableFloatStateOf(0f) }
+    var turn by remember(o.id, axis) { mutableFloatStateOf(0f) }
     // the plane the 3D view draws through the model while this tool is open
     val at = pos.coerceIn(0f, len)
-    LaunchedEffect(o.id, axis, at) { s.cutPlan = CutPlan(axis, at) }
+    val cut = CutPlan(axis, at, near = tilt != 0f, tilt = tilt, turn = if (tilt == 0f) 0f else turn)
+    LaunchedEffect(o.id, cut) { s.cutPlan = cut }
     DisposableEffect(Unit) { onDispose { s.cutPlan = null } }
     val parts = when (axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
 
@@ -343,19 +346,24 @@ private fun CutTool(s: AppState, o: PlacedObject) {
         listOf("¼" to 0.25f, "½" to 0.5f, "¾" to 0.75f).forEach { (label, f) -> AssistChip(onClick = { pos = len * f }, label = { Text(label) }) }
         Text(when (axis) { 0 -> "from the left side"; 1 -> "from the front"; else -> "up from the plate" }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
+    LabeledSlider("Tilt", tilt, -80f..80f, "°", step = 1f) { tilt = it.coerceIn(-85f, 85f) }
+    if (tilt != 0f) {
+        LabeledSlider("Turn", turn, -90f..90f, "°", step = 1f) { turn = it.coerceIn(-180f, 180f) }
+        Hint("Tilt leans the cut about the middle of the model. Turn is the way it leans.")
+    }
     SectionLabel("Keep")
     CheckRow("The ${parts.first} part", keepLow) { keepLow = it }
     CheckRow("The ${parts.second} part", keepHigh) { keepHigh = it }
     if (axis == 2 && keepHigh) CheckRow("Turn the top part over, cut face up", flip) { flip = it }
-    Connectors(s, o, CutPlan(axis, at))
+    Connectors(s, o, cut)
     Spacer(Modifier.height(8.dp))
     val plan = s.jointPlan
-    val spots = s.jointSpots?.takeIf { plan != null && it.of == o.id && it.plan == plan && it.cut == CutPlan(axis, at) }
-    Button(onClick = { s.cutSelected(axis, at, keepLow, keepHigh, flip, spots) }, enabled = (keepLow || keepHigh) && (plan == null || spots != null && spots.fits.all { it }), modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
+    val spots = s.jointSpots?.takeIf { plan != null && it.of == o.id && it.plan == plan && it.cut == cut }
+    Button(onClick = { s.cutSelected(cut, keepLow, keepHigh, flip, spots) }, enabled = (keepLow || keepHigh) && (plan == null || spots != null && spots.fits.all { it }), modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(vertical = 14.dp)) {
         Icon(Icons.Outlined.HorizontalSplit, null); Spacer(Modifier.width(8.dp)); Text("Cut", fontWeight = FontWeight.SemiBold)
     }
     if (!keepLow && !keepHigh) Hint("Keep at least one of the two parts.")
-    else if (keepLow && keepHigh) Hint("The ${parts.first} part stays where it is; the ${parts.second} part is put down next to it.")
+    else if (keepLow && keepHigh) Hint("The ${parts.first} part stays where it is; the ${parts.second} part is put down next to it" + (if (tilt != 0f && axis == 2 && !flip) ", standing on its cut face." else "."))
     if (o.painted) Hint("A cut can't carry over what is painted on this model: the pieces come out unpainted and print with the filament of their part.")
     // the settings of the model and of its parts go to both pieces; what has a place of its own in the model can't
     val drawn = o.layers?.byHand == true
@@ -382,7 +390,7 @@ private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
         s.findJoints(o, cut, plan)
     }
     // places chosen by hand belong to this cut face
-    LaunchedEffect(o.id, o.xf, cut.axis) { s.jointPlan?.let { if (it.own != null && s.jointSpots?.let { j -> j.of == o.id && j.cut.axis == cut.axis } != true) s.jointPlan = it.copy(own = null) } }
+    LaunchedEffect(o.id, o.xf, cut.axis, cut.tilt, cut.turn) { s.jointPlan?.let { if (it.own != null && s.jointSpots?.let { j -> j.of == o.id && j.cut.faces(cut) } != true) s.jointPlan = it.copy(own = null) } }
     SectionLabel("Connectors")
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         (listOf<JointKind?>(null) + JointKind.entries).forEachIndexed { i, k ->
@@ -412,7 +420,7 @@ private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
     LabeledSlider("Size", plan.size, 2f..30f, "mm", step = 0.5f) { set(plan.copy(size = it.coerceIn(1f, 100f))) }
     LabeledSlider("Depth", plan.depth, 2f..30f, "mm", step = 0.5f) { set(plan.copy(depth = it.coerceIn(1f, 100f))) }
     LabeledSlider("Gap", plan.gap, 0f..0.5f, "mm", step = 0.05f, format = { "%.2f".format(it) }) { set(plan.copy(gap = it.coerceIn(0f, 1f))) }
-    val spots = s.jointSpots?.takeIf { it.of == o.id && it.cut.axis == cut.axis }
+    val spots = s.jointSpots?.takeIf { it.of == o.id && it.cut.faces(cut) }
     val count = plan.own?.size ?: plan.count
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(if (count == 1) "1 connector" else "$count connectors", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
@@ -433,7 +441,7 @@ private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
     if (spots == null || spots.plan != plan || spots.cut != cut) Hint("Looking for solid places on the cut face…")
     else if (warn != null) Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 6.dp))
     else Hint("Tap the cut face to add a connector, or a connector to take it away.")
-    if (plan.kind == JointKind.Pegs && cut.axis != 2) Hint("These pegs stick out sideways. Turn that part before printing, or use dowels.")
+    if (plan.kind == JointKind.Pegs && (cut.axis != 2 || cut.tilt != 0f)) Hint("These pegs stick out ${if (cut.tilt == 0f) "sideways" else "at an angle"}. Turn that part before printing, or use dowels.")
 }
 
 /** The cut face seen square on, filling the width, with the connectors on it. [onTap] gets the place on the face and how far (mm) a finger reaches. */

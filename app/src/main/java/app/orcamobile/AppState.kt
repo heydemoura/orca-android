@@ -214,8 +214,36 @@ class ArtToPlace(val on: Long, val art: Art, val kind: String, val height: Float
 /** A font on the phone, or one the person brought in. */
 class Font(val path: String, val name: String)
 
-/** A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object. With [near] the camera closes in on it. */
-data class CutPlan(val axis: Int, val pos: Float, val near: Boolean = false)
+/**
+ * A cut being set up in the object sheet: the plane the 3D view shows. [pos] is measured from the low side of the object, in
+ * the middle of it. With [near] the camera closes in on it. [tilt] leans the plane, in degrees, about a line across the
+ * cut face; [turn] is where that line points: 0 along the first axis after the cut axis, 90 along the second.
+ */
+data class CutPlan(val axis: Int, val pos: Float, val near: Boolean = false, val tilt: Float = 0f, val turn: Float = 0f) {
+    /** The two directions of the cut face and the one square to it, in rows. Level, they are the axes themselves. */
+    val frame: DoubleArray by lazy {
+        val f = DoubleArray(9); for (i in 0..2) f[i * 3 + (axis + 1 + i) % 3] = 1.0
+        if (tilt != 0f) {
+            val a = Math.toRadians(tilt.toDouble()); val b = Math.toRadians(turn.toDouble())
+            val k = DoubleArray(3) { cos(b) * f[it] + sin(b) * f[3 + it] }
+            for (r in 0..2) {
+                val v = DoubleArray(3) { f[r * 3 + it] }
+                val along = k[0] * v[0] + k[1] * v[1] + k[2] * v[2]
+                for (i in 0..2) f[r * 3 + i] = v[i] * cos(a) + (k[(i + 1) % 3] * v[(i + 2) % 3] - k[(i + 2) % 3] * v[(i + 1) % 3]) * sin(a) + k[i] * along * (1 - cos(a))
+            }
+        }
+        f
+    }
+
+    /** The place on [o] the plane goes through whatever its tilt, from the middle of the model. */
+    fun pivot(o: PlacedObject) = DoubleArray(3) { if (it == axis) (o.rb[it] + pos).toDouble() else (o.rb[it] + o.rb[it + 3]) / 2.0 }
+
+    /** How far from the middle of the model [o] the plane is, square to it. */
+    fun level(o: PlacedObject): Double { val p = pivot(o); return frame[6] * p[0] + frame[7] * p[1] + frame[8] * p[2] }
+
+    /** Places on the cut face of the one mean something on that of the other. */
+    fun faces(c: CutPlan) = axis == c.axis && tilt == c.tilt && turn == c.turn
+}
 
 /** How the two pieces of a cut find each other: pegs on one and holes in the other, or holes in both and loose dowels. */
 enum class JointKind(val label: String, val id: String) { Pegs("Pegs", "plug"), Dowels("Dowels", "dowel") }
@@ -1939,7 +1967,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     private fun cutRequest(o: PlacedObject, c: CutPlan) = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick)
-        .put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } }).put("axis", c.axis).put("pos", (o.rb[c.axis] + c.pos).toDouble())
+        .put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } }).put("axis", c.axis).put("frame", JSONArray().apply { c.frame.forEach { put(it) } }).put("pos", c.level(o))
 
     private fun jointJson(p: JointPlan, at: List<Pair<Float, Float>>?) = JSONObject().put("type", p.kind.id).put("shape", p.shape.id).put("taper", p.taper)
         .put("size", p.size.toDouble()).put("depth", p.depth.toDouble()).put("gap", p.gap.toDouble()).apply {
@@ -1989,22 +2017,22 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Cuts the selected object with a plane square to [axis] (0 = X, 1 = Y, 2 = Z), [pos] mm up from its low side.
-     * The low part stays where it is; the other one is put down beside it. The top part of a level cut
-     * stands on its cut face, or is turned over with [flip].
+     * Cuts the selected object with the plane of [cut].
+     * The low part stays where it is; the other one is put down beside it. The top part of a cut
+     * across Z stands on its cut face, or is turned over with [flip].
      */
-    fun cutSelected(axis: Int, pos: Float, keepLow: Boolean, keepHigh: Boolean, flip: Boolean, joints: JointSpots? = null) = viewModelScope.launch {
+    fun cutSelected(cut: CutPlan, keepLow: Boolean, keepHigh: Boolean, flip: Boolean, joints: JointSpots? = null) = viewModelScope.launch {
         val o = selected ?: return@launch
         if (!keepLow && !keepHigh) { toast = "Keep at least one of the two parts"; return@launch }
         busy = "Cutting ${o.name}"
         try {
             val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
-            val req = cutRequest(o, CutPlan(axis, pos)).put("out", prefix)
+            val req = cutRequest(o, cut).put("out", prefix)
             if (joints != null && joints.at.isNotEmpty()) req.put("joints", jointJson(joints.plan, joints.at))
             val r = withContext(engine) { JSONObject(OrcaCore.cutMesh(req.toString())) }
             if (!r.optBoolean("ok")) { toast = r.optString("error", "The cut didn't work"); return@launch }
             val sides = r.getJSONArray("parts")
-            val names = when (axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
+            val names = when (cut.axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
             val made = ArrayList<PlacedObject>()
             for (i in 0 until sides.length()) {
                 val p = sides.getJSONObject(i); val low = p.getString("side") == "a"
@@ -2021,8 +2049,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     filament = o.filament, layers = o.layers?.ofPieces, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
                     partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
                     settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) })
-                // the upper part of a level cut stands on its cut face as it is
-                if (!low && axis == 2 && flip) n = n.withXf(Mat3.axisAngle(1f, 0f, 0f, 180f))
+                // the upper part of a level cut stands on its cut face as it is; one cut at an angle is turned to
+                if (!low && cut.axis == 2 && (flip || cut.tilt != 0f)) {
+                    var m = Mat3.axisAngle(1f, 0f, 0f, if (flip) 180f else 0f)
+                    if (cut.tilt != 0f) { val t = Math.toRadians(cut.turn.toDouble()); m = Mat3.mul(m, Mat3.axisAngle(cos(t).toFloat(), sin(t).toFloat(), 0f, -cut.tilt)) }
+                    n = n.withXf(m)
+                }
                 made.add(n)
             }
             val dowel = r.optString("dowel").takeIf { it.isNotEmpty() }?.let { File(it) }

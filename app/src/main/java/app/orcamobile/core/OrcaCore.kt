@@ -102,7 +102,8 @@ object OrcaCore {
      */
     external fun platePicture(requestJson: String, size: Int): ByteArray?
     /**
-     * Cut a model with a plane square to an axis, part by part: {path | paths[], object?, xf[9], axis, pos, out, joints?} ->
+     * Cut a model with a plane square to an axis, or to the third row of `frame` (whose first two are the directions of the
+     * cut face), part by part: {path | paths[], object?, xf[9], axis | frame[9], pos, out, joints?} ->
      * {parts:[{side, paths[], from[], cx, cy, cz, sx, sy, sz}], dowel?, dowels?}. With joints ([cutJoints], with their
      * points) the pieces get connectors; `dowel` is the file of a separate one and `dowels` how many it takes.
      */
@@ -111,7 +112,7 @@ object OrcaCore {
      * Where connectors can go on a cut that isn't made yet: the request of [cutMesh] without `out`, with joints:{type:
      * "plug" | "dowel", shape: "round" | "square" | "hexagon", taper, size, depth, gap, count | points:[[u, v]…]} ->
      * {points:[[u, v]…], fits:[…], face:[[u, v, u, v…]…]}. u and v are the two axes after the cut axis (Z: x, y; X: y, z;
-     * Y: z, x), measured from the middle of the model.
+     * Y: z, x) or the first two rows of `frame`, measured from the middle of the model.
      */
     external fun cutJoints(requestJson: String): String
     /**
