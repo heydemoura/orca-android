@@ -4545,12 +4545,147 @@ FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
     }
 }
 
+// ---------------------------------------------------------------- paint on the pieces of a model
+// What is painted is kept by triangle, and the pieces have triangles of their own. Those the cut didn't touch take the paint of
+// the one they were exactly as it is; on the others Orca's own remap (what the desktop does after a cut) paints what lay there.
+// Cut faces and connectors stay unpainted, being new.
+
+// The code of a triangle that is all one state, and whether a code is one of those (its last letter is where it begins).
+static std::string one_state(int state)
+{
+    static const char* digit = "0123456789ABCDEF";
+    if (state < 3) return std::string(1, digit[state << 2]);
+    if (state < 18) return std::string(1, digit[state - 3]) + "C";
+    return std::string(1, digit[std::min(state - 18, 15)]) + "FC";
+}
+static bool in_one_state(const std::string& code) { return code.empty() || code.back() == '0' || code.back() == '4' || code.back() == '8' || code.back() == 'C'; }
+
+// `source`: the parts of the painted model, in the frame the pieces were made in, triangle by triangle those of `painted`.
+// `place` is what took each part there from its own frame.
+// `files`: the pieces' files, piece k out of part from[k], its box in the frame of its file box[k]; `back` takes the frame of `source` to
+// that of the files. Writes one paint file for all of them together to `path`; false when none of them has any paint.
+static bool paint_pieces(const std::vector<indexed_triangle_set>& source, const std::vector<const ModelVolume*>& painted, const std::vector<Transform3d>& place, const std::vector<std::string>& files,
+                         const std::vector<int>& from, const std::vector<BoundingBoxf3>& box, const Matrix3d& back, const std::string& path)
+{
+    bool any = false;
+    for (const ModelVolume* v : painted) for (int kind = 0; kind < pkCount; ++kind) any |= !annotation(*v, kind).empty();
+    if (!any || files.empty()) return false;
+    Model model;
+    FileCache cache;
+    ModelObject* mo = load_merged(model, files, -1, cache);
+    std::vector<ModelVolume*> pieces;
+    for (ModelVolume* v : mo->volumes) if (v->is_model_part()) pieces.push_back(v);
+    if (pieces.size() != files.size() || from.size() != files.size() || box.size() != files.size()) return false;
+    any = false;
+    for (size_t k = 0; k < pieces.size(); ++k) {
+        ModelVolume& piece = *pieces[k];
+        const indexed_triangle_set& whole = source.at(from[k]);
+        const ModelVolume& paint = *painted.at(from[k]);
+        // mirrored, the corners of a triangle go round the other way, and the way it is divided can't be told that way round
+        const bool mirrored = place.at(from[k]).linear().determinant() < 0;
+        std::vector<int> kinds;
+        for (int kind = 0; kind < pkCount; ++kind) if (!annotation(paint, kind).empty()) kinds.push_back(kind);
+        if (kinds.empty()) continue;
+        // the piece where it was in the whole: reading a file may have moved it
+        indexed_triangle_set its = piece.mesh().its;
+        its_transform(its, piece.get_matrix());
+        const Vec3d moved = box[k].center() - TriangleMesh(its).bounding_box().center();
+        its_transform(its, Transform3d(Eigen::Translation3d(moved)));
+        Transform3d turn = Transform3d::Identity();
+        turn.linear() = back.transpose();
+        its_transform(its, turn);
+
+        const BoundingBoxf3 bb = TriangleMesh(whole).bounding_box();
+        const float eps = std::max(2e-4f, float(bb.size().norm()) * 2e-6f);
+        const auto tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(whole.vertices, whole.indices);
+        std::vector<int> same(its.indices.size(), -1);   // the triangle of the whole this one is, corner by corner
+        std::vector<char> kept(whole.indices.size(), 0);
+        for (size_t f = 0; f < its.indices.size(); ++f) {
+            const Vec3f a = its.vertices[its.indices[f][0]], b = its.vertices[its.indices[f][1]], c = its.vertices[its.indices[f][2]];
+            Eigen::AlignedBox3f at;
+            at.extend(a);
+            at.min() -= Vec3f::Constant(eps); at.max() += Vec3f::Constant(eps);
+            AABBTreeIndirect::traverse(tree, AABBTreeIndirect::intersecting(at), [&](const auto& node) {
+                const size_t i = node.idx;
+                if (i >= whole.indices.size()) return true;
+                const Vec3i32& t = whole.indices[i];
+                if ((whole.vertices[t[0]] - a).cwiseAbs().maxCoeff() > eps || (whole.vertices[t[1]] - b).cwiseAbs().maxCoeff() > eps
+                    || (whole.vertices[t[2]] - c).cwiseAbs().maxCoeff() > eps) return true;
+                for (int kind : kinds)
+                    if (mirrored && !in_one_state(annotation(paint, kind).get_triangle_as_string(int(i)))) return false;
+                same[f] = int(i);
+                kept[i] = 1;
+                return false;
+            });
+        }
+        // what is left of the piece, and what is left to look for on it
+        indexed_triangle_set rest;
+        std::vector<int> rest_of;
+        rest.vertices = its.vertices;
+        for (size_t f = 0; f < same.size(); ++f) if (same[f] < 0) { rest.indices.push_back(its.indices[f]); rest_of.push_back(int(f)); }
+        its_compactify_vertices(rest);
+        for (int kind : kinds) {
+            const FacetsAnnotation& was = annotation(paint, kind);
+            FacetsAnnotation& now = annotation(piece, kind);
+            std::vector<std::string> code(its.indices.size());
+            for (size_t f = 0; f < same.size(); ++f) if (same[f] >= 0) code[f] = was.get_triangle_as_string(same[f]);
+            if (!rest.indices.empty()) {
+                indexed_triangle_set torn;
+                std::vector<std::string> torn_code;
+                if (mirrored) {
+                    // every painted bit of the surface as a triangle of its own, all of it one colour
+                    const std::vector<bool>& used = was.get_data().used_states;
+                    for (size_t state = 1; state < used.size(); ++state) {
+                        if (!used[state]) continue;
+                        indexed_triangle_set bits = was.get_facets(paint, EnforcerBlockerType(state));
+                        its_transform(bits, place[from[k]]);
+                        its_flip_triangles(bits);
+                        torn_code.insert(torn_code.end(), bits.indices.size(), one_state(int(state)));
+                        its_merge(torn, bits);
+                    }
+                } else {
+                    torn.vertices = whole.vertices;
+                    for (const auto& entry : was.get_data().triangles_to_split)
+                        if (!kept[entry.triangle_idx]) { torn.indices.push_back(whole.indices[entry.triangle_idx]); torn_code.push_back(was.get_triangle_as_string(entry.triangle_idx)); }
+                }
+                if (!torn.indices.empty()) {
+                    its_compactify_vertices(torn);
+                    now.set_data(TriangleSelector::TriangleSplittingData());
+                    for (size_t i = 0; i < torn_code.size(); ++i) now.set_triangle_from_string(int(i), torn_code[i]);
+                    const TriangleSelector::TriangleSplittingData data = now.get_data();
+                    now.set_data(TriangleSelector::remap_painting(torn, data, rest, Transform3d::Identity(), std::nullopt));
+                    for (const auto& entry : now.get_data().triangles_to_split) code[rest_of[entry.triangle_idx]] = now.get_triangle_as_string(entry.triangle_idx);
+                }
+            }
+            now.set_data(TriangleSelector::TriangleSplittingData());
+            for (size_t f = 0; f < code.size(); ++f) if (!code[f].empty()) { now.set_triangle_from_string(int(f), code[f]); any = true; }
+            now.shrink_to_fit();
+        }
+    }
+    if (any && !write_paint(*mo, path)) { boost::system::error_code ec; fs::remove(path, ec); return false; }
+    return any;
+}
+
+// The same, for a job that is worth finishing without the paint when that can't be carried over.
+static bool try_paint_pieces(const std::vector<indexed_triangle_set>& source, const std::vector<const ModelVolume*>& painted, const std::vector<Transform3d>& place, const std::vector<std::string>& files,
+                             const std::vector<int>& from, const std::vector<BoundingBoxf3>& box, const Matrix3d& back, const std::string& path)
+{
+    try {
+        return paint_pieces(source, painted, place, files, from, box, back, path);
+    } catch (const std::exception& e) {
+        LOGE("paint on the pieces: %s", e.what());
+        boost::system::error_code ec;
+        fs::remove(path, ec);
+        return false;
+    }
+}
+
 // Cut an object with a plane square to one axis, or in any other direction with `frame` (see cut_turn). `pos` is measured
 // along that axis or direction in the object's own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
 // own, so the two sides keep their parts (and with them their filaments); each piece is written as
-// an STL with the transform baked in, all in one frame. Colours painted on the model don't survive.
+// an STL with the transform baked in, all in one frame. What is painted goes into a paint file for each side.
 // Request: {path | paths[], object?, xf[9], axis 0..2 | frame[9], pos, out:"<path prefix>", joints?: as for cutJoints, with points}
-// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}], dowel?, dowels?}:
+// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), paint?, cx…sz}], dowel?, dowels?}:
 // the file of one dowel and how many of them the holes take.
 FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 {
@@ -4566,7 +4701,7 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         const float z = (float)req.at("pos").get<double>();
         const std::string prefix = req.at("out").get<std::string>();
 
-        struct Side { json paths = json::array(), from = json::array(); BoundingBoxf3 bb; size_t triangles = 0; };
+        struct Side { std::vector<std::string> paths; std::vector<int> from; std::vector<BoundingBoxf3> box; BoundingBoxf3 bb; size_t triangles = 0; };
         Side sides[2];
         auto emit = [&](indexed_triangle_set& its, int side, int part) {
             its_remove_degenerate_faces(its);
@@ -4582,6 +4717,7 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
             written.push_back(path);
             sides[side].paths.push_back(path);
             sides[side].from.push_back(part);
+            sides[side].box.push_back(bb);
             sides[side].bb.merge(bb);
             sides[side].triangles += piece.its.indices.size();
         };
@@ -4632,12 +4768,24 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
             for (auto& path : written) fs::remove(path);
             return out(env, err("The cut doesn't go through the model"));
         }
+        std::vector<const ModelVolume*> painted;
+        std::vector<Transform3d> place;
+        for (const ModelVolume* v : mo->volumes) {
+            if (!v->is_model_part()) continue;
+            painted.push_back(v);
+            place.push_back(Transform3d(turn * xf) * v->get_matrix());
+        }
         json parts = json::array();
         for (int i = 0; i < 2; ++i) {
             const Vec3d c = sides[i].bb.center(), sz = sides[i].bb.size();
             parts.push_back({{"side", i == 0 ? "a" : "b"}, {"paths", sides[i].paths}, {"from", sides[i].from},
                              {"cx", c.x()}, {"cy", c.y()}, {"cz", c.z()}, {"sx", sz.x()}, {"sy", sz.y()}, {"sz", sz.z()},
                              {"triangles", sides[i].triangles}});
+            const std::string paint = prefix + (i == 0 ? "_a" : "_b") + ".orcapaint";
+            if (try_paint_pieces(whole.its, painted, place, sides[i].paths, sides[i].from, sides[i].box, back, paint)) {
+                written.push_back(paint);
+                parts.back()["paint"] = paint;
+            }
         }
         json answer = {{"ok", true}, {"parts", parts}};
         if (joints.dowel && !joints.at.empty()) {
@@ -4659,9 +4807,9 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 // or into the pieces of its surface that don't touch each other ("shells", the desktop's own its_split).
 // The pieces are written as STL files in the frame of the model as load_merged leaves it (no transform
 // baked in), so the app keeps the model's turn and size and works out from c where each piece stands.
-// Painting doesn't come along: it is stored by triangle of the whole.
-// Request: {path | paths[], object?, by:"parts"|"shells", out:"<path prefix>", most?: pieces allowed}
-// Answer: {pieces:[{path, from (which part of the model it came out of), c:[x,y,z], triangles}]}
+// What is painted goes into a paint file for each piece, or with `together` one for all of them as parts of a model.
+// Request: {path | paths[], object?, by:"parts"|"shells", together?, out:"<path prefix>", most?: pieces allowed}
+// Answer: {pieces:[{path, from (which part of the model it came out of), c:[x,y,z], triangles, paint?}], paint?}
 FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::vector<std::string> written;
@@ -4676,6 +4824,9 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
 
         struct Piece { indexed_triangle_set its; int from; };
         std::vector<Piece> found;
+        std::vector<indexed_triangle_set> whole;
+        std::vector<const ModelVolume*> painted;
+        std::vector<Transform3d> place;
         int part = 0;
         for (const ModelVolume* v : mo->volumes) {
             if (!v->is_model_part()) continue;
@@ -4685,6 +4836,9 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
             std::vector<indexed_triangle_set> its;
             if (shells) its = its_split(mesh.its);
             else its.push_back(mesh.its);
+            whole.push_back(mesh.its);
+            painted.push_back(v);
+            place.push_back(t);
             for (indexed_triangle_set& one : its) {
                 its_remove_degenerate_faces(one);
                 its_compactify_vertices(one);
@@ -4698,6 +4852,9 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
         if (found.size() > most)
             return out(env, json{{"ok", false}, {"kind", "many"}, {"count", found.size()}, {"error", "This model comes apart into " + std::to_string(found.size()) + " pieces, too many to handle one by one"}});
 
+        const bool together = req.value("together", false);
+        std::vector<int> from;
+        std::vector<BoundingBoxf3> box;
         json pieces = json::array();
         for (size_t i = 0; i < found.size(); ++i) {
             const std::string name = "p" + std::to_string(i + 1), path = prefix + "_" + name + ".stl";
@@ -4705,8 +4862,20 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
             written.push_back(path);
             const auto c = bounding_box(found[i].its).center();
             pieces.push_back({{"path", path}, {"from", found[i].from}, {"c", {c.x(), c.y(), c.z()}}, {"triangles", found[i].its.indices.size()}});
+            from.push_back(found[i].from);
+            box.push_back(TriangleMesh(found[i].its).bounding_box());
         }
-        return out(env, json{{"ok", true}, {"pieces", pieces}});
+        json answer = {{"ok", true}};
+        const std::vector<std::string> made = written;
+        for (size_t i = 0; i < (together ? 1 : made.size()); ++i) {
+            const std::string paint = (together ? prefix : prefix + "_p" + std::to_string(i + 1)) + ".orcapaint";
+            if (!(together ? try_paint_pieces(whole, painted, place, made, from, box, Matrix3d::Identity(), paint)
+                           : try_paint_pieces(whole, painted, place, {made[i]}, {from[i]}, {box[i]}, Matrix3d::Identity(), paint))) continue;
+            written.push_back(paint);
+            (together ? answer : pieces[i])["paint"] = paint;
+        }
+        answer["pieces"] = pieces;
+        return out(env, answer);
     } catch (const std::exception& e) {
         LOGE("splitMesh: %s", e.what());
         boost::system::error_code ec;

@@ -308,7 +308,28 @@ object Mat3 {
 data class LayerRecipe(val quality: Float = 0.5f, val smooth: Boolean = true, val radius: Int = 5, val keepMin: Boolean = false, val byHand: Boolean = false, val hand: FloatArray? = null) {
     /** For the pieces of a model, which a drawing from its foot to its top doesn't fit. */
     val ofPieces: LayerRecipe? get() = if (byHand) null else copy(hand = null)
+
+    /** For a piece that stood in the model as [span] says; null: turned another way, so that no height of the drawing means anything on it. */
+    fun of(span: Span?): LayerRecipe? {
+        val h = hand ?: return ofPieces
+        if (span == null || h.size < 4) return ofPieces
+        val z = FloatArray(h.size / 2) { h[it * 2] }; val v = FloatArray(h.size / 2) { h[it * 2 + 1] }
+        // a drawing is stretched when the model changes its height; it goes by the model's as it is now
+        val stretch = span.whole / z.last(); if (!stretch.isFinite() || stretch <= 0f) return ofPieces
+        for (i in z.indices) z[i] *= stretch
+        fun at(q: Float): Float {
+            val i = z.indexOfFirst { it >= q }
+            return if (i <= 0) v[if (i < 0) v.size - 1 else 0] else if (z[i] - z[i - 1] < 1e-4f) v[i] else v[i - 1] + (v[i] - v[i - 1]) * (q - z[i - 1]) / (z[i] - z[i - 1])
+        }
+        val part = ArrayList<Pair<Float, Float>>()
+        part.add(span.from to at(span.from + 1e-3f)); for (i in z.indices) if (z[i] > span.from + 1e-3f && z[i] < span.to - 1e-3f) part.add(z[i] to v[i]); part.add(span.to to at(span.to - 1e-3f))
+        val own = if (span.over) part.reversed().map { span.to - it.first to it.second } else part.map { it.first - span.from to it.second }
+        return copy(hand = FloatArray(own.size * 2) { if (it % 2 == 0) own[it / 2].first else own[it / 2].second })
+    }
 }
+
+/** Where a piece was in the height of its model, [whole] mm tall: between [from] and [to], and [over]: it is turned upside down now. */
+data class Span(val from: Float, val to: Float, val whole: Float, val over: Boolean = false)
 
 /** A printable part of a model: what its file calls it, and the filament number the file gives it (0 = none). */
 data class ModelPart(val name: String, val triangles: Int, val fileSlot: Int = 0)
@@ -587,7 +608,14 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
 }
 
 /** A stretch of a model's height, in mm up from the plate, that prints with [settings] of its own. */
-data class HeightRange(val from: Float, val to: Float, val settings: Map<String, String> = emptyMap())
+data class HeightRange(val from: Float, val to: Float, val settings: Map<String, String> = emptyMap()) {
+    /** What of it falls on a piece that was at [span] of the model, in heights of the piece. */
+    fun of(span: Span): HeightRange? {
+        val a = maxOf(from, span.from); val b = minOf(to, span.to)
+        // less than a layer is nothing to have settings for
+        return if (b - a < 0.05f) null else if (span.over) copy(from = span.to - b, to = span.to - a) else copy(from = a - span.from, to = b - span.from)
+    }
+}
 
 /**
  * An object placed on the plate. The mesh is centred on its bounding-box centre; the plate transform is

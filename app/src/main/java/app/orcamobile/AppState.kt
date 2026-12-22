@@ -29,6 +29,7 @@ import app.orcamobile.model.ModelExtra
 import app.orcamobile.model.ModelPart
 import app.orcamobile.model.NO_TRIANGLES
 import app.orcamobile.model.PlacedObject
+import app.orcamobile.model.Span
 import app.orcamobile.net.FilamentBox
 import app.orcamobile.ui.grams
 import app.orcamobile.net.HostConfig
@@ -251,6 +252,13 @@ data class CutPlan(val axis: Int, val pos: Float, val near: Boolean = false, val
 
     /** How far from the middle of the model [o] the plane is, square to it. */
     fun level(o: PlacedObject): Double { val p = pivot(o); return frame[6] * p[0] + frame[7] * p[1] + frame[8] * p[2] }
+
+    /** On which sides of the cut some of [shape], a shape on [o], is: the low one, the high one. [more]: how far each piece reaches into the other. */
+    fun sides(o: PlacedObject, shape: MadeShape, more: Float = 0f): Pair<Boolean, Boolean> {
+        val at = shape.place(o.xf); val half = shape.reach(o.xf)
+        val far = (0..2).sumOf { frame[6 + it] * at[it] } - level(o); val wide = (0..2).sumOf { abs(frame[6 + it]) * half[it] } + more
+        return (far < wide) to (far > -wide)
+    }
 
     /** Places on the cut face of the one mean something on that of the other. */
     fun faces(c: CutPlan) = axis == c.axis && tilt == c.tilt && turn == c.turn
@@ -2116,17 +2124,32 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val made = ArrayList<PlacedObject>()
             for (i in 0 until sides.length()) {
                 val p = sides.getJSONObject(i); val low = p.getString("side") == "a"
-                val files = p.getJSONArray("paths").strings().map { File(it) }
+                // the last file of a side is what was painted on it
+                val files = (p.getJSONArray("paths").strings() + listOfNotNull(p.optString("paint").ifEmpty { null })).map { File(it) }
                 if (if (low) !keepLow else !keepHigh) { files.forEach { it.delete() }; continue }
                 // every part of the model was cut on its own: each side keeps the parts it got a piece of, with their filaments
                 val from = p.getJSONArray("from").let { a -> List(a.length()) { a.getInt(it) } }
                 val m = withContext(engine) { loadModel(files) }
                 val name = if (keepLow && keepHigh) "${o.name} ${if (low) names.first else names.second}" else o.name
                 val parts = m.parts.mapIndexed { k, part -> part.copy(name = o.parts.getOrNull(from.getOrElse(k) { -1 })?.name ?: part.name) }
-                // The pieces keep the settings of the model and of its parts. Modifiers, cut-outs and height ranges
-                // have their place in the whole model, which neither piece is any more: those don't come along.
+                // The pieces keep the settings of the model and of its parts. What goes by height (layers drawn by hand, height
+                // ranges) comes along at the height it was, unless the piece is put down leaning another way than it stood.
+                // The shapes made in the app go with the pieces they reach into; text that is raised is there once, so not when it
+                // lies across the cut. What the model's own file has in it besides the parts is left behind.
+                val c = floatArrayOf(p.getDouble("cx").toFloat(), p.getDouble("cy").toFloat(), p.getDouble("cz").toFloat())
+                val extras = o.extras.mapNotNull { e ->
+                    val sh = e.shape ?: return@mapNotNull null
+                    val on = cut.sides(o, sh, if (e.kind == "part") 0f else joints?.plan?.depth ?: 0f)
+                    if (!(if (low) on.first else on.second) || e.kind == "part" && on.first && on.second) return@mapNotNull null
+                    val at = sh.place(o.xf)
+                    e.copy(shape = MadeShape(sh.form, Mat3.mulRaw(o.xf, sh.m), at[0] - c[0], at[1] - c[1], at[2] - c[2], sh.art))
+                }
+                val foot = p.getDouble("cz").toFloat() - p.getDouble("sz").toFloat() / 2 - o.rb[2]
+                val over = !low && cut.axis == 2 && flip
+                val span = if (!low && cut.axis == 2 && cut.tilt != 0f) null else Span(foot, foot + p.getDouble("sz").toFloat(), o.rb[5] - o.rb[2], over)
                 var n = PlacedObject(nextId++, name, files.map { it.absolutePath }, -1, m.mesh, o.x + p.getDouble("cx").toFloat(), o.y + p.getDouble("cy").toFloat(),
-                    filament = o.filament, layers = o.layers?.ofPieces, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
+                    filament = o.filament, layers = o.layers?.of(span), extras = extras, ranges = if (span == null) emptyList() else o.ranges.mapNotNull { it.of(span) }.sortedBy { it.from },
+                    paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
                     partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
                     settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) })
                 // the upper part of a level cut stands on its cut face as it is; one cut at an angle is turned to
@@ -2156,6 +2179,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
         } finally { busy = null }
     }
 
+    /** The heights of [o] a piece of it with [mesh] is at, whose middle is [middle] above that of the model. */
+    private fun span(o: PlacedObject, mesh: Mesh, middle: Float): Span {
+        val b = mesh.rotatedBounds(o.xf); val half = (b[5] - b[2]) / 2; val foot = middle - half - o.rb[2]
+        return Span(foot, foot + 2 * half, o.rb[5] - o.rb[2])
+    }
+
     /**
      * Takes the selected model apart, every piece staying where it is. [apart]: into models of their own, which are its
      * parts when it has several, else the pieces of it that don't touch each other. Otherwise those pieces become the
@@ -2170,7 +2199,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
             val byParts = apart && o.parts.size > 1
             val req = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick).put("by", if (byParts) "parts" else "shells")
-                .put("out", prefix).put("most", MAX_PIECES)
+                .put("together", !apart).put("out", prefix).put("most", MAX_PIECES)
             val r = withContext(engine) { JSONObject(OrcaCore.splitMesh(req.toString())) }
             if (!r.optBoolean("ok")) {
                 toast = when (r.optString("kind")) {
@@ -2181,7 +2210,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val pieces = r.getJSONArray("pieces").let { a -> List(a.length()) { a.getJSONObject(it) } }
-            files = pieces.map { File(it.getString("path")) }
+            fun paint(j: JSONObject) = listOfNotNull(j.optString("paint").ifEmpty { null }).map { File(it) }
+            val shapes = pieces.map { File(it.getString("path")) }
+            files = shapes + pieces.flatMap { paint(it) } + paint(r)
             val from = pieces.map { it.getInt("from") }
             if (!apart && pieces.size == o.parts.size) { files.forEach { it.delete() }; toast = "Its parts are in one piece each already"; return@launch }
             // several pieces of one part go by its name and a number
@@ -2192,12 +2223,16 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }
             if (apart) {
                 val made = pieces.mapIndexed { i, p ->
-                    val m = withContext(engine) { loadModel(listOf(files[i])) }
+                    val own = listOf(shapes[i]) + paint(p)
+                    val m = withContext(engine) { loadModel(own) }
                     val c = p.getJSONArray("c")
                     // where the middle of the piece stands on the plate with the model as it is turned and sized
                     val at = Mat3.apply(o.xf, c.getDouble(0).toFloat(), c.getDouble(1).toFloat(), c.getDouble(2).toFloat())
                     val slot = o.partSlot(from[i]).takeIf { it >= 0 } ?: o.filament
-                    PlacedObject(nextId++, name[i], listOf(files[i].absolutePath), -1, m.mesh, o.x + at[0], o.y + at[1], o.xf, filament = slot, layers = o.layers?.ofPieces,
+                    PlacedObject(nextId++, name[i], own.map { it.absolutePath }, -1, m.mesh, o.x + at[0], o.y + at[1], o.xf, filament = slot,
+                        // it stood this high in the model and is put down on the plate now
+                        layers = o.layers?.of(span(o, m.mesh, at[2])), ranges = span(o, m.mesh, at[2]).let { s -> o.ranges.mapNotNull { it.of(s) } },
+                        paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks,
                         parts = listOf(ModelPart(name[i], m.mesh.triangleCount)), settings = o.settings + o.settingsOf(from[i]))
                 }
                 objects.removeAll { it.id == o.id }
@@ -2211,11 +2246,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 selectedId = null; sheet = Sheet.None
                 toast = "${o.name} is ${made.size} models now" + if (moved > 0) ". Those that stood on or inside another are beside it." else ""
             } else {
-                val m = withContext(engine) { loadModel(files) }
+                val m = withContext(engine) { loadModel(shapes + paint(r)) }
                 // the middle of the model moves if a sliver at its edge was left out
                 val shift = Mat3.apply(o.xf, m.origin[0], m.origin[1], m.origin[2])
-                val n = o.copy(sources = files.map { it.absolutePath }, pick = -1, mesh = m.mesh, x = o.x + shift[0], y = o.y + shift[1], rb = m.mesh.rotatedBounds(o.xf),
-                    parts = m.parts.mapIndexed { i, p -> p.copy(name = name.getOrElse(i) { p.name }) }, partSlots = from.map { o.partSlot(it) }, paints = emptyList(), paintSlots = emptyList(), marks = 0,
+                val n = o.copy(sources = (shapes + paint(r)).map { it.absolutePath }, pick = -1, mesh = m.mesh, x = o.x + shift[0], y = o.y + shift[1], rb = m.mesh.rotatedBounds(o.xf),
+                    parts = m.parts.mapIndexed { i, p -> p.copy(name = name.getOrElse(i) { p.name }) }, partSlots = from.map { o.partSlot(it) }, paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks,
                     partSettings = from.map { o.settingsOf(it) }, extras = o.extras.filter { it.made }.map { it.copy(shape = it.shape!!.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) }, extraMesh = NO_TRIANGLES)
                 objects[objects.indexOfFirst { it.id == o.id }] = n
                 toast = "${o.name} has ${n.parts.size} parts now. Each can have a filament and settings of its own."
@@ -3258,7 +3293,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
             if (kind.isEmpty() && message == "Slicing cancelled") toast = message
             // a test that can't be made is a matter of its values: back to the page that has them
             else if (calib != null) { sliceProblem = SliceProblem(message, "failed", "Orca can't make this test"); calibPage = calib.test.id; sheet = Sheet.Calibration }
-            else sliceProblem = SliceProblem(message.substringBefore("If you still want to print, you can enable the option in Preferences").trim(), kind.ifEmpty { "failed" })
+            else sliceProblem = SliceProblem(message.substringBefore("If you still want to print, you can enable the option in Preferences").trim() +
+                // the pieces of a cut each keep their part of the layers drawn, so two of them rarely agree: say what helps
+                (if ("same variable layer height" in message) "\n\nPut these models on plates of their own, or switch the prime tower off (Process, Multi-material)." else ""), kind.ifEmpty { "failed" })
             return false
         }
         if (all == null) {

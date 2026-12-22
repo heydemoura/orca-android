@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.23.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.24.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -79,6 +79,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **Taking a model apart** (Cut, Take apart): into models of their own (its parts, or the pieces that don't touch each
   other) or into parts of the same model. Every piece stays where it was; one that stood on another is put beside it.
   Up to 60 pieces (`splitMesh`).
+* **Pieces keep what the model had**: what is painted on a model (colours, supports, seams, fuzzy skin) stays where it
+  was on the pieces of a cut and on a model taken apart (`paint_pieces`), and so do layer heights drawn by hand, height
+  ranges, and the shapes, text and drawings added in the app, each on the pieces it reaches into. The new cut face is unpainted.
 * **Slice all plates** (More): every plate that isn't sliced yet, one after the other, with what came of each on one
   list and all of them uploaded with one button (never started). A plate stays sliced until it or a setting changes.
   A plate with a model that doesn't fit the printer isn't sliced, as on the desktop.
@@ -119,7 +122,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   filament, where the two overlap), negative parts (cut out of the model), support blockers and enforcers, seam
   shapes. They are listed with what they do, each with a switch, a modifier's settings can be changed, and they
   show see-through on the plate while the model is selected. Copies keep all of it; the pieces of a cut keep the
-  settings. The desktop keeps this in its object list; here it is one sheet per model.
+  settings, the height ranges and the shapes made in the app. The desktop keeps this in its object list; here it is one sheet per model.
 * **Shapes made in the app** ("Add a shape" in that sheet): a box, a cylinder or a sphere added to a model as a
   modifier, a cut-out (negative part), a support blocker or a support enforcer. It starts in the middle of the
   model, square to the plate, and gets its form, size, place and turn in a low sheet with the model in view: the
@@ -341,12 +344,14 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 ## Not there yet
 
-* A cut drops what was painted and layer heights drawn by hand.
+* A cut leaves behind the modifiers, cut-outs and support shapes that came with a file, and raised text or drawings that
+  the cut goes through. The top piece of a cut at an angle stands another way than before, so it loses its height ranges
+  and drawn layers.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
   (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view.
 * Text and drawings: they stay flat, so on a round surface they don't follow the curve. The colours of an SVG are not
-  told apart, and text inside one has to be turned into paths first. A cut drops them. In a 3MF they travel as shapes:
+  told apart, and text inside one has to be turned into paths first. In a 3MF they travel as shapes:
   the words can't be changed after opening it.
 * From 3MF projects: layer heights edited by hand come with a model that is opened as one model; where several models
   are read as one they are named, not used. A project's own presets are
@@ -497,6 +502,11 @@ real FTP server that insists on one TLS session as the printers do, and a script
 a wrong access code, Developer Mode off, a changed certificate, a three-colour plate, another spool than the
 one proposed, the spool holder, starting a file again, every control, the camera, orders refused or not answered, and the notification at the end.
 **No real Bambu Lab printer has been tried**: if you have one, please say how it went.
+What the pieces of a cut keep was checked on the VM (0.24.0): cuts and splits of painted models through the app's own engine
+(turned, stretched, mirrored, with pegs and dovetails, of several parts, a ball of 357,000 triangles), the paint on the pieces compared
+with the whole: at most 0.27 % of the area differs and no new face is painted. In the app a block with two painted colours, drawn
+layer heights, a height range, a cut-out and a modifier was cut level, turned over, sideways and leaning; the level pieces and the
+turned-over ones were sliced: colours, walls and every layer height sit where they were on the whole block. None was printed.
 The painting tools were checked on the VM (0.22.0): 23 checks through the app's own engine against areas and heights worked
 out by hand (bands on turned, stretched, mirrored, scaled and many-part models and on a ball of 357,000 triangles, gaps, the
 flat brush, painting in a cavity), and a band painted in the app from 5 to 24 mm was sliced: the walls change filament at

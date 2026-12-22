@@ -104,7 +104,8 @@ object OrcaCore {
     /**
      * Cut a model with a plane square to an axis, or to the third row of `frame` (whose first two are the directions of the
      * cut face), part by part: {path | paths[], object?, xf[9], axis | frame[9], pos, out, joints?} ->
-     * {parts:[{side, paths[], from[], cx, cy, cz, sx, sy, sz}], dowel?, dowels?}. With joints ([cutJoints], with their
+     * {parts:[{side, paths[], from[], paint?, cx, cy, cz, sx, sy, sz}], dowel?, dowels?}. `paint` is the file with what was
+     * painted on the model, for the faces of that piece; there is none when nothing painted is on it. With joints ([cutJoints], with their
      * points) the pieces get connectors; `dowel` is the file of a separate one and `dowels` how many it takes.
      */
     external fun cutMesh(requestJson: String): String
@@ -116,9 +117,10 @@ object OrcaCore {
      */
     external fun cutJoints(requestJson: String): String
     /**
-     * Takes a model apart without moving anything: {path | paths[], object?, by: "parts" | "shells", out, most?} ->
-     * {ok, pieces:[{path, from, c:[x, y, z], triangles}]}, each piece a file in the model's own frame, `from` the part it came
-     * out of, `c` its middle there. {ok:false, kind: "whole" | "many"} when there is nothing to take apart, or too much.
+     * Takes a model apart without moving anything: {path | paths[], object?, by: "parts" | "shells", out, most?, together?} ->
+     * {ok, pieces:[{path, from, paint?, c:[x, y, z], triangles}], paint?}, each piece a file in the model's own frame, `from` the part it came
+     * out of, `c` its middle there. `paint` is the paint of each piece, or with `together` (the pieces stay one model) one file for all.
+     * {ok:false, kind: "whole" | "many"} when there is nothing to take apart, or too much.
      */
     external fun splitMesh(requestJson: String): String
     /**

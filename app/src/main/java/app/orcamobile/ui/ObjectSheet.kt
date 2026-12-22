@@ -364,19 +364,19 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     }
     if (!keepLow && !keepHigh) Hint("Keep at least one of the two parts.")
     else if (keepLow && keepHigh) Hint("The ${parts.first} part stays where it is; the ${parts.second} part is put down next to it" + (if (tilt != 0f && axis == 2 && !flip) ", standing on its cut face." else "."))
-    if (o.painted) Hint("A cut can't carry over what is painted on this model: the pieces come out unpainted and print with the filament of their part.")
-    // the settings of the model and of its parts go to both pieces; what has a place of its own in the model can't
+    if (o.painted) Hint("What is painted on this model stays on the pieces. The cut face itself is unpainted and prints with the filament of its part.")
+    // the settings of the model and of its parts go to both pieces, and what goes by height as long as they stand as they did
+    val leans = tilt != 0f && axis == 2 && keepHigh
     val drawn = o.layers?.byHand == true
-    if (o.extras.isNotEmpty() || o.ranges.isNotEmpty() || drawn) {
-        val lost = listOfNotNull(
-            if (o.extras.any { it.isModifier }) "modifiers" else null,
-            if (o.extras.any { !it.isModifier && it.shape?.art == null }) "cut-outs and support shapes" else null,
-            if (o.extras.any { it.shape?.art != null }) "text and drawings" else null,
-            if (o.ranges.isEmpty()) null else "height ranges",
-            if (drawn) "layer heights drawn by hand" else null,
-        )
-        Hint("The pieces keep this model's own settings, but not its " + (if (lost.size > 1) lost.dropLast(1).joinToString(", ") + " or " else "") + lost.last() + ".")
-    }
+    if (leans && (o.ranges.isNotEmpty() || drawn)) Hint("The top part will stand another way than it did, so it loses its " +
+        listOfNotNull(if (o.ranges.isEmpty()) null else "height ranges", if (drawn) "layer heights drawn by hand" else null).joinToString(" and ") + ".")
+    // shapes made here go with the pieces; those of the model's file can't be told from it
+    val lost = listOfNotNull(
+        if (o.extras.any { !it.made && it.isModifier }) "the modifiers of its file" else null,
+        if (o.extras.any { !it.made && !it.isModifier }) "the cut-outs and support shapes of its file" else null,
+        if (o.extras.any { e -> e.kind == "part" && e.shape?.let { cut.sides(o, it) } == (true to true) }) "the raised text or drawing the cut goes through" else null,
+    )
+    if (lost.isNotEmpty()) Hint("The pieces come without " + (if (lost.size > 1) lost.dropLast(1).joinToString(", ") + " and " else "") + lost.last() + ".")
 }
 
 /** The connectors of a cut: what they are, how big, how many. Where they go is shown on the model, and changed on a drawing of the cut face. */
@@ -532,7 +532,6 @@ private fun TakeApart(s: AppState, o: PlacedObject) {
         FilledTonalButton(onClick = { s.splitSelected(false) }, Modifier.weight(1f), contentPadding = PaddingValues(vertical = 12.dp, horizontal = 8.dp)) { Text("Into parts") }
     }
     Hint("Models can be moved and printed separately. Parts stay together as one model, each with a filament of its own if you like.")
-    if (o.painted) Hint("What is painted on this model doesn't come along.")
 }
 
 @Composable
