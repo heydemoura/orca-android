@@ -405,7 +405,7 @@ private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
                         val size = o.size()
                         val wide = minOf(size[(cut.axis + 1) % 3], size[(cut.axis + 2) % 3])
                         val deep = minOf(cut.pos, size[cut.axis] - cut.pos)
-                        if (single) (wide / 3).roundToInt().coerceIn(3, 40).let { JointPlan(k, it.toFloat(), minOf(it / 2, (deep / 3).roundToInt()).coerceIn(2, 15).toFloat(), guess = true) }
+                        if (single) (wide / 3).roundToInt().coerceIn(3, 40).let { JointPlan(k, it.toFloat(), minOf(it / 2, (deep / 3).roundToInt()).coerceIn(2, 15).toFloat(), count = 1, guess = true) }
                         else {
                             val least = if (k == JointKind.Snaps) 4 else 2
                             JointPlan(k, (wide / 5).roundToInt().coerceIn(least, 8).toFloat(), (deep / 3).roundToInt().coerceIn(least, 8).toFloat(), guess = true)
@@ -421,7 +421,7 @@ private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
         JointKind.Pegs -> "Pegs on one part go into holes in the other."
         JointKind.Dowels -> "Both parts get holes. The dowels are put on the plate as models of their own."
         JointKind.Snaps -> "Split pegs on one part bend together and click into holes in the other."
-        JointKind.Dovetail -> "A tongue on one part slides into a slot in the other, from the side."
+        JointKind.Dovetail -> if (plan.count > 1) "Tongues on one part slide into slots in the other, from the side." else "A tongue on one part slides into a slot in the other, from the side."
     },
         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
     val tail = plan.kind == JointKind.Dovetail
@@ -435,21 +435,25 @@ private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
     LabeledSlider("Gap", plan.gap, 0f..0.5f, "mm", step = 0.05f, format = { "%.2f".format(it) }) { set(plan.copy(gap = it.coerceIn(0f, 1f))) }
     val spots = s.jointSpots?.takeIf { it.of == o.id && it.cut.faces(cut) }
     val count = plan.own?.size ?: plan.count
+    if (tail) LabeledSlider("Taper", abs(plan.narrow), 0f..10f, "°", step = 0.5f, format = { "%.1f".format(it) }) { set(plan.copy(narrow = it.coerceIn(0f, 30f) * if (plan.narrow < 0f) -1 else 1)) }
     if (tail) Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("Which way it slides", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
         if (plan.shift != 0f) TextButton(onClick = { set(plan.copy(shift = 0f)) }) { Text("To the middle") }
-        OutlinedButton(onClick = { set(plan.copy(across = !plan.across, shift = 0f)) }) { Text("Turn") }
-    } else Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(if (count == 1) "1 connector" else "$count connectors", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        // four ways when it has a narrow end: every second quarter turn swaps the ends
+        OutlinedButton(onClick = { set(plan.copy(across = !plan.across, shift = 0f, narrow = if (plan.across && plan.narrow != 0f) -plan.narrow else plan.narrow)) }) { Text("Turn") }
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(if (tail) (if (count == 1) "1 dovetail" else "$count dovetails side by side") else if (count == 1) "1 connector" else "$count connectors", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
         if (plan.own != null) TextButton(onClick = { set(plan.copy(own = null, count = plan.own.size.coerceIn(1, 12))) }) { Text("Place for me") }
-        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count - 1)) }, enabled = count > 1) { Icon(Icons.Outlined.Remove, "One connector less") }
+        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count - 1)) }, enabled = count > 1) { Icon(Icons.Outlined.Remove, if (tail) "One dovetail less" else "One connector less") }
         Spacer(Modifier.width(8.dp))
-        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count + 1)) }, enabled = count < 12) { Icon(Icons.Filled.Add, "One connector more") }
+        FilledTonalIconButton(onClick = { set(plan.copy(own = null, count = count + 1)) }, enabled = count < 12) { Icon(Icons.Filled.Add, if (tail) "One dovetail more" else "One connector more") }
     }
     if (spots != null) CutFace(spots) { u, v, reach -> s.tapJoint(u, v, reach) }
     val bad = spots?.fits?.count { !it } ?: 0
     val warn = when {
         spots == null || spots.plan != plan || spots.cut != cut -> null
+        tail && bad > 0 && count > 1 -> "There isn't enough material for $count of them like this. Make them narrower or less deep, or take one away."
         tail && bad > 0 -> "There isn't enough material for this dovetail here. Make it narrower or less deep, turn it, or move it."
         bad > 0 -> (if (bad == 1) "The connector in red doesn't" else "The $bad connectors in red don't") + " fit there. Tap to take away, or make them smaller."
         plan.own == null && spots.at.isEmpty() -> "There is no room for connectors like this here. Make them smaller or less deep, or move the cut."
@@ -458,8 +462,9 @@ private fun Connectors(s: AppState, o: PlacedObject, cut: CutPlan) {
     }
     if (spots == null || spots.plan != plan || spots.cut != cut) Hint("Looking for solid places on the cut face…")
     else if (warn != null) Text(warn, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(vertical = 6.dp))
-    else Hint(if (tail) "Tap the cut face to move the dovetail there." else "Tap the cut face to add a connector, or a connector to take it away.")
+    else Hint(if (tail && plan.count > 1) "Tap the cut face to move the nearest dovetail there. The others go with it." else if (tail) "Tap the cut face to move the dovetail there." else "Tap the cut face to add a connector, or a connector to take it away.")
     if (plan.kind == JointKind.Snaps) Hint("Print a small test first: how firmly they hold depends on the material and on the gap.")
+    if (tail && plan.narrow != 0f) Hint("They slide together from the wide end and wedge tight when they meet edge to edge. A smaller gap holds sooner.")
     if (tail && cut.axis == 2) Hint("The slot prints best with its opening up: turn the top part over.")
     if ((plan.kind == JointKind.Pegs || plan.kind == JointKind.Snaps) && (cut.axis != 2 || cut.tilt != 0f)) Hint("These pegs stick out ${if (cut.tilt == 0f) "sideways" else "at an angle"}. Turn that part before printing, or use dowels.")
 }
@@ -488,7 +493,7 @@ private fun CutFace(spots: JointSpots, onTap: (Float, Float, Float) -> Unit) {
     fun scale(w: Float, height: Float, pad: Float) = minOf((w - 2 * pad) / (box[2] - box[0]), (height - 2 * pad) / (box[3] - box[1]))
     Canvas(
         Modifier.fillMaxWidth().height(200.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            .semantics { contentDescription = if (spots.plan.kind == JointKind.Dovetail) "The cut face with a dovetail" else "The cut face with ${spots.at.size} connectors" }
+            .semantics { contentDescription = if (spots.plan.kind == JointKind.Dovetail) (if (spots.at.size == 1) "The cut face with a dovetail" else "The cut face with ${spots.at.size} dovetails") else "The cut face with ${spots.at.size} connectors" }
             .pointerInput(box, swap) {
                 detectTapGestures { p ->
                     val k = scale(size.width.toFloat(), size.height.toFloat(), 12.dp.toPx())

@@ -50,11 +50,14 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.sqrt
+import kotlin.math.tan
 import kotlin.math.roundToInt
 
 data class PrinterModel(val vendor: String, val model: String, val name: String, val nozzles: List<String>, val presets: List<String>)
@@ -254,13 +257,14 @@ enum class JointShape(val label: String, val id: String, val sides: Int) { Round
 
 /**
  * The connectors asked for on a cut. [size] is their width across the flats, [depth] how far they go into a piece, [gap] the
- * room on every side of them. A dovetail is one, [size] wide at the cut face, [shift] mm from the middle of it; it runs along the
- * second direction of the face, or the first with [across]. [own]: where the person put them (u, v of the cut face), or null to have [count] placed.
+ * room on every side of them. Dovetails lie side by side, [size] wide at the cut face, [shift] mm from being in the middle of it; they
+ * run along the second direction of the face, or the first with [across], and get narrower on the way by [narrow] degrees on either
+ * side (less than 0: wider). [own]: where the person put them (u, v of the cut face), or null to have [count] placed.
  */
 data class JointPlan(
     val kind: JointKind, val size: Float, val depth: Float, val shape: JointShape = JointShape.Round, val taper: Boolean = false,
     val gap: Float = 0.15f, val count: Int = 2, val own: List<Pair<Float, Float>>? = null,
-    val across: Boolean = false, val shift: Float = 0f,
+    val across: Boolean = false, val shift: Float = 0f, val narrow: Float = 0f,
     /** Size and depth are the app's own first guess, which may be made smaller until there is room. */
     val guess: Boolean = false,
 )
@@ -277,7 +281,9 @@ class JointSpots(val of: Long, val cut: CutPlan, val plan: JointPlan, val at: Li
             val a = face.minOfOrNull { r -> (along until r.size step 2).minOf { r[it] } } ?: 0f
             val b = face.maxOfOrNull { r -> (along until r.size step 2).maxOf { r[it] } } ?: 0f
             val c = if (plan.across) at[i].second else at[i].first
-            return if (plan.across) floatArrayOf(a, c - flare, b, c - flare, b, c + flare, a, c + flare) else floatArrayOf(c - flare, a, c + flare, a, c + flare, b, c - flare, b)
+            val slope = tan(plan.narrow * PI.toFloat() / 180) * (b - a) / 2
+            val p = max(0f, flare + slope); val q = max(0f, flare - slope)
+            return if (plan.across) floatArrayOf(a, c - p, b, c - q, b, c + q, a, c + p) else floatArrayOf(c - p, a, c + p, a, c + q, b, c - q, b)
         }
         val n = if (plan.kind == JointKind.Snaps) 48 else plan.shape.sides
         val r = plan.size / 2 / cos(PI / n)
@@ -287,7 +293,13 @@ class JointSpots(val of: Long, val cut: CutPlan, val plan: JointPlan, val at: Li
 
 /** What can be painted on a model, in the engine's order. */
 enum class PaintKind(val label: String) { Colour("Colour"), Supports("Supports"), Seam("Seam"), Fuzzy("Fuzzy skin") }
-enum class PaintTool(val label: String) { Brush("Brush"), Fill("Fill") }
+enum class PaintTool(val label: String) { Brush("Brush"), Fill("Fill"), Height("Height") }
+
+/**
+ * A look inside a model: cut across the direction [nx], [ny], [nz] (towards who looks at it, on the plate), with
+ * the part of it nearer than [depth] away: 0 is where the model begins on that side, 1 where it ends.
+ */
+data class PaintSection(val nx: Float, val ny: Float, val nz: Float, val depth: Float)
 
 /** A model being painted, as the paint screen shows it. The paint itself is in the engine until it is saved. */
 class PaintSession(val objectId: Long, kind: PaintKind, colour: Int) {
@@ -301,8 +313,17 @@ class PaintSession(val objectId: Long, kind: PaintKind, colour: Int) {
     val mark: Int get() = marks[kind.ordinal]
     /** Brush radius in mm on the model. */
     var radius by mutableStateOf(2f)
+    /** The brush is a flat disc, which stays on what faces the finger, instead of a ball that goes round edges. */
+    var flat by mutableStateOf(false)
+    /** The height tool paints between these two heights above the plate, in mm. */
+    var from by mutableStateOf(0f)
+    var to by mutableStateOf(0f)
+    /** The model is cut open to paint inside it; null while it is whole. */
+    var section by mutableStateOf<PaintSection?>(null)
     /** How sharp an edge stops a fill, in degrees; 90 = none does. */
     var angle by mutableStateOf(30f)
+    /** How much of the screen the tools cover from below (0..1): the model is shown in what they leave. */
+    var cover by mutableStateOf(0.4f)
     /** One finger turns the view even when it lands on the model. */
     var moveView by mutableStateOf(false)
     var undo by mutableStateOf(0)
@@ -1649,6 +1670,20 @@ class AppState(app: Application) : AndroidViewModel(app) {
         return best ?: t
     }
 
+    /**
+     * Puts the tower where all of what Orca built of it fits: [box] is how far that reaches from the tower's position
+     * (min x, min y, max x, max y). False if there is no such place.
+     */
+    private fun towerMovedIn(box: JSONArray): Boolean {
+        val t = tower ?: return false
+        val b = FloatArray(4) { box.optDouble(it).toFloat() }
+        // a millimetre to spare: the next one may come out a hair different
+        val c = cleared(Tower(t.x + b[0] - 1f, t.y + b[1] - 1f, b[2] - b[0] + 2f, b[3] - b[1] + 2f, 0f, t.h))
+        if (!towerFits(c)) return false
+        tower = t.copy(x = c.x - b[0] + 1f, y = c.y - b[1] + 1f); saveTower()
+        return true
+    }
+
     private fun settleTower() {
         val t = tower ?: return
         val c = cleared(t)
@@ -1656,6 +1691,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     fun moveTower(dx: Float, dy: Float) { tower = tower?.let { it.copy(x = it.x + dx, y = it.y + dy) }; forgetResult(plateAt); dirtySinceSlice = true; resultPlate = null }
+
+    private fun towerJson() = tower?.let { JSONObject().put("x", it.x.toDouble()).put("y", it.y.toDouble()) }
 
     private fun saveTower() { tower?.let { prefs.edit().putString("tower", "${it.x},${it.y}").apply(); touchProject() } }
 
@@ -1686,8 +1723,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val brim = t.optDouble("brim", 0.0).toFloat().coerceAtLeast(0f); val h = t.optDouble("h", 0.0).toFloat()
             val old = tower
             if (old != null) {
-                // only the size follows the settings; the tower moves when it is dragged or something lands on it
-                tower = old.copy(w = w, d = d, brim = brim, h = h)
+                // only the size follows the settings; the tower moves when it is dragged, when something lands on it, or when
+                // it has grown (another colour, a taller model) past the edge of the plate or into a model
+                val grown = old.copy(w = w, d = d, brim = brim, h = h)
+                tower = if (grown != old) cleared(grown) else old
+                if (tower?.let { it.x != old.x || it.y != old.y } == true) saveTower()
             } else {
                 // first time: where it was last left, else the back-right corner; whichever it is, clear of the models
                 val saved = prefs.getString("tower", null)?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 2 }
@@ -1986,7 +2026,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     private fun jointJson(p: JointPlan, at: List<Pair<Float, Float>>?) = JSONObject().put("type", p.kind.id).put("shape", p.shape.id).put("taper", p.taper)
         .put("size", p.size.toDouble()).put("depth", p.depth.toDouble()).put("gap", p.gap.toDouble()).apply {
-            if (p.kind == JointKind.Dovetail) put("shift", p.shift.toDouble()).put("across", p.across)
+            if (p.kind == JointKind.Dovetail) put("shift", p.shift.toDouble()).put("across", p.across).put("count", p.count).put("narrow", p.narrow.toDouble())
             else if (at == null) put("count", p.count)
             else put("points", JSONArray().also { a -> at.forEach { a.put(JSONArray().put(it.first.toDouble()).put(it.second.toDouble())) } })
         }
@@ -2025,8 +2065,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val o = selected?.takeIf { it.id == spots.of } ?: return
         if (spots.plan != jointPlan || spots.cut != cutPlan) return   // still being worked out
         if (spots.plan.kind == JointKind.Dovetail) {
-            // the one there is goes where the finger is
-            val at = spots.at.firstOrNull() ?: return
+            // the nearest one goes where the finger is, and the others with it
+            val at = spots.at.minByOrNull { if (spots.plan.across) abs(v - it.second) else abs(u - it.first) } ?: return
             val by = if (spots.plan.across) v - at.second else u - at.first
             jointPlan = spots.plan.copy(shift = ((spots.plan.shift + by) * 10).roundToInt() / 10f, guess = false)
             return
@@ -2451,6 +2491,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private var lastPaintKind: PaintKind? = null
     /** The brush and the fill stay as they were set from one model to the next: brush radius (mm) and fill angle. */
     private var lastPaintTool = floatArrayOf(2f, 30f)
+    private var lastPaintFlat = false
 
     /** Opens the paint screen on a model, on [kind] or on the kind painted last. */
     fun startPaint(id: Long, kind: PaintKind? = null) = viewModelScope.launch {
@@ -2470,7 +2511,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
             // a colour to start with that shows: the first filament the model doesn't already print with
             val colour = (slots.indices.firstOrNull { it != o.filament } ?: 0) + 1
             val p = PaintSession(id, kind ?: lastPaintKind ?: if (slots.size > 1) PaintKind.Colour else PaintKind.Supports, colour)
-            p.radius = lastPaintTool[0]; p.angle = lastPaintTool[1]
+            p.radius = lastPaintTool[0]; p.angle = lastPaintTool[1]; p.flat = lastPaintFlat
+            // a band to start with in the middle of the model, thick enough to be seen and taken hold of
+            o.size()[2].let { h -> p.from = (h * 4f).roundToInt() / 10f; p.to = (h * 6f).roundToInt() / 10f; if (p.to <= p.from) { p.from = 0f; p.to = h } }
             sheet = Sheet.None; layFlatMode = false; artToPlace = null; cutPlan = null; towerSelected = false; selectedId = id
             paintBuffers = arrayOfNulls(2); paintFront = 0; paintQueue.clear()
             paintCamera = camera.save()
@@ -2484,7 +2527,36 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private fun paintOp(p: PaintSession, op: String) = JSONObject().put("op", op).put("kind", p.kind.ordinal)
         // filling a colour stops where another colour begins; the other kinds fill by the shape alone
         .put("tool", when { p.tool == PaintTool.Brush -> 0; p.kind == PaintKind.Colour -> 2; else -> 1 })
-        .put("state", p.mark).put("radius", p.radius.toDouble()).put("angle", p.angle.toDouble())
+        .put("state", p.mark).put("radius", p.radius.toDouble()).put("angle", p.angle.toDouble()).put("flat", p.flat)
+        .apply { objects.firstOrNull { it.id == p.objectId }?.let { o -> paintClip(o) }?.let { c -> put("clip", JSONArray(c.map { it.toDouble() })) } }
+
+    /** Where the model being painted is cut open, on the plate (as the viewer has it): nx, ny, nz, d. */
+    fun paintSection(o: PlacedObject): FloatArray? {
+        val c = paint?.section ?: return null
+        val f = o.footprint(); val top = o.size()[2]
+        var low = Float.MAX_VALUE; var high = -Float.MAX_VALUE
+        for (x in floatArrayOf(f[0], f[2])) for (y in floatArrayOf(f[1], f[3])) for (z in floatArrayOf(0f, top)) {
+            val at = c.nx * (x - bed.originX) + c.ny * (y - bed.originY) + c.nz * z
+            low = min(low, at); high = max(high, at)
+        }
+        return floatArrayOf(c.nx, c.ny, c.nz, high - c.depth * (high - low))
+    }
+
+    /** The same plane in the coordinates of the model's own mesh. */
+    fun paintClip(o: PlacedObject): FloatArray? {
+        val c = paintSection(o) ?: return null; val m = o.xf
+        return floatArrayOf(
+            m[0] * c[0] + m[3] * c[1] + m[6] * c[2], m[1] * c[0] + m[4] * c[1] + m[7] * c[2], m[2] * c[0] + m[5] * c[1] + m[8] * c[2],
+            c[3] - c[0] * (o.x - bed.originX) - c[1] * (o.y - bed.originY) - c[2] * o.lift)
+    }
+
+    /** Opens the model being painted across the way it is looked at now, or closes it again. */
+    fun paintLookInside(on: Boolean) {
+        val p = paint ?: return
+        if (!on) { p.section = null; return }
+        val el = Math.toRadians(camera.elevation.toDouble()); val az = Math.toRadians(camera.azimuth.toDouble())
+        p.section = PaintSection((cos(el) * sin(az)).toFloat(), (-cos(el) * cos(az)).toFloat(), sin(el).toFloat(), p.section?.depth ?: 0.5f)
+    }
 
     /** On the engine thread: one step of painting, with the result drawn into the buffer that isn't on screen. */
     private fun paintCall(op: JSONObject, rays: FloatArray?): Pair<JSONObject, LiveMesh?> {
@@ -2524,6 +2596,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 // going back a step can land in another kind of paint: the screen follows it there
                 if (next.op.optString("op").let { it == "undo" || it == "redo" }) PaintKind.entries.getOrNull(r.optInt("kind", -1))?.let { p.kind = it }
                 if (mesh != null) { p.mesh = mesh; p.frame++ }
+                if (r.has("gaps")) toast = when (val n = r.optInt("gaps")) { 0 -> "There are no gaps that small"; 1 -> "One gap filled"; else -> "$n gaps filled" }
             }
         }
     }
@@ -2539,6 +2612,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** Every face that hangs over at less than [angle] degrees from level gets what the brush leaves. */
     fun paintOverhangs(angle: Float) { val p = paint ?: return; paintSend(PaintBatch(paintOp(p, "overhangs").put("angle", angle.toDouble()), null, false, true)) }
+
+    /** Everything between the two heights of the height tool gets what the brush leaves. */
+    fun paintBand() { val p = paint ?: return; paintSend(PaintBatch(paintOp(p, "height").put("from", p.from.toDouble()).put("to", p.to.toDouble()), null, false, true)) }
+
+    /** Areas smaller than [area] mm² take the colour of what is around them. */
+    fun paintGaps(area: Float) { val p = paint ?: return; paintSend(PaintBatch(paintOp(p, "gaps").put("area", area.toDouble()), null, false, true)) }
 
     fun setPaintKind(kind: PaintKind) {
         val p = paint ?: return
@@ -2564,7 +2643,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private suspend fun leavePaint(p: PaintSession, save: Boolean) {
         paintJob?.join()
         val o = objects.firstOrNull { it.id == p.objectId }
-        lastPaintKind = p.kind; lastPaintTool = floatArrayOf(p.radius, p.angle)
+        lastPaintKind = p.kind; lastPaintTool = floatArrayOf(p.radius, p.angle); lastPaintFlat = p.flat
         if (save && p.changed && o != null) {
             busy = "Saving what you painted"
             try {
@@ -3045,7 +3124,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val first = objects.first()
         val base = plain(first.name) ?: first.sources.firstOrNull()?.let { plain(File(it).nameWithoutExtension.substringAfter('_')) } ?: "plate"
         val req = configJson().put("mixTemps", mixTemps).put("objects", JSONArray().apply { for (o in objects) put(objectJson(o)) })
-        tower?.let { req.put("tower", JSONObject().put("x", it.x.toDouble()).put("y", it.y.toDouble())) }
+        towerJson()?.let { req.put("tower", it) }
         // with several plates the file says which one it is: two plates may well start with the same model
         val which = if (plates.size > 1) "_plate_${plateAt + 1}" else ""
         return runSlice(req, if (objects.size == 1) "$base$which.gcode" else "${base}_and_${objects.size - 1}_more$which.gcode", null)
@@ -3117,7 +3196,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * plates are sliced it is one of several: it is noted down, and what goes wrong with it too, and nothing is opened.
      * Returns whether there is a G-code file now.
      */
-    private suspend fun runSlice(req: JSONObject, name: String, calib: CalibJob?): Boolean {
+    private suspend fun runSlice(req: JSONObject, name: String, calib: CalibJob?, again: Boolean = false): Boolean {
         slicing = true; sliceProgress = 0; sliceMessage = "Preparing"
         sliceStopping = false; sliceStoppable = true
         // The G-code is made beside the one in use and takes its place once it is whole: a slice that fails or is
@@ -3150,6 +3229,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
             fresh.deleteRecursively()
             val message = res.optString("error", "Slicing failed")
             val kind = res.optString("kind")
+            if (kind == "tower" && calib == null && !again && !sliceStopping && res.optJSONArray("box")?.let { towerMovedIn(it) } == true) {
+                toast = "The prime tower came out bigger than planned, so it was moved further in"
+                return runSlice(req.put("tower", towerJson()), name, null, again = true)
+            }
             if (all != null) {
                 if (!stopAll && plateId != null) refusals[plateId] = message.substringBefore("If you still want to print, you can enable the option in Preferences").trim()
                 return false

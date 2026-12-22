@@ -28,6 +28,8 @@ import java.util.WeakHashMap
 import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 private val vertexCache = WeakHashMap<Mesh, FloatArray>()
@@ -80,6 +82,9 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
     val paintMesh = paint?.mesh
     val paintKind = paint?.kind
     val paintFrame = paint?.frame
+    val paintSection = paint?.section
+    val paintCover = ((paint?.cover ?: 0f) - 0.12f).coerceIn(0f, 0.42f)
+    val paintBand = paint?.takeIf { it.tool == PaintTool.Height }?.let { floatArrayOf(it.from, it.to, it.mark.toFloat()) }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
@@ -97,10 +102,22 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 onPaintStart = { x, y ->
                     val p = s.paint; val o = paintObject(s)
                     if (p == null || o == null || p.moveView || renderer.showToolpaths) false
-                    else localRay(s, renderer, o, x, y)?.let { r -> o.mesh.raycast(r[0], r[1], r[2], r[3], r[4], r[5]) != null } ?: false
+                    else localRay(s, renderer, o, x, y)?.let { r -> o.mesh.raycast(r[0], r[1], r[2], r[3], r[4], r[5], s.paintClip(o)) != null } ?: false
                 }
+                var bandHeight = 0f
                 onPaintPoint = { x, y, first ->
                     val p = s.paint; val o = paintObject(s)
+                    if (p != null && o != null && p.tool == PaintTool.Height) {
+                        // the band stands on the finger and goes with it, as high as it is
+                        if (first) bandHeight = p.to - p.from
+                        localRay(s, renderer, o, x, y)?.let { r ->
+                            o.mesh.raycast(r[0], r[1], r[2], r[3], r[4], r[5], s.paintClip(o))?.let { hit ->
+                                val m = o.xf; val top = o.size()[2]
+                                val z = m[6] * (r[0] + hit[0] * r[3]) + m[7] * (r[1] + hit[0] * r[4]) + m[8] * (r[2] + hit[0] * r[5]) + o.lift
+                                p.from = ((z * 10f).roundToInt() / 10f).coerceIn(0f, max(0f, top - 0.1f)); p.to = min(top, p.from + bandHeight)
+                            }
+                        }
+                    }
                     if (p != null && o != null && p.tool == PaintTool.Brush) {
                         val rays = ArrayList<Float>()
                         val n = if (first) 1 else ceil(hypot(x - strokeX, y - strokeY) / strokeStep).toInt().coerceIn(1, 400)
@@ -118,7 +135,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     if (p != null && o != null) {
                         if (p.tool == PaintTool.Brush) s.paintStroke(FloatArray(0), true)
                         // a fill is a tap on the area; a finger that slid away meant something else
-                        else if (tap) localRay(s, renderer, o, strokeX, strokeY)?.let { s.paintFill(it) }
+                        else if (p.tool == PaintTool.Fill && tap) localRay(s, renderer, o, strokeX, strokeY)?.let { s.paintFill(it) }
                     }
                 }
                 onResetView = {
@@ -159,7 +176,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             renderer.originX = bed.originX; renderer.originY = bed.originY
             renderer.showToolpaths = preview
             // what covers the bottom of the view: the tool sheet on the plate, the result panel in the preview
-            renderer.centerShift = if (preview) (if (multiUse) 0.26f else 0.14f) else if (paint != null) 0.28f else if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) 0.41f else 0f
+            renderer.centerShift = if (preview) (if (multiUse) 0.26f else 0.14f) else if (paint != null) paintCover else if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) 0.41f else 0f
             v.screenPan = paint != null
             // while a shape of the selected model, or the connectors of a cut, are sized and placed the camera closes in on the model, and steps back after
             s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { (s.sheet == Sheet.Shape || placing || cut != null && (jointsOn || cut.near)) && !preview }?.let { worldBox(it, bed) })
@@ -169,6 +186,13 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             renderer.scrubbing = scrubbing
             // while a model is painted it is alone on the plate, in the colours of what is being painted
             val painted = if (paint != null) objs.firstOrNull { it.id == paint.objectId } else null
+            renderer.section = if (paintSection != null && painted != null) s.paintSection(painted) else null
+            renderer.band = if (paintBand != null && paintKind != null) {
+                val pal = paintPalette(paintKind, colors, dark); val m = paintBand[2].toInt()
+                // what gets rubbed out is striped in a grey of its own, bare plastic being no colour to show it in
+                val c = if (m == 0) floatArrayOf(0.35f, 0.37f, 0.40f) else pal.copyOfRange(m * 3, m * 3 + 3)
+                floatArrayOf(paintBand[0], paintBand[1], c[0], c[1], c[2])
+            } else null
             if (paint != null) {
                 renderer.objects = listOfNotNull(painted?.let { o ->
                     val inv = Mat3.inverse(o.xf)

@@ -111,9 +111,10 @@ class Mesh(val triangles: FloatArray, val runs: IntArray = intArrayOf(0, 0, tria
     /**
      * Nearest intersection of the ray origin→origin+dir (mesh-local coordinates) with the mesh.
      * Returns [t, nx, ny, nz, triangle] (unit face normal, number of the triangle hit) or null.
-     * Möller–Trumbore over every triangle.
+     * Möller–Trumbore over every triangle. With [clip] (nx, ny, nz, d) the mesh is cut open: points with n·p > d are
+     * away, and a ray that meets a face from behind has landed on the solid cut, which is no hit.
      */
-    fun raycast(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float): FloatArray? {
+    fun raycast(ox: Float, oy: Float, oz: Float, dx: Float, dy: Float, dz: Float, clip: FloatArray? = null): FloatArray? {
         val t = triangles
         var best = Float.MAX_VALUE
         var bi = -1
@@ -133,7 +134,7 @@ class Mesh(val triangles: FloatArray, val runs: IntArray = intArrayOf(0, 0, tria
                     val v = (dx * qx + dy * qy + dz * qz) * inv
                     if (v >= 0f && u + v <= 1f) {
                         val d = (e2x * qx + e2y * qy + e2z * qz) * inv
-                        if (d > 1e-5f && d < best) { best = d; bi = i }
+                        if (d > 1e-5f && d < best && (clip == null || clip[0] * (ox + d * dx) + clip[1] * (oy + d * dy) + clip[2] * (oz + d * dz) <= clip[3])) { best = d; bi = i }
                     }
                 }
             }
@@ -145,6 +146,7 @@ class Mesh(val triangles: FloatArray, val runs: IntArray = intArrayOf(0, 0, tria
         var nx = e1y * e2z - e1z * e2y; var ny = e1z * e2x - e1x * e2z; var nz = e1x * e2y - e1y * e2x
         val l = sqrt(nx * nx + ny * ny + nz * nz).let { if (it == 0f) 1f else it }
         nx /= l; ny /= l; nz /= l
+        if (clip != null && nx * dx + ny * dy + nz * dz > 0f) return null
         return floatArrayOf(best, nx, ny, nz, (bi / 9).toFloat())
     }
 

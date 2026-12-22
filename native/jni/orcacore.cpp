@@ -1145,16 +1145,84 @@ public:
     // limit, which the desktop sets to 0.05 mm whenever the brush changes size. A phone draws and
     // slices the result too, and a finger is nowhere near that exact, so the limit here is coarser.
     // Telling the selector it has already seen this brush size keeps it from going back to its own.
-    void brush_detail(float radius_sqr)
+    // `radius_sqr` is the cursor's own, `finest` the limit in mm, `unit` how long a millimetre of the
+    // plate is where the selector measures (see plate_unit).
+    void detail(float radius_sqr, float finest, float unit)
     {
         m_old_cursor_radius_sqr = radius_sqr;
-        set_edge_limit(std::clamp(std::sqrt(radius_sqr) / 8.f, 0.1f, 0.25f));
+        set_edge_limit(finest * unit);
+    }
+
+    // Orca's gap fill: areas of one colour smaller than `max_area` mm2 take the colour of what is around
+    // them, here the neighbour they share the longest border with. An area whose neighbours are all as
+    // small as itself waits for the next round. Says how many areas changed.
+    int fill_gaps(const Transform3f& trafo, double max_area)
+    {
+        int filled = 0;
+        for (int round = 0; round < 8; ++round) {
+            const auto [neighbors, propagated] = precompute_all_neighbors();
+            struct Patch { std::vector<int> facets; double area = 0.; std::map<int, double> border; };
+            std::vector<Patch> patches;
+            std::vector<int>   patch_of(m_triangles.size(), -1);
+            for (size_t start = 0; start < m_triangles.size(); ++start) {
+                if (patch_of[start] >= 0 || !m_triangles[start].valid() || m_triangles[start].is_split()) continue;
+                const int id = int(patches.size());
+                patches.emplace_back();
+                Patch& patch = patches.back();
+                const EnforcerBlockerType state = m_triangles[start].get_state();
+                patch_of[start] = id;
+                patch.facets.push_back(int(start));
+                for (size_t at = 0; at < patch.facets.size(); ++at) {
+                    const int f = patch.facets[at];
+                    const std::array<int, 3> v = m_triangles[f].verts_idxs;
+                    const Vec3f p[3] = {trafo * m_vertices[v[0]].v, trafo * m_vertices[v[1]].v, trafo * m_vertices[v[2]].v};
+                    patch.area += 0.5 * double((p[1] - p[0]).cross(p[2] - p[0]).norm());
+                    for (int side = 0; side < 3; ++side) {
+                        std::vector<int> touching;
+                        append_touching_subtriangles(neighbors[f](side), v[(side + 1) % 3], v[side], touching);
+                        // a neighbour that is cut less finely lies along more than this side
+                        if (touching.empty() && propagated[f](side) >= 0 && !m_triangles[propagated[f](side)].is_split())
+                            touching.push_back(propagated[f](side));
+                        const double shared = double((p[(side + 1) % 3] - p[side]).norm()) / double(std::max<size_t>(1, touching.size()));
+                        for (int other : touching) {
+                            if (m_triangles[other].get_state() != state) patch.border[other] += shared;
+                            else if (patch_of[other] < 0) { patch_of[other] = id; patch.facets.push_back(other); }
+                        }
+                    }
+                }
+            }
+            std::vector<std::pair<int, EnforcerBlockerType>> change;
+            for (size_t i = 0; i < patches.size(); ++i) {
+                if (patches[i].area >= max_area) continue;
+                std::map<int, double> by_state;
+                for (const auto& [facet, length] : patches[i].border)
+                    if (patches[patch_of[facet]].area >= max_area) by_state[int(m_triangles[facet].get_state())] += length;
+                if (by_state.empty()) continue;
+                const auto most = std::max_element(by_state.begin(), by_state.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+                change.emplace_back(int(i), EnforcerBlockerType(most->first));
+            }
+            if (change.empty()) break;
+            for (const auto& [i, state] : change) for (int f : patches[i].facets) m_triangles[f].set_state(state);
+            filled += int(change.size());
+        }
+        // nothing is selected, so this only joins again what no longer needs to be split
+        if (filled > 0) { seed_fill_unselect_all_triangles(); seed_fill_apply_on_triangles(EnforcerBlockerType::NONE); }
+        return filled;
     }
 };
+
+// Orca measures and cuts triangles in the part's own coordinates, unless it is stretched unevenly: then
+// on the plate. How long one millimetre of the plate is there.
+float plate_unit(const Transform3d& trafo)
+{
+    const Vec3d sf = Geometry::Transformation(trafo).get_scaling_factor();
+    return is_approx(sf(0), sf(1)) && is_approx(sf(1), sf(2)) ? float(1. / sf(0)) : 1.f;
+}
 
 // The brush radius the way a cursor keeps it (TriangleSelector::Cursor's constructor).
 float cursor_radius_sqr(const Transform3d& trafo, float radius_world)
 {
+    // written the way the cursor does it: the selector compares the two for being the same number
     const Vec3d sf = Geometry::Transformation(trafo).get_scaling_factor();
     if (is_approx(sf(0), sf(1)) && is_approx(sf(1), sf(2))) return float(Slic3r::sqr(radius_world / sf(0)));
     return Slic3r::sqr(radius_world);
@@ -1170,6 +1238,7 @@ struct PaintPart {
     std::unique_ptr<PaintSelector> selector;                            // of the kind being painted
     int                            slot = 1;                            // the filament it prints with where no colour is painted
     bool                           touched = false;                     // by the stroke in progress
+    TriangleSelector::ClippingPlane clip;                               // the model is looked into: what is beyond this is cut away
 };
 
 // A point of the surface under the finger, in the coordinates of the part it is on.
@@ -1195,6 +1264,7 @@ struct PaintSession {
     int                    steps = 0;       // strokes in effect; 0 = the model is as it was opened
     PaintHit               last, ahead;     // of the stroke in progress: the last point painted, and one too close to it to paint yet
     bool                   has_ahead = false;
+    bool                   flat = false;    // the brush is a disc seen from the finger, not a ball
 };
 
 std::mutex                    g_paint_mutex;
@@ -1244,6 +1314,7 @@ void paint_show(PaintSession& s, int kind)
 PaintHit paint_cast(const PaintSession& s, const Vec3d& origin, const Vec3d& towards)
 {
     PaintHit best;
+    bool     inside = false;    // the ray meets the model from within: at the cut it is solid there
     if (towards.squaredNorm() < 1e-18) return best;
     const Vec3d dir = towards.normalized();
     double nearest = std::numeric_limits<double>::max();
@@ -1252,27 +1323,38 @@ PaintHit paint_cast(const PaintSession& s, const Vec3d& origin, const Vec3d& tow
         const Vec3d o = p.to_part * origin, d = (p.to_part.linear() * dir).normalized();
         const indexed_triangle_set& its = p.volume->mesh().its;
         igl::Hit<float> hit;
-        if (!AABBTreeIndirect::intersect_ray_first_hit(its.vertices, its.indices, p.tree, o, d, hit)) continue;
+        if (!p.clip.is_active()) {
+            if (!AABBTreeIndirect::intersect_ray_first_hit(its.vertices, its.indices, p.tree, o, d, hit)) continue;
+        } else {
+            std::vector<igl::Hit<float>> hits;
+            AABBTreeIndirect::intersect_ray_all_hits(its.vertices, its.indices, p.tree, o, d, hits);
+            const auto first = std::find_if(hits.begin(), hits.end(), [&](const igl::Hit<float>& h) {
+                return h.t >= 0.f && !p.clip.is_mesh_point_clipped((o + d * double(h.t)).cast<float>()); });
+            if (first == hits.end()) continue;
+            hit = *first;
+        }
         const Vec3d at = o + d * double(hit.t);
         // how far along the ray, measured where all the parts share one frame
         const double along = (p.place.cast<double>() * at - origin).dot(dir);
         if (along >= nearest) continue;
         nearest = along;
         best.part = int(i); best.facet = hit.id; best.at = at.cast<float>(); best.eye = o.cast<float>();
+        inside = p.clip.is_active() && its_face_normal(its, its.indices[hit.id]).cast<double>().dot(d) > 0.;
     }
-    return best;
+    return inside ? PaintHit() : best;
 }
 
 // One mark of the brush: a ball at `to`, or the sausage from `from` to `to` when both are on one part.
+// The flat brush is the same seen from the finger: a disc that goes straight through.
 void paint_mark(PaintSession& s, const PaintHit& from, const PaintHit& to, EnforcerBlockerType state, float radius)
 {
     PaintPart& p = s.parts[to.part];
-    const TriangleSelector::ClippingPlane no_clip;
+    const auto shape = s.flat ? TriangleSelector::CursorType::CIRCLE : TriangleSelector::CursorType::SPHERE;
     const bool joined = from.part == to.part && (from.at - to.at).squaredNorm() > 1e-10f;
     std::unique_ptr<TriangleSelector::Cursor> cursor = joined
-        ? TriangleSelector::DoublePointCursor::cursor_factory(from.at, to.at, to.eye, radius, TriangleSelector::CursorType::SPHERE, p.trafo, no_clip)
-        : TriangleSelector::SinglePointCursor::cursor_factory(to.at, to.eye, radius, TriangleSelector::CursorType::SPHERE, p.trafo, no_clip);
-    p.selector->brush_detail(cursor_radius_sqr(p.trafo, radius));
+        ? TriangleSelector::DoublePointCursor::cursor_factory(from.at, to.at, to.eye, radius, shape, p.trafo, p.clip)
+        : TriangleSelector::SinglePointCursor::cursor_factory(to.at, to.eye, radius, shape, p.trafo, p.clip);
+    p.selector->detail(cursor_radius_sqr(p.trafo, radius), std::clamp(radius / 8.f, 0.1f, 0.25f), plate_unit(p.trafo));
     p.selector->select_patch(joined ? from.facet : to.facet, std::move(cursor), state, p.turn, true);
     p.touched = true;
 }
@@ -1319,10 +1401,9 @@ void paint_fill(PaintSession& s, const std::vector<float>& rays, int tool, Enfor
         const PaintHit hit = paint_cast(s, Vec3d(rays[i], rays[i + 1], rays[i + 2]), Vec3d(rays[i + 3], rays[i + 4], rays[i + 5]));
         if (hit.part < 0) continue;
         PaintPart& p = s.parts[hit.part];
-        const TriangleSelector::ClippingPlane no_clip;
         // 90 degrees and up: no edge stops the fill
-        if (tool == ptBucketFill) p.selector->bucket_fill_select_triangles(hit.at, hit.facet, no_clip, angle >= 89.5f ? -1.f : angle, true, true);
-        else p.selector->seed_fill_select_triangles(hit.at, hit.facet, p.turn, no_clip, std::min(angle, 90.f), 0.f, Vec3f::UnitZ(), true);
+        if (tool == ptBucketFill) p.selector->bucket_fill_select_triangles(hit.at, hit.facet, p.clip, angle >= 89.5f ? -1.f : angle, true, true);
+        else p.selector->seed_fill_select_triangles(hit.at, hit.facet, p.turn, p.clip, std::min(angle, 90.f), 0.f, Vec3f::UnitZ(), true);
         p.selector->seed_fill_apply_on_triangles(state);
         p.touched = true;
         return;
@@ -1346,6 +1427,23 @@ void paint_overhangs(PaintSession& s, EnforcerBlockerType state, float angle)
             p.selector->set_facet(int(i), state);
             p.touched = true;
         }
+    }
+}
+
+// Everything between two heights above the plate, all the way round and on every part.
+void paint_height(PaintSession& s, EnforcerBlockerType state, float from, float to)
+{
+    if (to < from) std::swap(from, to);
+    // a phone draws and slices every triangle along the two edges: big models get them a little coarser
+    double around = 0.;
+    for (const PaintPart& p : s.parts) around = std::max(around, p.volume->mesh().transformed_bounding_box(p.trafo).size().norm());
+    const float finest = std::clamp(float(around) / 1000.f, 0.1f, 0.25f);
+    for (PaintPart& p : s.parts) {
+        const BoundingBoxf3 box = p.volume->mesh().transformed_bounding_box(p.trafo);
+        if (box.max.z() < from || box.min.z() > to) continue;
+        p.selector->detail(cursor_radius_sqr(p.trafo, 1.f), finest, plate_unit(p.trafo));
+        p.selector->select_patch(0, TriangleSelector::SinglePointCursor::cursor_factory(from, Vec3f(0.f, 0.f, 1.f), to - from, p.trafo, p.clip), state, p.turn, true);
+        p.touched = true;
     }
 }
 
@@ -3133,7 +3231,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
     std::lock_guard<std::mutex> lk(g_mutex);
     JniProgress progress{env->NewGlobalRef(listener), nullptr};
     progress.method = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(ILjava/lang/String;)V");
-    json result;
+    json result, tower_box;
     try {
         json req = json::parse(jstr(env, jreq));
         // A calibration test in place of the plate: its settings go into the request first.
@@ -3221,6 +3319,17 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
             while (std::getline(lines, line))
                 if (!line.empty() && said.insert(line).second) detail += (detail.empty() ? "" : "\n") + line;
             throw Slic3r::RuntimeError(detail.empty() ? std::string("The plate can't be sliced with these settings") : detail);
+        } catch (const SlicingError& e) {
+            // The prime tower was planned by an estimate, and what was built reaches past the edge of the plate. How far
+            // it goes on each side of its position is known now, so the app can put it where it fits.
+            const auto& mesh = print.wipe_tower_data().wipe_tower_mesh_data;
+            if (mesh && std::string(e.what()).find("Prime tower is partially outside") != std::string::npos) {
+                Polygon foot = mesh->bottom;
+                foot.rotate(Geometry::deg2rad(print.config().wipe_tower_rotation_angle.value));
+                const BoundingBox bb = get_extents(foot);
+                tower_box = {unscaled(bb.min.x()), unscaled(bb.min.y()), unscaled(bb.max.x()), unscaled(bb.max.y())};
+            }
+            throw;
         }
         g_print = nullptr;
 
@@ -3269,6 +3378,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
         g_print = nullptr;
         LOGE("slice: %s", e.what());
         result = err(e.what());
+        if (!tower_box.is_null()) { result["kind"] = "tower"; result["box"] = tower_box; }
     }
     env->DeleteGlobalRef(progress.listener);
     // The print and its G-code records are gone by here. The allocator would keep their pages for a
@@ -4061,18 +4171,27 @@ static CutParts cut_parts(const ModelObject* mo, const Matrix3d& m, float z)
 // ---------------------------------------------------------------- dovetail
 //
 // A tongue along the whole cut face of the piece below, wider at its top than at the face, and a slot for it in the other
-// one: they slide together from the side. Each piece is the part with one long solid taken off, by CGAL's exact booleans.
+// one: they slide together from the side. There can be several side by side, and they can narrow along their way: then the
+// pieces wedge tight at the end of it. Each piece is the part with one long solid taken off, by CGAL's exact booleans.
 
 struct Dovetail {
     static constexpr double FLAPS = PI / 3;   // the desktop's own first value
     double width = 10, depth = 5, gap = 0.15, shift = 0;   // width at the face; shift of its middle from that of the face
     bool across = false;                                   // runs along u instead of v
+    int count = 1;                                         // side by side, `pitch` from middle to middle
+    double pitch = 0;
+    double narrow = 0;                                     // how much either side comes in for each mm of the way; < 0: goes out
     Vec2d mid = Vec2d::Zero();                             // of the cut face
 
-    double tongue(double h) const { return width / 2 + h / std::tan(FLAPS); }        // half as wide, h from the face
-    double slot(double h) const { return tongue(h) + gap / std::sin(FLAPS); }
+    // half as wide, h from the face and at t (u or v) of the way; the width asked for is the one half way
+    double tongue(double h, double t) const { return width / 2 + h / std::tan(FLAPS) - narrow * (t - (across ? mid.x() : mid.y())); }
+    // the wall leans two ways, and the gap is square to it
+    double room() const { const double flap = 1 / std::tan(FLAPS); return gap * std::sqrt(1 + flap * flap + narrow * narrow); }
+    double slot(double h, double t) const { return tongue(h, t) + room(); }
+    double tongue(double h) const { return tongue(h, across ? mid.x() : mid.y()); }
+    double slot(double h) const { return tongue(h) + room(); }
     double slot_depth() const { return depth + gap; }
-    Vec2d centre() const { return mid + (across ? Vec2d(0, shift) : Vec2d(shift, 0)); }
+    Vec2d centre(int k) const { const double off = shift + (k - (count - 1) / 2.) * pitch; return mid + (across ? Vec2d(0, off) : Vec2d(off, 0)); }
 };
 
 static bool is_dovetail(const json& req)
@@ -4092,11 +4211,15 @@ static Dovetail read_dovetail(const json& j, const CutParts& m)
     BoundingBox bb;
     for (auto* side : {&m.below, &m.above}) for (const ExPolygons& e : *side) if (!e.empty()) bb.merge(get_extents(e));
     if (bb.defined) d.mid = unscaled(bb.center());
+    d.count = std::clamp(j.value("count", 1), 1, 12);
+    const Vec2d face = bb.defined ? Vec2d(unscaled(bb.size())) : Vec2d(0, 0);
+    d.pitch = (d.across ? face.y() : face.x()) / d.count;
+    d.narrow = std::tan(Geometry::deg2rad(std::clamp(j.value("narrow", 0.), -30., 30.)));
     return d;
 }
 
-// Whether the tongue and the walls of its slot have material to be made of, along most of the way.
-static bool dovetail_fits(const CutParts& m, const Dovetail& d)
+// Whether each tongue and the walls of its slot have material to be made of, along most of the way.
+static std::vector<bool> dovetail_fits(const CutParts& m, const Dovetail& d)
 {
     const double top = d.slot_depth();
     const std::vector<double> hs{0.01, top / 2, top - 0.01, top + JOINT_WALL};
@@ -4113,51 +4236,90 @@ static bool dovetail_fits(const CutParts& m, const Dovetail& d)
     for (ExPolygons& e : at) { e = union_ex(e); if (!e.empty()) bb.merge(get_extents(e)); }
     under = union_ex(under);
     if (!under.empty()) bb.merge(get_extents(under));
-    if (!bb.defined) return false;
-    const Vec2d lo = unscaled(bb.min) - Vec2d(1, 1), hi = unscaled(bb.max) + Vec2d(1, 1), c = d.centre();
-    // how much of the way there is material from w1 to w2 beside the middle of it, in mm
-    auto length = [&](const ExPolygons& area, double w1, double w2) {
-        const Vec2d a = d.across ? Vec2d(lo.x(), c.y() + w1) : Vec2d(c.x() + w1, lo.y());
-        const Vec2d b = d.across ? Vec2d(hi.x(), c.y() + w2) : Vec2d(c.x() + w2, hi.y());
-        const ExPolygon band(Polygon({Point::new_scale(a.x(), a.y()), Point::new_scale(b.x(), a.y()), Point::new_scale(b.x(), b.y()), Point::new_scale(a.x(), b.y())}));
+    std::vector<bool> fits(d.count, false);
+    if (!bb.defined) return fits;
+    const Vec2d lo = unscaled(bb.min) - Vec2d(1, 1), hi = unscaled(bb.max) + Vec2d(1, 1);
+    const double from = d.across ? lo.x() : lo.y(), to = d.across ? hi.x() : hi.y();
+    // the narrow end is still something, and there is a wall between two slots at the wide one
+    if (std::min(d.tongue(0, from), d.tongue(0, to)) < 0.5) return fits;
+    if (d.count > 1 && d.pitch < 2 * std::max(d.slot(top, from), d.slot(top, to)) + JOINT_WALL) return fits;
+    using Edge = std::function<double(double)>;   // how far beside the middle, by the place along the way
+    // how much of the way there is material between two such edges, in mm
+    auto length = [&](const ExPolygons& area, const Vec2d& c, const Edge& w1, const Edge& w2) {
+        auto at = [&](double t, const Edge& w) { return d.across ? Point::new_scale(t, c.y() + w(t)) : Point::new_scale(c.x() + w(t), t); };
+        Polygon outline({at(from, w1), at(from, w2), at(to, w2), at(to, w1)});
+        outline.make_counter_clockwise();
+        const ExPolygon band(outline);
         double sum = 0;
         for (const ExPolygon& e : intersection_ex(area, ExPolygons{band})) sum += e.area();
-        return sum * SCALING_FACTOR * SCALING_FACTOR / (w2 - w1);
+        const double half_way = (from + to) / 2;
+        return sum * SCALING_FACTOR * SCALING_FACTOR / (w2(half_way) - w1(half_way));
     };
-    const double run = length(at[0], -d.slot(0), d.slot(0)), most = 0.6 * run;
-    if (run < 2 || length(under, -d.tongue(0), d.tongue(0)) < most) return false;
-    for (size_t i = 0; i < 3; ++i) {
-        const double w = d.slot(hs[i]);
-        if (length(at[i], -w - 1.2, -w) < most || length(at[i], w, w + 1.2) < most) return false;
+    // the side of a tongue or slot at height h, `more` mm further out
+    auto side = [&](bool slot, double h, int sign, double more) -> Edge {
+        return [&d, slot, h, sign, more](double t) { return sign * ((slot ? d.slot(h, t) : d.tongue(h, t)) + more); }; };
+    for (int k = 0; k < d.count; ++k) {
+        const Vec2d c = d.centre(k);
+        const double run = length(at[0], c, side(true, 0, -1, 0), side(true, 0, 1, 0)), most = 0.6 * run;
+        bool ok = run >= 2 && length(under, c, side(false, 0, -1, 0), side(false, 0, 1, 0)) >= most;
+        for (size_t i = 0; i < 3 && ok; ++i)
+            ok = length(at[i], c, side(true, hs[i], -1, 1.2), side(true, hs[i], -1, 0)) >= most && length(at[i], c, side(true, hs[i], 1, 0), side(true, hs[i], 1, 1.2)) >= most;
+        fits[k] = ok && length(at[3], c, side(true, top, -1, 0), side(true, top, 1, 0)) >= most;
     }
-    return length(at[3], -d.slot(top), d.slot(top)) >= most;
+    return fits;
 }
 
-// What the piece below (or above) has to lose: everything past the cut face but the tongue, or everything before it and the slot.
+// What the piece below (or above) has to lose: everything past the cut face but the tongues, or everything before it and the slots.
 static indexed_triangle_set dovetail_cutter(const Dovetail& d, const BoundingBoxf3& bb, float z, bool below)
 {
-    const double l = bb.size().norm() + std::abs(d.shift) + d.slot(d.slot_depth()) + 10;
-    using Triangles = std::vector<Vec3i32>;
-    const double w0 = below ? d.tongue(0) : d.slot(0), h = below ? d.depth : d.slot_depth(), w1 = below ? d.tongue(h) : d.slot(h);
-    const std::vector<Vec2d> profile = below ? std::vector<Vec2d>{{-l, 0}, {-w0, 0}, {-w1, h}, {w1, h}, {w0, 0}, {l, 0}, {l, l}, {-l, l}}
-                                             : std::vector<Vec2d>{{-l, -l}, {l, -l}, {l, 0}, {w0, 0}, {w1, h}, {-w1, h}, {-w0, 0}, {-l, 0}};
-    const Triangles cap = below ? Triangles{{0, 1, 2}, {0, 2, 7}, {2, 3, 7}, {3, 6, 7}, {3, 5, 6}, {3, 4, 5}}
-                                : Triangles{{0, 1, 2}, {0, 2, 3}, {0, 3, 6}, {0, 6, 7}, {3, 4, 5}, {3, 5, 6}};
-    const Vec2d c = d.centre();
+    const double l = bb.size().norm() + std::abs(d.shift) + d.count * (d.pitch + d.slot(d.slot_depth())) + 10;
+    const double h = below ? d.depth : d.slot_depth();
+    // Seen from the end: a row of points at the face and one where the tongues stop, from left to right, the corner of the
+    // big block at either end of both, and the block's far corners. The two ends of the cutter have the same points, moved.
+    const int teeth = d.count, row = 2 * teeth + 2, n = 2 * row + 2;
+    const double ends[2] = {(d.across ? bb.min.x() : bb.min.y()) - 1, (d.across ? bb.max.x() : bb.max.y()) + 1};
     indexed_triangle_set its;
-    for (double t : {-l, l})
-        for (const Vec2d& p : profile)
-            its.vertices.push_back((d.across ? Vec3d(c.x() + t, c.y() + p.x(), z + p.y()) : Vec3d(c.x() + p.x(), c.y() + t, z + p.y())).cast<float>());
-    const int n = int(profile.size());
-    for (const Vec3i32& t : cap) {
-        its.indices.emplace_back(t[0], t[2], t[1]);
-        its.indices.emplace_back(t[0] + n, t[1] + n, t[2] + n);
+    for (double t : ends) {
+        auto put = [&](double u, double up) {
+            const Vec2d c = d.centre(0);
+            its.vertices.push_back((d.across ? Vec3d(t, c.y() + u, z + up) : Vec3d(c.x() + u, t, z + up)).cast<float>());
+        };
+        for (double up : {0., h}) {
+            put(-l, up);
+            for (int k = 0; k < teeth; ++k) {
+                const double w = below ? d.tongue(up, t) : d.slot(up, t);
+                put(k * d.pitch - w, up);
+                put(k * d.pitch + w, up);
+            }
+            put(l, up);
+        }
+        put(-l, below ? l : -l);
+        put(l, below ? l : -l);
     }
-    for (int i = 0; i < n; ++i) {
-        const int k = (i + 1) % n;
-        its.indices.emplace_back(i, k, k + n);
-        its.indices.emplace_back(i, k + n, i + n);
+    std::vector<Vec3i32> cap;
+    auto quad = [&](int k) { cap.emplace_back(k, k + 1, row + k + 1); cap.emplace_back(k, row + k + 1, row + k); };   // between the rows
+    if (below) {
+        for (int k = 0; k + 1 < row; k += 2) quad(k);              // beside and between the tongues
+        for (int k = 0; k + 1 < row; ++k) cap.emplace_back(row + k, row + k + 1, 2 * row);
+        cap.emplace_back(2 * row - 1, 2 * row + 1, 2 * row);
+    } else {
+        for (int k = 1; k + 1 < row; k += 2) quad(k);              // the slots
+        for (int k = 0; k + 1 < row; ++k) cap.emplace_back(2 * row, k + 1, k);
+        cap.emplace_back(2 * row, 2 * row + 1, row - 1);
     }
+    // the walls stand on the edges only one triangle of the cap has
+    std::set<std::pair<int, int>> edges;
+    for (const Vec3i32& c : cap) {
+        its.indices.emplace_back(c[0], c[2], c[1]);
+        its.indices.emplace_back(c[0] + n, c[1] + n, c[2] + n);
+        for (int k = 0; k < 3; ++k) edges.emplace(c[k], c[(k + 1) % 3]);
+    }
+    for (const auto& [a, b] : edges) {
+        if (edges.count({b, a})) continue;
+        its.indices.emplace_back(a, b, b + n);
+        its.indices.emplace_back(a, b + n, a + n);
+    }
+    its_compactify_vertices(its);
     if (its_volume(its) < 0) its_flip_triangles(its);
     return its;
 }
@@ -4183,7 +4345,7 @@ static bool dovetail_cut(const indexed_triangle_set& part, const Dovetail& d, fl
     const double left = (lower.indices.empty() ? 0. : its_volume(lower)) + (upper.indices.empty() ? 0. : its_volume(upper));
     // what is lost is the gap, no more
     const double h = d.slot_depth();
-    const double room = ((d.slot(0) + d.slot(h)) * h - (d.tongue(0) + d.tongue(d.depth)) * d.depth) * bb.size().norm();
+    const double room = d.count * ((d.slot(0) + d.slot(h)) * h - (d.tongue(0) + d.tongue(d.depth)) * d.depth) * bb.size().norm();
     if (left > volume * 1.001 + 0.01 || left < volume * 0.999 - room - 0.01) {
         LOGE("dovetail: %.3f mm3 came out as %.3f", volume, left);
         return false;
@@ -4196,8 +4358,8 @@ static bool dovetail_cut(const indexed_triangle_set& part, const Dovetail& d, fl
 // u, v are the two axes after the cut axis (cut across Z: x, y; across X: y, z; across Y: z, x), or the first two rows of
 // `frame`, from the model centre.
 // Answer: {points:[[u,v]…], fits:[bool…], face:[[u,v,u,v…]…]}: the places suggested for `count` of them, or whether
-// each of `points` will do, and the outline of the cut face. A dovetail is {type:"dovetail", size (its width at the face), depth,
-// gap, shift, across}: one point, its middle.
+// each of `points` will do, and the outline of the cut face. Dovetails are {type:"dovetail", size (their width at the face, half
+// way along), depth, gap, shift, across, count, narrow (degrees either side comes in along the way)}: a point for the middle of each.
 FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
 {
     try {
@@ -4230,8 +4392,8 @@ FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
             fits.push_back(ok);
         }
         if (dovetail) {
-            points.push_back({tail.centre().x(), tail.centre().y()});
-            fits.push_back(dovetail_fits(last, tail));
+            for (int k = 0; k < tail.count; ++k) points.push_back({tail.centre(k).x(), tail.centre(k).y()});
+            fits = dovetail_fits(last, tail);
         }
         ExPolygons all;
         for (const auto& e : last.above) append(all, e);
@@ -4297,7 +4459,8 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         if (dovetail) {
             whole.outline();
             tail = read_dovetail(req["joints"], whole);
-            if (!dovetail_fits(whole, tail)) return out(env, err("The dovetail doesn't fit where it was put"));
+            const std::vector<bool> fits = dovetail_fits(whole, tail);
+            if (std::find(fits.begin(), fits.end(), false) != fits.end()) return out(env, err("The dovetail doesn't fit where it was put"));
         } else if (req.contains("joints") && req["joints"].is_object()) {
             joints = read_joints(req["joints"]);
             whole.outline();
@@ -4859,6 +5022,11 @@ FN(paintOpen)(JNIEnv* env, jobject, jstring jreq)
 //   op "stroke": the finger went along `jrays` (origin + direction per point, in the model's own frame) with
 //      `tool` (0 brush of `radius` mm, 1 smart fill and 2 same-colour fill up to edges of `angle` degrees),
 //      leaving `state` (0 erases; a colour's filament slot; 1 enforce, 2 block; 1 fuzzy). `end`: the finger lifted.
+//      `flat`: the brush is a disc instead of a ball.
+//   op "height": everything from `from` to `to` mm above the plate gets `state`.
+//   op "gaps": areas smaller than `area` mm2 take the colour around them; the answer's `gaps` says how many did.
+//   `clip` [nx, ny, nz, d], with any of these: the model is cut open, points with n.p > d (its own frame) are away
+//      and are neither hit nor painted.
 //   op "undo", "redo"; op "clear": everything of `kind` comes off; op "overhangs": faces flatter than `angle` get `state`.
 FN(paintApply)(JNIEnv* env, jobject, jstring jop, jfloatArray jrays, jobject jbuf)
 {
@@ -4870,10 +5038,19 @@ FN(paintApply)(JNIEnv* env, jobject, jstring jop, jfloatArray jrays, jobject jbu
         const std::string what = op.value("op", std::string("show"));
         const int n_state = std::clamp(op.value("state", 0), 0, (int)EnforcerBlockerType::ExtruderMax);
         const EnforcerBlockerType state = EnforcerBlockerType(n_state);
+        int gaps = -1;
         if (what == "undo") { if (paint_step_back(s, s.undo, s.redo)) --s.steps; }
         else if (what == "redo") { if (paint_step_back(s, s.redo, s.undo)) ++s.steps; }
         else {
             paint_show(s, op.value("kind", s.kind < 0 ? 0 : s.kind));
+            const std::vector<float> clip = op.value("clip", std::vector<float>());
+            for (PaintPart& p : s.parts) {
+                p.clip = TriangleSelector::ClippingPlane();
+                if (clip.size() != 4) continue;
+                const Vec3f n(clip[0], clip[1], clip[2]), own = p.place.linear().transpose() * n;
+                p.clip = TriangleSelector::ClippingPlane({own.x(), own.y(), own.z(), clip[3] - n.dot(p.place.translation())});
+            }
+            s.flat = op.value("flat", false);
             if (what == "stroke") {
                 std::vector<float> rays;
                 if (jrays) {
@@ -4891,9 +5068,23 @@ FN(paintApply)(JNIEnv* env, jobject, jstring jop, jfloatArray jrays, jobject jbu
             } else if (what == "overhangs") {
                 paint_overhangs(s, state, op.value("angle", 30.f));
                 paint_close_step(s);
+            } else if (what == "height") {
+                paint_height(s, state, op.value("from", 0.f), op.value("to", 0.f));
+                paint_close_step(s);
+            } else if (what == "gaps") {
+                gaps = 0;
+                for (PaintPart& p : s.parts) {
+                    // a part nothing is painted on is one single area
+                    if (annotation(*p.volume, s.kind).empty()) continue;
+                    const int n = p.selector->fill_gaps(p.trafo.cast<float>(), std::clamp(op.value("area", 1.), 0.01, 100.));
+                    if (n > 0) { gaps += n; p.touched = true; }
+                }
+                paint_close_step(s);
             }
         }
-        return out(env, paint_state(env, s, jbuf));
+        json answer = paint_state(env, s, jbuf);
+        if (gaps >= 0) answer["gaps"] = gaps;
+        return out(env, answer);
     } catch (const std::exception& e) {
         LOGE("paintApply: %s", e.what());
         return out(env, err(e.what()));

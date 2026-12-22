@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.21.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.22.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* A few desktop tools (painting by height range, painting inside a cut). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (shapes dragged by hand, seam shapes). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -68,9 +68,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   can be set. The app places them, or you tap them on and off a drawing of the cut face. One is only accepted where
   there is solid material all round it, so a hole never comes out of the side or into a cavity. The cut face is made
   again with the holes in it, so every piece stays one closed mesh (`cutJoints`, `add_joints`).
-* **Snaps and dovetails**: split pegs that bend together and click into their holes, or a tongue along the whole cut
-  face that slides into a slot in the other piece (width, depth, gap, which way it runs, and a tap to move it). The
-  dovetail is made with the same exact booleans (CGAL) the desktop has, and refused where it wouldn't have walls.
+* **Snaps and dovetails**: split pegs that bend together and click into their holes, or tongues along the whole cut
+  face that slide into slots in the other piece: one or several side by side (width, depth, gap, which way they run, and
+  a tap to move them), straight or tapered along the way, so that the pieces wedge tight at the end of it. A dovetail is made with the same exact booleans (CGAL) the desktop has, and refused where it wouldn't have walls.
 * **STEP files**: read by the desktop's own reader and meshed once, when they come in, with the desktop's default
   fineness (0.003 mm); each solid is a part. A file that would come to more than 1.5 million triangles is meshed
   more coarsely until it doesn't (`importStep`).
@@ -90,12 +90,15 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   A file that needs more filaments than are loaded gets them added, in the file's own colours where it has them.
 * **Painting on a model** (the brush on a selected model): filament colours, where supports go and where they
   must not, where the seam goes, and where the skin is fuzzy. It is Orca's own painting engine
-  (`TriangleSelector`), with a brush sized in mm, a fill that stops at edges (and, for colours, at other colours),
-  "support every overhang", undo and redo. The model is alone on the screen meanwhile and can be turned to be seen
+  (`TriangleSelector`), with a brush sized in mm (a ball that follows the surface round an edge, or a flat disc
+  that stays on what faces you), a fill that stops at edges (and, for colours, at other colours), a band between two
+  heights all the way round the model, "support every overhang", filling small gaps, undo and redo. The band is shown
+  striped before it is painted: it is dragged on the model, set with a slider or typed in mm. **Look inside** cuts the
+  model open across the way it is looked at, to paint the walls of a cavity; the brush leaves what is cut away alone. The model is alone on the screen meanwhile and can be turned to be seen
   from underneath; a finger on it paints, a finger beside it turns the view, two fingers move and zoom. What is
   painted is saved next to the model in a small `.orcapaint` file and never changes the file the model came from.
   Painting supports switches supports on for the painted areas only, as the desktop does.
-* **Multi-material settings** (Process → Multi-material): prime tower (on the plate, long-press to drag it), purge
+* **Multi-material settings** (Process → Multi-material): prime tower (on the plate, long-press to drag it; one that comes out bigger than planned is moved in by itself), purge
   volumes per filament pair (Orca's own, each editable) and their multiplier, flushing into infill or supports,
   which filament prints supports, walls, infill and so on, order of changes, ooze prevention, the printer's side
   (shared nozzle, manual filament change, change G-code and times), and the desktop preference that lets
@@ -328,10 +331,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 ## Not there yet
 
-* Painting: the desktop's height-range and gap-fill tools, its flat circle brush (the brush here is its sphere,
-  which follows the surface round an edge), and painting inside a model through a section cut.
-* Cut: several dovetails side by side, and one that narrows along its way. A cut drops what was painted and
-  layer heights drawn by hand.
+* A cut drops what was painted and layer heights drawn by hand.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
   (they can be switched off), renaming, and changing what a shape is once it is made. Assembly view.
@@ -479,6 +479,12 @@ Cuts at an angle were checked on the VM (0.18.0): twelve through the app's own e
 turned, stretched and mirrored models, with pegs and dowels: both pieces closed, each on its own side of the plane to
 0.002 mm, adding up to the whole, connectors of the right volume square to the face. One made in the app was sliced,
 the top piece printing its first layer over the whole cut face. None was printed.
+The painting tools were checked on the VM (0.22.0): 23 checks through the app's own engine against areas and heights worked
+out by hand (bands on turned, stretched, mirrored, scaled and many-part models and on a ball of 357,000 triangles, gaps, the
+flat brush, painting in a cavity), and a band painted in the app from 5 to 24 mm was sliced: the walls change filament at
+exactly those layers. None was printed.
+Several dovetails in one cut, and tapered ones, were checked like the plain ones below (0.22.0): ten more cuts, and three
+that have to be refused. None was printed.
 Snaps and dovetails were checked the same way (0.19.0): five cuts with snaps and eleven with a dovetail, level and at an
 angle, up to a ball of 357,000 triangles: every piece closed, the volumes as worked out by hand, the two halves of a dovetail
 apart by the gap and nothing else, and those without room for their walls refused. None was printed, so how firmly a

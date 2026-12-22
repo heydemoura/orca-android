@@ -146,6 +146,14 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         const val FOV = 40f
         /** As close as the camera gets to what it looks at, in mm: near enough to paint a small detail. */
         const val MIN_DISTANCE = 8f
+        /** What is beyond the cut is away; a face seen from behind through it is where the model is solid. */
+        private const val SECTION = """if(dot(uClip.xyz,vW) > uClip.w) discard;
+              if(dot(uClip.xyz,uClip.xyz) > 0.0 && gl_FrontFacing != (uFlip > 0.0)) { o=vec4(uSolid,1.0); return; }"""
+        /** Stripes between two heights, with a line along each: what would be painted, told from what is. */
+        private const val BAND = """if(uBand.y > uBand.x) {
+              highp float px=max(fwidth(vW.z),1e-4); highp float to=min(abs(vW.z-uBand.x),abs(vW.z-uBand.y));
+              if(to < px*1.3 && px > 2e-3 && px < 2.0) base=vec3(1.0); // (not on a level face, all of which is at one height)
+              else if(vW.z > uBand.x-0.02 && vW.z < uBand.y+0.02 && fract((gl_FragCoord.x+gl_FragCoord.y)/22.0) < 0.6) base=uBandC; }"""
         const val DEFAULT_AZIMUTH = -35f
         const val DEFAULT_ELEVATION = 32f
         /** While the view is moving, a print is thinned out until its frame takes about this long. */
@@ -176,6 +184,10 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
     @Volatile var tower: SceneTower? = null
     /** Four corners (x, y, z each, going round) of the cut plane to show on the plate, or null. */
     @Volatile var cutPlane: FloatArray? = null
+    /** The models are cut open: what lies beyond the plane (nx, ny, nz, d: n·p > d) isn't drawn. Null: they are whole. */
+    @Volatile var section: FloatArray? = null
+    /** Two heights and a colour (r, g, b): what lies between them on the models is striped with it. */
+    @Volatile var band: FloatArray? = null
     /** Closed outlines drawn over everything, also what is inside a model: the cut face and the connectors on it. */
     @Volatile var marks: List<SceneMark> = emptyList()
     @Volatile var toolpaths: Toolpaths? = null
@@ -222,6 +234,8 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
     private val palSources = HashMap<Long, FloatArray>()
     private var pathProg = 0
     private var pathVao = 0
+    /** [meshProg] for a model that is cut open or shows a band: throwing pixels away costs every phone GPU, so only then. */
+    private var openProg = 0
     private var pathVbo = 0
     private var pathSource: Toolpaths? = null
     /** A finger is moving the camera / the layer slider: big prints are then drawn thinned out so the view keeps up. */
@@ -234,13 +248,13 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
     private var gridKey = ""
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
-        meshProg = program(
+        fun meshProgram(open: Boolean) = program(
             """#version 300 es
             layout(location=0) in vec3 aPos; layout(location=1) in vec3 aNrm; layout(location=2) in float aGrp;
             uniform mat4 uMvp; uniform mat4 uModel; uniform mat3 uNormal; uniform vec3 uEye;
             uniform vec3 uColor; uniform float uUsePal; uniform sampler2D uPal;
-            out vec3 vN; out vec3 vV; flat out vec3 vC;
-            void main(){ vec4 w = uModel*vec4(aPos,1.0); vV=normalize(uEye-w.xyz); vN=uNormal*aNrm;
+            out vec3 vN; out vec3 vV; flat out vec3 vC; ${if (open) "out highp vec3 vW;" else ""}
+            void main(){ vec4 w = uModel*vec4(aPos,1.0); ${if (open) "vW=w.xyz;" else ""} vV=normalize(uEye-w.xyz); vN=uNormal*aNrm;
               // a model in several parts or painted colours carries a group number per vertex; its colours are a row of texels
               vC = uUsePal > 0.5 ? texelFetch(uPal, ivec2(int(aGrp + 0.5), 0), 0).rgb : uColor;
               gl_Position=uMvp*vec4(aPos,1.0);} """,
@@ -252,7 +266,9 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
             """#version 300 es
             precision mediump float; in vec3 vN; in vec3 vV; flat in vec3 vC;
             uniform vec4 uRim; uniform float uFlip; uniform float uAlpha; out vec4 o;
+            ${if (open) "in highp vec3 vW; uniform highp vec4 uClip; uniform highp vec2 uBand; uniform vec3 uBandC; uniform vec3 uSolid;" else ""}
             void main(){ vec3 n=normalize(vN); if(gl_FrontFacing != (uFlip > 0.0)) n=-n;
+              ${if (open) SECTION else ""}
               vec3 l1=normalize(vec3(0.4,-0.6,0.9)); vec3 l2=normalize(vec3(-0.6,0.5,0.3));
               float d=0.35+0.55*max(dot(n,l1),0.0)+0.2*max(dot(n,l2),0.0);
               // a little light from below too: what hangs over is looked at from underneath when it is painted
@@ -260,8 +276,11 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
               // the selection glow hugs the edges more tightly than the soft light on the others: a flat top seen
               // from above keeps the colour of its filament, which is what is being chosen while it is selected
               float f=pow(clamp(1.0-dot(n,normalize(vV)),0.0,1.0), uRim.a > 0.5 ? 3.5 : 2.0);
-              o=vec4(mix(vC*d,uRim.rgb,f*uRim.a),uAlpha);} """
+              vec3 base=vC; ${if (open) BAND else ""}
+              o=vec4(mix(base*d,uRim.rgb,f*uRim.a),uAlpha);} """
         )
+        meshProg = meshProgram(false)
+        openProg = meshProgram(true)
         lineProg = program(
             """#version 300 es
             layout(location=0) in vec3 aPos; layout(location=1) in vec3 aCol; uniform mat4 uMvp; out vec3 vC;
@@ -423,13 +442,25 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
             glDeleteBuffers(1, intArrayOf(meshVbos[id]!!.first), 0); meshVbos.remove(id); meshSources.remove(id); liveSources.remove(id)
         }
         palTex.keys.filter { it !in live }.forEach { id -> glDeleteTextures(1, intArrayOf(palTex[id]!!), 0); palTex.remove(id); palSources.remove(id) }
-        glUseProgram(meshProg)
+        val section = section; val band = band
+        val prog = if (section != null || band != null) openProg else meshProg
+        glUseProgram(prog)
+        if (prog == openProg) {
+            // a plane nothing lies beyond, and a band nothing lies in, for the one that isn't there
+            val c = section ?: floatArrayOf(0f, 0f, 0f, 1f)
+            glUniform4f(glGetUniformLocation(prog, "uClip"), c[0], c[1], c[2], c[3])
+            val b = band ?: floatArrayOf(1f, 0f, 0f, 0f, 0f)
+            glUniform2f(glGetUniformLocation(prog, "uBand"), b[0], b[1])
+            glUniform3f(glGetUniformLocation(prog, "uBandC"), b[2], b[3], b[4])
+            if (darkTheme) glUniform3f(glGetUniformLocation(prog, "uSolid"), 0.27f, 0.29f, 0.32f)
+            else glUniform3f(glGetUniformLocation(prog, "uSolid"), 0.52f, 0.55f, 0.58f)
+        }
         val mvp = FloatArray(16)
         val nrm = FloatArray(9)
         val accent = accent()
-        glUniform3f(glGetUniformLocation(meshProg, "uEye"), eyeX, eyeY, eyeZ)
-        glUniform1i(glGetUniformLocation(meshProg, "uPal"), 0)
-        glUniform1f(glGetUniformLocation(meshProg, "uAlpha"), 1f)
+        glUniform3f(glGetUniformLocation(prog, "uEye"), eyeX, eyeY, eyeZ)
+        glUniform1i(glGetUniformLocation(prog, "uPal"), 0)
+        glUniform1f(glGetUniformLocation(prog, "uAlpha"), 1f)
         glActiveTexture(GL_TEXTURE0)
         for (o in objs) {
             val stride = if (o.stride == 7 || o.live != null) 7 else 6
@@ -460,19 +491,19 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
             val (vbo, count) = meshVbos[o.id]!!
             val model = o.model
             Matrix.multiplyMM(mvp, 0, vp, 0, model, 0)
-            glUniformMatrix4fv(glGetUniformLocation(meshProg, "uMvp"), 1, false, mvp, 0)
-            glUniformMatrix4fv(glGetUniformLocation(meshProg, "uModel"), 1, false, model, 0)
+            glUniformMatrix4fv(glGetUniformLocation(prog, "uMvp"), 1, false, mvp, 0)
+            glUniformMatrix4fv(glGetUniformLocation(prog, "uModel"), 1, false, model, 0)
             for (r in 0..2) for (c in 0..2) nrm[c * 3 + r] = o.normal[r * 3 + c] // row-major → OpenGL's column-major
-            glUniformMatrix3fv(glGetUniformLocation(meshProg, "uNormal"), 1, false, nrm, 0)
-            glUniform1f(glGetUniformLocation(meshProg, "uFlip"), if (o.mirrored) -1f else 1f)
+            glUniformMatrix3fv(glGetUniformLocation(prog, "uNormal"), 1, false, nrm, 0)
+            glUniform1f(glGetUniformLocation(prog, "uFlip"), if (o.mirrored) -1f else 1f)
             // A model always shows the colours of its filaments, selected or not: that is what is being chosen when a
             // filament is picked for it. Selection is the accent glowing on its edges and the corner marks drawn
             // afterwards; a model that doesn't fit the plate turns red.
             val c = o.palette
             val grouped = stride == 7 && !o.outside && c.size >= 6
-            if (o.outside) glUniform3f(glGetUniformLocation(meshProg, "uColor"), 0.92f, 0.33f, 0.30f)
-            else glUniform3f(glGetUniformLocation(meshProg, "uColor"), c[0], c[1], c[2])
-            glUniform1f(glGetUniformLocation(meshProg, "uUsePal"), if (grouped) 1f else 0f)
+            if (o.outside) glUniform3f(glGetUniformLocation(prog, "uColor"), 0.92f, 0.33f, 0.30f)
+            else glUniform3f(glGetUniformLocation(prog, "uColor"), c[0], c[1], c[2])
+            glUniform1f(glGetUniformLocation(prog, "uUsePal"), if (grouped) 1f else 0f)
             if (grouped) {
                 var tex = palTex[o.id]
                 val fresh = tex == null
@@ -493,9 +524,9 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
                 }
             }
             // strong enough to read as "selected" on any colour, thin enough that the filament colour still shows
-            if (o.selected) glUniform4f(glGetUniformLocation(meshProg, "uRim"), accent[0], accent[1], accent[2], 0.9f)
-            else if (darkTheme) glUniform4f(glGetUniformLocation(meshProg, "uRim"), 0.80f, 0.85f, 0.90f, 0.22f)
-            else glUniform4f(glGetUniformLocation(meshProg, "uRim"), 0.22f, 0.27f, 0.32f, 0.22f)
+            if (o.selected) glUniform4f(glGetUniformLocation(prog, "uRim"), accent[0], accent[1], accent[2], 0.9f)
+            else if (darkTheme) glUniform4f(glGetUniformLocation(prog, "uRim"), 0.80f, 0.85f, 0.90f, 0.22f)
+            else glUniform4f(glGetUniformLocation(prog, "uRim"), 0.22f, 0.27f, 0.32f, 0.22f)
             glBindBuffer(GL_ARRAY_BUFFER, vbo)
             glEnableVertexAttribArray(0); glEnableVertexAttribArray(1)
             glVertexAttribPointer(0, 3, GL_FLOAT, false, stride * 4, 0)
@@ -512,9 +543,9 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         // side is drawn first and the near side over it, or the order its triangles come in would show as stripes.
         glDisable(GL_DEPTH_TEST); glDepthMask(false)
         glEnable(GL_CULL_FACE)
-        val alphaAt = glGetUniformLocation(meshProg, "uAlpha")
-        glUniform1f(glGetUniformLocation(meshProg, "uUsePal"), 0f)
-        glUniform4f(glGetUniformLocation(meshProg, "uRim"), 1f, 1f, 1f, 0.25f)
+        val alphaAt = glGetUniformLocation(prog, "uAlpha")
+        glUniform1f(glGetUniformLocation(prog, "uUsePal"), 0f)
+        glUniform4f(glGetUniformLocation(prog, "uRim"), 1f, 1f, 1f, 0.25f)
         for (g in shades) {
             if (meshSources[g.id] !== g.vertexData) {
                 val vbo = meshVbos[g.id]?.first ?: genBuffer()
@@ -525,12 +556,12 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
             }
             val (vbo, count) = meshVbos[g.id]!!
             Matrix.multiplyMM(mvp, 0, vp, 0, g.model, 0)
-            glUniformMatrix4fv(glGetUniformLocation(meshProg, "uMvp"), 1, false, mvp, 0)
-            glUniformMatrix4fv(glGetUniformLocation(meshProg, "uModel"), 1, false, g.model, 0)
+            glUniformMatrix4fv(glGetUniformLocation(prog, "uMvp"), 1, false, mvp, 0)
+            glUniformMatrix4fv(glGetUniformLocation(prog, "uModel"), 1, false, g.model, 0)
             for (r in 0..2) for (c in 0..2) nrm[c * 3 + r] = g.normal[r * 3 + c]
-            glUniformMatrix3fv(glGetUniformLocation(meshProg, "uNormal"), 1, false, nrm, 0)
-            glUniform1f(glGetUniformLocation(meshProg, "uFlip"), if (g.mirrored) -1f else 1f)
-            glUniform3f(glGetUniformLocation(meshProg, "uColor"), g.color[0], g.color[1], g.color[2])
+            glUniformMatrix3fv(glGetUniformLocation(prog, "uNormal"), 1, false, nrm, 0)
+            glUniform1f(glGetUniformLocation(prog, "uFlip"), if (g.mirrored) -1f else 1f)
+            glUniform3f(glGetUniformLocation(prog, "uColor"), g.color[0], g.color[1], g.color[2])
             glUniform1f(alphaAt, g.alpha)
             glBindBuffer(GL_ARRAY_BUFFER, vbo)
             glEnableVertexAttribArray(0); glEnableVertexAttribArray(1)
