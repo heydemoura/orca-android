@@ -7,11 +7,11 @@ import org.json.JSONObject
 data class Spool(val place: Int, val label: String, val material: String, val color: Int?)
 
 /** The spools a printer holds, as it reports them. [places] counts the box's places, empty ones included. */
-class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>) {
+class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>, private val labels: List<String>? = null) {
     fun at(place: Int): Spool? = spools.firstOrNull { it.place == place }
 
     /** What the printer calls a place: "1A" in a CFS (first box, first spool), a gate or a lane elsewhere. */
-    fun label(place: Int): String = when (kind) {
+    fun label(place: Int): String = labels?.getOrNull(place) ?: when (kind) {
         CFS -> "${place / 4 + 1}${'A' + place % 4}"
         HAPPY_HARE -> "Gate $place"
         SPOOLMAN -> "The spool in use"
@@ -23,6 +23,7 @@ class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>) {
         const val HAPPY_HARE = "Happy Hare"
         const val LANES = "Filament lanes"
         const val SPOOLMAN = "Spoolman"
+        const val AMS = "Bambu AMS"
     }
 }
 

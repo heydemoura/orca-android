@@ -32,7 +32,12 @@ import app.orcamobile.model.PlacedObject
 import app.orcamobile.net.FilamentBox
 import app.orcamobile.ui.grams
 import app.orcamobile.net.HostConfig
+import app.orcamobile.net.Bambu
+import app.orcamobile.net.BambuJob
+import app.orcamobile.net.BambuKeys
 import app.orcamobile.net.HostType
+import app.orcamobile.net.Need
+import app.orcamobile.net.Printer
 import app.orcamobile.net.Moonraker
 import app.orcamobile.net.PrintHost
 import app.orcamobile.net.Spool
@@ -408,6 +413,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** True when the printer has per-plate bed temperatures worth choosing between. */
     var multiBed by mutableStateOf(false)
     var isBbl by mutableStateOf(false)
+    /** The model the printer's profile is for, with its maker: "Bambu Lab P1S". */
+    var printerModel by mutableStateOf("")
     /** Nozzles (tools) of the printer profile, and whether several filaments share one of them. */
     var nozzles by mutableStateOf(1)
     var sharedNozzle by mutableStateOf(true)
@@ -529,12 +536,16 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var host by mutableStateOf(HostConfig.fromJson(prefs.getString("host", null)?.let { JSONObject(it) }))
     var uploading by mutableStateOf(false)
     var uploadProgress by mutableStateOf(0f)
+    /** What a Bambu Lab printer was last asked to do before a print. */
+    var bambuOptions: BambuJob
+        get() = prefs.getString("bambu_options", null)?.let { runCatching { JSONObject(it) }.getOrNull() }.let { o -> BambuJob(emptyList(), o?.optBoolean("level", true) ?: true, o?.optBoolean("flow", true) ?: true, o?.optBoolean("timelapse") ?: false) }
+        set(v) { prefs.edit().putString("bambu_options", JSONObject().put("level", v.level).put("flow", v.flow).put("timelapse", v.timelapse).toString()).apply() }
     /** What happened to the current G-code file, e.g. "Sent to http://… · printing". Cleared by a new slice. */
     var sendStatus by mutableStateOf<String?>(null)
     /** There is a printer to show on its page. */
     val canWatch: Boolean get() = host.configured
-    /** The printer in use is one that can be asked about its spools: a Klipper printer. */
-    val asksSpools: Boolean get() = host.configured && host.type == HostType.Moonraker
+    /** The printer in use is one that can be asked about its spools: a Klipper printer, or one by Bambu Lab. */
+    val asksSpools: Boolean get() = host.configured && (host.type == HostType.Moonraker || host.type == HostType.Bambu)
     /** The screen the printer page was opened from, which Back leads to. */
     private var deviceBack = Screen.Plate
     /** The printer's spools, shown with what taking them would change until the user has said yes or no. */
@@ -571,6 +582,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private val boot: Job
 
     init {
+        BambuKeys.init(app)
         loadChoices()
         projects.addAll(store.list())
         // a project that was open and has gone since leaves its plate behind, as one that isn't saved as a project
@@ -733,7 +745,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         ownFilaments = r.optJSONArray("ownFilaments").strings().toSet(); ownProcesses = r.optJSONArray("ownProcesses").strings().toSet()
         presetRev++
         defaultBedType = r.optString("bedType", "High Temp Plate")
-        multiBed = r.optBoolean("multiBed"); isBbl = r.optBoolean("bbl")
+        multiBed = r.optBoolean("multiBed"); isBbl = r.optBoolean("bbl"); printerModel = r.optString("model")
         nozzles = r.optInt("nozzles", 1); sharedNozzle = r.optBoolean("sharedNozzle", true)
         profileHostType = r.optString("hostType")
         gcodeFlavor = runCatching { presetOptions("printer").optString("gcode_flavor") }.getOrDefault("")
@@ -964,7 +976,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /** Best guess of how to reach this printer over the network, from its Orca profile. */
-    fun suggestedHostType(): HostType = when (profileHostType) {
+    fun suggestedHostType(): HostType = if (isBbl) HostType.Bambu else when (profileHostType) {
         "prusalink", "prusaconnect" -> HostType.PrusaLink
         "duet" -> HostType.Duet
         "moonraker" -> HostType.Moonraker
@@ -3209,6 +3221,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val home = File(outDir, plateId?.let { "plate$it" } ?: "test")
         val out = File(home, name)
         req.put("output", made.absolutePath)
+        if (isBbl) req.put("package", Bambu.shellOf(made).absolutePath)
         val colors = slots.map { it.color }
         // the slice goes on with the screen off or another app in front, and says so in the notifications
         val app = getApplication<Application>()
@@ -3260,6 +3273,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         outDir.listFiles()?.forEach { if (it != fresh && it !in kept) it.deleteRecursively() }
         home.mkdirs()
         if (!made.renameTo(out)) { made.copyTo(out, overwrite = true); made.delete() }
+        Bambu.shellOf(made).let { if (it.exists()) it.renameTo(Bambu.shellOf(out)) }
         fresh.deleteRecursively()
         sliceWarnings.clear(); sendStatus = null
         res.optJSONArray("warnings")?.strings()?.let { sliceWarnings.addAll(it) }
@@ -3326,7 +3340,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     // Not in the screen's own scope: an upload goes on when the app is swiped away, or the printer would be left with
     // half a file and a print that never starts.
-    fun send(startPrint: Boolean) = Work.scope.launch {
+    fun send(startPrint: Boolean, bambu: BambuJob? = null) = Work.scope.launch {
         val f = gcodeFile ?: return@launch
         val result = resultPlate?.let { results[it] }
         if (!host.configured) { sheet = Sheet.Connection; return@launch }
@@ -3338,8 +3352,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
         Work.begin(app, "Sending ${f.name}", "To $where")
         try {
             val sent = withContext(Dispatchers.IO) {
+                val whole = asSent(f)
                 // all of it sent is not yet all of it received: the printer still has to take it in and answer
-                PrintHost(host).upload(f, f.name, startPrint) { p -> uploadProgress = p; if (p < 1f) Work.update("To $where", p) else Work.update("Waiting for the printer's answer", null) }
+                PrintHost(host).upload(whole, whole.name, startPrint, bambu) { p -> uploadProgress = p; if (p < 1f) Work.update("To $where", p) else Work.update("Waiting for the printer's answer", null) }
             }
             sendStatus = when (sent) {
                 PrintHost.Sent.Started -> "Sent to $where · print started"
@@ -3356,6 +3371,21 @@ class AppState(app: Application) : AndroidViewModel(app) {
             toast = e.message ?: "Upload failed"
             Work.end(app, "${f.name} didn't reach the printer", e.message ?: "Upload failed")
         } finally { uploading = false; jobOver(); if (Work.now.value != null) Work.end(app) }
+    }
+
+    /** A G-code file as the printer in use takes it: Bambu Lab's want it in a package with what is known of the plate. */
+    private fun asSent(f: File): File = if (host.type != HostType.Bambu) f
+        else Bambu.pack(f) ?: throw app.orcamobile.net.PrintHostException("A Bambu Lab printer only takes plates sliced for one. Choose that printer, then slice the plate again.")
+
+    /** The sliced file to share: for a Bambu Lab printer the package, which can be printed from a card or opened on a computer. */
+    suspend fun shareable(): File? = gcodeFile?.let { f -> withContext(Dispatchers.IO) { runCatching { Bambu.pack(f) }.getOrNull() ?: f } }
+
+    /** What the sliced plate needs of each filament it prints with. */
+    suspend fun needs(): List<Need> {
+        val used = (if (usage.any { it.used }) usage.filter { it.used }.map { it.slot } else objects.flatMap { it.usedSlots() }).distinct().sorted()
+        val req = JSONObject().put("types", JSONArray(slots.map { "" })).put("current", JSONArray(slots.map { it.preset }))
+        val made = withContext(engine) { runCatching { JSONObject(OrcaCore.matchFilaments(req.toString())).getJSONArray("slots").let { a -> List(a.length()) { a.getJSONObject(it).optString("have") } } }.getOrDefault(emptyList()) }
+        return used.map { Need(it, made.getOrElse(it) { "" }, slots.getOrNull(it)?.color) }
     }
 
     private val printerAddress: String get() = host.url.removePrefix("http://").removePrefix("https://").trimEnd('/')
@@ -3376,7 +3406,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val (name, r) = plate
                 sendingAll = Batch(n + 1, todo.size, name); uploadProgress = 0f
                 withContext(Dispatchers.IO) {
-                    PrintHost(host).upload(r.file, r.file.name, false) { p -> uploadProgress = p; Work.update("$name, to $where", (n + p) / todo.size) }
+                    val whole = asSent(r.file)
+                    PrintHost(host).upload(whole, whole.name, false) { p -> uploadProgress = p; Work.update("$name, to $where", (n + p) / todo.size) }
                 }
                 r.sent = "Uploaded to $where"
                 if (resultPlate?.let { results[it] } === r) sendStatus = r.sent
@@ -3398,9 +3429,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
     fun closeDevice() { if (screen == Screen.Device) screen = deviceBack }
 
-    /** The spools the printer holds, or null when it has no box for them, isn't a Klipper printer or doesn't answer. */
+    /** The spools the printer holds, or null when it has no box for them, can't be asked or doesn't answer. */
     suspend fun printerSpools(): FilamentBox? =
-        if (!asksSpools) null else withContext(Dispatchers.IO) { runCatching { Moonraker(host).filaments() }.getOrNull() }
+        if (!asksSpools) null else withContext(Dispatchers.IO) { runCatching { Printer.of(host).filaments() }.getOrNull() }
 
     /** Which preset each of the printer's spools would print with on this plate, place by place. */
     suspend fun spoolPlan(box: FilamentBox): List<SpoolPlan> {
@@ -3445,7 +3476,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** The same for a printer that only knows the spool in use, from Spoolman: its material, and whether enough is left on it. */
     private suspend fun shelfNotes(): List<String> {
-        if (!asksSpools) return emptyList()
+        if (host.type != HostType.Moonraker) return emptyList()
         val spool = withContext(Dispatchers.IO) { runCatching {
             val m = Moonraker(host)
             m.shelf()?.takeIf { it.connected }?.active?.let { id -> m.keptSpools().firstOrNull { it.id == id } }

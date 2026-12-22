@@ -18,13 +18,13 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **Open models** (STL, STEP, OBJ, 3MF, AMF) from the phone or straight from another app, and lay out several plates.
 * **Edit and paint**: move, rotate, scale, cut, arrange; paint filament colours, supports, seams and fuzzy skin.
 * **Slice with Orca's own presets**, multi-material included, and check the G-code layer by layer.
-* **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet) and watch
+* **Send it to the printer** over the network (Klipper/Moonraker, OctoPrint, PrusaLink, Duet, Bambu Lab) and watch
   it print.
 
 ## Status
 
 > [!NOTE]
-> **Early preview (0.22.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.23.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -43,14 +43,14 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Phones | Android 9 or newer, arm64 (an x86_64 build exists for emulators). Upright phones; tablets also rotate. |
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
-| Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink and Duet, over the local network. |
-| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all four. Temperatures, fan, speed, flow, moving the head and emergency stop on Klipper, OctoPrint and Duet; the camera for all four; macros and the console on Klipper and Duet; values for a macro, the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
+| Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink, Duet, and Bambu Lab printers in LAN Only and Developer Mode, over the local network. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all five. Temperatures, fan, speed and moving the head on all but PrusaLink; flow and emergency stop on Klipper, OctoPrint and Duet; the camera for all, except the bigger Bambu Lab printers; the spools in an AMS; macros and the console on Klipper and Duet; values for a macro, the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
 **Not supported yet**
 
-* Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
+* Creality Print on stock firmware, and ElegooLink. Bambu Lab printing is new and **has not been tried on a real Bambu Lab printer yet**.
 * A few desktop tools (shapes dragged by hand, seam shapes). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
@@ -200,7 +200,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **Preview**: extrusions drawn as solid, lit beads coloured by feature or by filament (instanced geometry built
   in the vertex shader, `viewer/SceneRenderer.kt`), a layer slider, what each filament uses and how much of it
   goes into the tower and purging, and a lighter drawing while the view moves on slow GPUs.
-* **Sending**: Klipper/Moonraker, OctoPrint, PrusaLink and Duet (standalone and SBC). Printers are found by mDNS
+* **Sending**: Klipper/Moonraker, OctoPrint, PrusaLink, Duet (standalone and SBC) and Bambu Lab. Printers are found by mDNS
   and, for Moonraker, by asking each address of the local network. "Print" asks before it starts the machine and
   reports what the printer answered (started, queued, or only uploaded). The printer is first asked what
   it is doing: one that is printing, paused or not ready is offered the file for later ("Upload only") instead
@@ -232,6 +232,16 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     and MediaMTX, and a page of its own, as they are named in Mainsail and Fluidd (`net/Film.kt`, `ui/FilmView.kt`). Android
     plays WebRTC in its browser engine only, so that part is a web view with a page of the app's in it; it speaks to the
     camera and to no server elsewhere. A camera whose video doesn't come falls back to its single pictures, if it has any.
+  * **Bambu Lab, on the local network** (`net/Bambu.kt`, `BambuLine.kt`, `BambuFiles.kt`): no account and no cloud. The
+    printer has to be in LAN Only Mode with Developer Mode on (without the second, newer firmware takes orders only from
+    Bambu's own apps; the app says so). It needs the address and the access code from the printer's screen. A plate goes
+    over as a package (`.gcode.3mf`) with its pictures, filaments and checksum, and before a print each filament of the
+    plate is matched to a spool in the AMS by material and colour, to be changed by hand; a spool of another material, or a
+    plate sliced for another model, is pointed out. Bed levelling, flow calibration and a timelapse are asked for there. The
+    page has the four speeds, the light, the fan and the camera of the A1 and P1 series; the X1, P2S and H2 send video the app
+    can't show. These printers sign their own certificates, so the first one met is remembered, and an address that
+    answers with another gets neither the access code nor a file until Test is pressed again. The access code never leaves
+    the phone unencrypted; the sliced file does when a printer can't secure that connection.
   * **Macros** (Klipper and Duet): those in the printer's configuration, run after a second tap. On Klipper the values a
     macro takes are read from its own text (`net/Klipper.kt`) and can be filled in, each with the default it goes by when
     left empty. Klipper's helpers (a name starting with `_`) and its replacements for standard commands are left out.
@@ -288,7 +298,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 
 * `app/` – Kotlin + Compose app: plates (3D view, model tools, filament slots), projects, preset pickers and
   settings editors, G-code preview with a layer slider, network upload/print
-  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet), and a page for what the printer is doing.
+  (Klipper/Moonraker, OctoPrint, PrusaLink, Duet, Bambu Lab), and a page for what the printer is doing.
 * `native/` – how `liborcacore.so` is built:
   * `docker/Dockerfile` – build container (Debian trixie + cmake/ninja/autotools), used with NDK r27d.
   * `toolchains/<abi>.cmake` – NDK toolchain wrappers (API 28, c++_static).
@@ -365,7 +375,9 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   the API key).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
-* Bambu Lab LAN printing, Creality Print on
+* Bambu Lab: the video of the X1, P2S and H2 series, printing through Bambu's cloud, loading and unloading filament, and
+  which AMS feeds which nozzle on printers with two.
+* Creality Print on
   stock firmware, ElegooLink, and a layout for a phone held sideways (phones stay upright; tablets rotate).
 
 ## Checked on
@@ -479,6 +491,12 @@ Cuts at an angle were checked on the VM (0.18.0): twelve through the app's own e
 turned, stretched and mirrored models, with pegs and dowels: both pieces closed, each on its own side of the plane to
 0.002 mm, adding up to the whole, connectors of the right volume square to the face. One made in the app was sliced,
 the top piece printing its first layer over the whole cut face. None was printed.
+Bambu Lab printing was written from what others have published about these printers (OpenBambuAPI, the Home Assistant
+integration, OrcaSlicer's own code) and checked on the VM (0.23.0) against a stand-in for a P1S made of a real MQTT server, a
+real FTP server that insists on one TLS session as the printers do, and a script that answers like the printer: finding it,
+a wrong access code, Developer Mode off, a changed certificate, a three-colour plate, another spool than the
+one proposed, the spool holder, starting a file again, every control, the camera, orders refused or not answered, and the notification at the end.
+**No real Bambu Lab printer has been tried**: if you have one, please say how it went.
 The painting tools were checked on the VM (0.22.0): 23 checks through the app's own engine against areas and heights worked
 out by hand (bands on turned, stretched, mirrored, scaled and many-part models and on a ball of 357,000 triangles, gaps, the
 flat brush, painting in a cavity), and a band painted in the app from 5 to 24 mm was sliced: the walls change filament at

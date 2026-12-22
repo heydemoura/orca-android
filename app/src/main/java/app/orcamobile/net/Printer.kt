@@ -85,11 +85,13 @@ abstract class Printer(protected val cfg: HostConfig) {
     protected val http = PrintHost(cfg)
     val address: String = cfg.url.removePrefix("http://").removePrefix("https://").trimEnd('/')
     /** Where the printer's own web page is. */
-    open val webPage: String get() = http.base
+    open val webPage: String? get() = http.base
     abstract val can: Set<Can>
     /** How far speed and flow can be turned, percent. */
     open val speeds: IntRange = 30..200
     open val flows: IntRange = 80..120
+    /** The speeds a printer has that knows only some, by their names there; null when any percentage will do. */
+    open val paces: List<Pair<String, Int>>? = null
     /** The printer takes fan, speed and flow but doesn't report them: they show as not known until they were set from here. */
     open val guesses: Boolean = false
     /** What it takes to go on after an emergency stop. */
@@ -213,6 +215,7 @@ abstract class Printer(protected val cfg: HostConfig) {
             HostType.OctoPrint -> OctoPrint(cfg)
             HostType.PrusaLink -> PrusaLink(cfg)
             HostType.Duet -> Duet(cfg)
+            HostType.Bambu -> Bambu(cfg)
         }
 
         /** For a printer that doesn't say how hot it may get. */

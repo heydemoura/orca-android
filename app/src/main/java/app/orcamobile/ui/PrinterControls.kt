@@ -110,7 +110,9 @@ internal fun ControlsCard(st: PrinterStatus, moon: Printer, pending: String?, on
         val idle = pending == null
         if (Can.Fan in moon.can && (st.fan != null || moon.guesses)) Dial("Part fan", st.fan?.let { (it * 100).roundToInt() }, 0, 0..100, 5, idle) { v -> onCommand("fan") { moon.setFan(v / 100f) } }
         if (st.active) {
-            if (Can.Speed in moon.can && (st.speed != null || moon.guesses)) Dial("Speed", st.speed?.let { (it * 100).roundToInt() }, 100, moon.speeds, 5, idle) { v -> onCommand("speed") { moon.setSpeed(v) } }
+            val paces = moon.paces
+            if (paces != null) Paces(paces, st.speed?.let { (it * 100).roundToInt() }, idle) { v -> onCommand("speed") { moon.setSpeed(v) } }
+            else if (Can.Speed in moon.can && (st.speed != null || moon.guesses)) Dial("Speed", st.speed?.let { (it * 100).roundToInt() }, 100, moon.speeds, 5, idle) { v -> onCommand("speed") { moon.setSpeed(v) } }
             if (Can.Flow in moon.can && (st.flow != null || moon.guesses)) Dial("Flow", st.flow?.let { (it * 100).roundToInt() }, 100, moon.flows, 1, idle) { v -> onCommand("flow") { moon.setFlow(v) } }
             st.zOffset?.takeIf { Can.NozzleHeight in moon.can }?.let { z ->
                 Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -133,8 +135,9 @@ internal fun ControlsCard(st: PrinterStatus, moon: Printer, pending: String?, on
         if (moon.guesses && (st.fan == null || (st.active && (st.speed == null || st.flow == null)))) Text("A dash means the printer doesn't say what it is set to now. It can still be changed.",
             Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (!st.active && Can.Move in moon.can) MovePad(st, moon, pending, onCommand)
-        HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-        TextButton(onClick = { confirmStop = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+        // where nothing can be cut off from here, the printer's own switch has to do
+        if (Can.Stop in moon.can) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        if (Can.Stop in moon.can) TextButton(onClick = { confirmStop = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Icon(Icons.Outlined.Dangerous, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Emergency stop")
         }
     }
@@ -160,6 +163,16 @@ private fun Dial(label: String, now: Int?, rest: Int, range: IntRange, step: Int
         Slider(shown.coerceIn(range).toFloat(), { held = ((it / step).roundToInt() * step).coerceIn(range) }, Modifier.weight(1f).semantics { contentDescription = label }, enabled = enabled,
             valueRange = range.first.toFloat()..range.last.toFloat(), onValueChangeFinished = { held?.let { if (it != now) onSet(it) else held = null } })
         Text(if (held == null && now == null) "–" else "$shown %", Modifier.width(60.dp), style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.End, maxLines = 1)
+    }
+}
+
+/** The speeds of a printer that has a few of them by name. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Paces(all: List<Pair<String, Int>>, now: Int?, enabled: Boolean, onSet: (Int) -> Unit) {
+    Text("Speed", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodyMedium)
+    FlowRow(Modifier.padding(top = 2.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        for ((name, percent) in all) FilterChip(now != null && abs(now - percent) < 8, { onSet(percent) }, label = { Text(name) }, enabled = enabled)
     }
 }
 

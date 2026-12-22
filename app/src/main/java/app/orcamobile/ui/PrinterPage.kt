@@ -224,9 +224,9 @@ fun PrinterScreen(s: AppState) {
             box?.let { SpoolsCard(s, it) { boxAsked++ } }
             shelf?.let { ShelfCard(s, it, busy = pending != null, alone = box == null, onChoose = { choosing = true }) { shelfAsked++ } }
             val ctx = LocalContext.current
-            ListRow("The printer's own web page", moon.webPage, Icons.AutoMirrored.Outlined.OpenInNew) {
-                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(moon.webPage))) }.onFailure { s.toast = "No app here opens web pages" }
-            }
+            moon.webPage?.let { page -> ListRow("The printer's own web page", page, Icons.AutoMirrored.Outlined.OpenInNew) {
+                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page))) }.onFailure { s.toast = "No app here opens web pages" }
+            } }
         }
     }
     val target = heating
@@ -342,7 +342,7 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
                 )
                 if (st.printSeconds >= 60) add("Printing for ${span(st.printSeconds)}")
             }
-            "complete" -> add("Took ${span(st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds)}" + (layers?.let { " · $it layers" } ?: ""))
+            "complete" -> listOfNotNull((st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds).takeIf { it > 0 }?.let { "Took ${span(it)}" }, layers?.let { "$it layers" }).joinToString(" · ").let { if (it.isNotEmpty()) add(it) }
             "ended" -> add("The printer doesn't say whether it was finished or stopped.")
             "cancelled" -> if (st.printSeconds >= 60) add("Stopped after ${span(st.printSeconds)}")
         }

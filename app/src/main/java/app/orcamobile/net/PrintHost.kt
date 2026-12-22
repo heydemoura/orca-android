@@ -15,6 +15,7 @@ enum class HostType(val label: String, val hint: String) {
     OctoPrint("OctoPrint", "http://octopi.local"),
     PrusaLink("PrusaLink", "http://192.168.1.60"),
     Duet("Duet / RepRapFirmware", "http://192.168.1.70"),
+    Bambu("Bambu Lab (local network)", "192.168.1.80"),
 }
 
 data class HostConfig(
@@ -64,6 +65,7 @@ class PrintHost(private val cfg: HostConfig) {
             val key = duetConnect()
             if (key == null) { runCatching { get("/rr_disconnect") }; "RepRapFirmware $duetBoard" } else "Duet (SBC mode)"
         }
+        HostType.Bambu -> Bambu(cfg).test()
     }
 
     private var duetBoard = "board"
@@ -124,17 +126,17 @@ class PrintHost(private val cfg: HostConfig) {
 
     /**
      * Sends [file] to the printer. What goes wrong on the way is said in words a person can act on: the network's own
-     * ("Connection reset", "ECONNREFUSED") tell them nothing.
+     * ("Connection reset", "ECONNREFUSED") tell them nothing. [bambu]: what a Bambu Lab printer has to be told to start it.
      */
-    fun upload(file: File, remoteName: String, startPrint: Boolean, onProgress: (Float) -> Unit): Sent {
+    fun upload(file: File, remoteName: String, startPrint: Boolean, bambu: BambuJob? = null, onProgress: (Float) -> Unit): Sent {
         var leaving = false   // some of the file has left the phone
         try {
-            return send(file, remoteName, startPrint) { p -> leaving = true; onProgress(p) }
+            return send(file, remoteName, startPrint, bambu) { p -> leaving = true; onProgress(p) }
         } catch (e: java.io.IOException) {
             val host = runCatching { URL(base).host }.getOrDefault(base)
             throw PrintHostException(when {
                 e is java.net.UnknownHostException -> "Can't find \"$host\" on the network. Try the printer's IP address."
-                e is javax.net.ssl.SSLException -> "Secure connection to $host failed. Try http:// instead of https://."
+                e is javax.net.ssl.SSLException && cfg.type != HostType.Bambu -> "Secure connection to $host failed. Try http:// instead of https://."
                 !leaving -> "Can't reach $host. Is the printer on, and is this phone on the same Wi-Fi?"
                 e is java.net.SocketTimeoutException -> "$host stopped answering while the file was on its way. Send it again once the printer is back."
                 else -> "The connection to $host was cut while the file was on its way. Send it again."
@@ -142,7 +144,7 @@ class PrintHost(private val cfg: HostConfig) {
         }
     }
 
-    private fun send(file: File, remoteName: String, startPrint: Boolean, onProgress: (Float) -> Unit): Sent {
+    private fun send(file: File, remoteName: String, startPrint: Boolean, bambu: BambuJob?, onProgress: (Float) -> Unit): Sent {
         when (cfg.type) {
             HostType.OctoPrint -> multipart("/api/files/local", file, remoteName, mapOf("print" to startPrint.toString(), "select" to startPrint.toString()), onProgress)
             HostType.Moonraker -> {
@@ -157,6 +159,12 @@ class PrintHost(private val cfg: HostConfig) {
                         else -> Sent.NotStarted
                     }
                 }
+            }
+            HostType.Bambu -> {
+                val printer = Bambu(cfg)
+                printer.upload(file, remoteName, onProgress)
+                Bambu.noted(Bambu.hostOf(cfg), file)
+                if (startPrint) return if (printer.print("/$remoteName", 1, bambu ?: throw PrintHostException("The file is on the printer. Start it on the printer's screen."))) Sent.Started else Sent.NotStarted
             }
             HostType.PrusaLink -> {
                 val c = open("/api/v1/files/${prusaStorage()}/" + enc(remoteName), "PUT")

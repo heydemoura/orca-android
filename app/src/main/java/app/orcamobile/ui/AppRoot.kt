@@ -50,9 +50,11 @@ import app.orcamobile.Screen
 import app.orcamobile.Sheet
 import app.orcamobile.Tower
 import app.orcamobile.model.PlacedObject
+import app.orcamobile.net.HostType
 import app.orcamobile.net.PrintHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
@@ -478,6 +480,7 @@ fun PreviewScreen(s: AppState) {
     var scrubbing by remember { mutableStateOf(false) }
     var legend by remember { mutableStateOf(false) }
     var confirmPrint by remember { mutableStateOf(false) }
+    val share = rememberCoroutineScope()
     val ctx = LocalContext.current
     Box(Modifier.fillMaxSize()) {
         Viewer3D(s, preview = true, maxLayer = top, scrubbing = scrubbing, modifier = Modifier.fillMaxSize())
@@ -540,9 +543,12 @@ fun PreviewScreen(s: AppState) {
                     Text(if (s.uploadProgress < 1f) "Sending to printer… ${(s.uploadProgress * 100).toInt()}%" else "Waiting for the printer's answer…", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 6.dp))
                 } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = {
-                        val f = s.gcodeFile ?: return@IconButton
-                        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
-                        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/x.gcode").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share G-code"))
+                        share.launch {
+                            val f = s.shareable() ?: return@launch
+                            val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+                            val type = if (f.name.endsWith(".3mf")) "model/3mf" else "text/x.gcode"
+                            ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share G-code"))
+                        }
                     }) { Icon(Icons.Outlined.Share, "Share G-code") }
                     OutlinedButton(onClick = { s.send(false) }, Modifier.weight(1f), contentPadding = PaddingValues(vertical = 14.dp)) {
                         Icon(Icons.Outlined.Upload, null); Spacer(Modifier.width(6.dp)); Text("Upload")
@@ -590,10 +596,15 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
     var answer by remember { mutableStateOf<Result<PrintHost.State?>?>(null) }
     // where the spools in the printer's filament box differ from what the plate was sliced for
     var spools by remember { mutableStateOf<List<String>>(emptyList()) }
+    // a Bambu Lab printer has to be told which of its spools each filament comes from
+    val bambu = s.host.type == HostType.Bambu
+    var plan by remember { mutableStateOf<BambuPlan?>(null) }
     LaunchedEffect(attempt) {
         answer = null
-        val asked = withContext(Dispatchers.IO) { runCatching { host.state() } }
-        spools = if (asked.getOrNull() is PrintHost.State.Ready) s.spoolNotes() else emptyList()
+        var asked = withContext(Dispatchers.IO) { runCatching { host.state() } }
+        if (bambu && asked.getOrNull() is PrintHost.State.Ready)
+            runCatching { BambuPlan.of(s) }.onSuccess { plan = it }.onFailure { asked = Result.failure(it) }
+        else spools = if (asked.getOrNull() is PrintHost.State.Ready) s.spoolNotes() else emptyList()
         answer = asked
     }
     val a = answer
@@ -606,6 +617,7 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
         title = {
             Text(when {
                 a == null -> "Checking the printer"
+                failure is OtherPlate -> "This plate is for another printer"
                 failure != null -> "No answer from the printer"
                 state is PrintHost.State.Busy -> "The printer is busy"
                 state is PrintHost.State.NotReady -> "The printer isn't ready"
@@ -636,18 +648,20 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
                         }
                         for (line in spools) Text(line, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
                     }
+                    plan?.let { BambuChoices(it) }
                 }
             }
         },
         confirmButton = {
             when {
                 a == null -> Button(onClick = {}, enabled = false) { Text("Start print") }
+                failure is OtherPlate -> Button(onClick = onClose) { Text("OK") }
                 failure != null -> Button(onClick = { attempt++ }) { Text("Try again") }
                 uploadOnly -> Button(onClick = { onClose(); s.send(false) }) { Text("Upload only") }
-                else -> Button(onClick = { onClose(); s.send(true) }) { Text("Start print") }
+                else -> Button(onClick = { onClose(); plan?.keep(s); s.send(true, plan?.job()) }, enabled = plan?.complete != false) { Text("Start print") }
             }
         },
-        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+        dismissButton = { if (failure !is OtherPlate) TextButton(onClick = onClose) { Text("Cancel") } },
     )
 }
 

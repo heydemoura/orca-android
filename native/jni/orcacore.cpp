@@ -26,6 +26,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/log/core.hpp>
 #include <boost/nowide/convert.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/log/expressions.hpp>
 #include <boost/log/trivial.hpp>
 #include <nlohmann/json.hpp>
@@ -3219,6 +3220,134 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
     return calib;
 }
 
+// ---------------------------------------------------------------- a sliced plate for a Bambu Lab printer
+// Bambu's own code for a filament ("GFL99"), which its printers and spools go by; Orca gives them
+// other codes and keeps a table of which is which. A filament that isn't in it goes by its own.
+std::string bambu_filament_code(const std::string& id)
+{
+    static std::map<std::string, std::string> table;
+    static bool read = false;
+    if (!read) {
+        read = true;
+        try {
+            boost::nowide::ifstream file(resources_dir() + "/printers/bambu_filament_ids.json");
+            const json doc = json::parse(file);
+            for (const auto& [orca, row] : doc.at("filaments").items()) table[orca] = row.at("bambu_id").get<std::string>();
+        } catch (const std::exception& e) { LOGE("Bambu's filament codes: %s", e.what()); }
+    }
+    auto it = table.find(id);
+    return it == table.end() ? id : it->second;
+}
+
+// Where the first layer of everything on the plate lies, as the desktop tells such a printer.
+PlateBBoxData first_layer_places(const Print& print, const GCodeProcessorResult& gres)
+{
+    PlateBBoxData out;
+    out.is_seq_print     = print.config().print_sequence.value == PrintSequence::ByObject;
+    out.first_extruder   = print.get_tool_ordering().first_extruder();
+    out.bed_type         = bed_type_to_gcode_string(print.config().curr_bed_type.value);
+    out.first_layer_time = gres.initial_layer_time;
+    out.nozzle_diameter  = float(print.config().nozzle_diameter.get_at(out.first_extruder));
+    BoundingBoxf all;
+    BBoxData one;
+    for (const PrintObject* obj : print.objects()) {
+        const auto bb = unscaled(const_cast<PrintObject*>(obj)->get_first_layer_bbox(one.area, one.layer_height, one.name));
+        all.merge(bb);
+        one.area *= SCALING_FACTOR * SCALING_FACTOR;
+        one.id   = obj->id().id;
+        one.bbox = {bb.min.x(), bb.min.y(), bb.max.x(), bb.max.y()};
+        out.bbox_objs.push_back(one);
+    }
+    if (print.has_wipe_tower())
+        if (const auto corners = print.first_layer_wipe_tower_corners(); corners.size() > 2) {
+            const auto bb = unscaled(BoundingBox(corners[0], corners[2]));
+            all.merge(bb);
+            one.name = "wipe_tower"; one.id = 1000;
+            one.bbox = {bb.min.x(), bb.min.y(), bb.max.x(), bb.max.y()};
+            out.bbox_objs.push_back(one);
+        }
+    out.bbox_all = {all.min.x(), all.min.y(), all.max.x(), all.max.y()};
+    return out;
+}
+
+// Bambu Lab printers take a sliced plate as a package (".gcode.3mf") that says beside the G-code
+// what is in it: the filaments, the objects, the time, the pictures. All of that is known only while
+// the plate is sliced, so it is written then, with an empty G-code: the app puts the real one in, and
+// its checksum, when the plate is sent or shared, and a plate that never is costs nothing.
+void write_package(const std::string& path, Model& model, const Print& print, GCodeProcessorResult& gres, const Setup& setup)
+{
+    struct Scratch {
+        Model& model; std::string stub;
+        ~Scratch() {
+            boost::system::error_code ec;
+            fs::remove(stub, ec);
+            try { model.remove_backup_path_if_exist(); } catch (...) {}
+        }
+    } scratch{model, path + ".stub"};
+    model.set_backup_path(path + ".work");
+    { std::ofstream stub(scratch.stub); stub << ";\n"; }
+
+    DynamicPrintConfig config = setup.for_print;
+    for (const char* key : {"print_host", "print_host_webui", "printhost_apikey", "printhost_cafile", "printhost_user", "printhost_password", "printhost_port"})
+        config.erase(key);
+
+    PlateData plate;
+    plate.plate_index = 0;
+    for (size_t o = 0; o < model.objects.size(); ++o)
+        for (size_t i = 0; i < model.objects[o]->instances.size(); ++i) plate.objects_and_instances.emplace_back(int(o), int(i));
+    plate.gcode_file       = scratch.stub;
+    plate.is_sliced_valid  = true;
+    plate.gcode_prediction = std::to_string(int(gres.print_statistics.modes[size_t(PrintEstimatedStatistics::ETimeMode::Normal)].time));
+    char grams[32];
+    snprintf(grams, sizeof grams, "%.2f", print.print_statistics().total_weight);
+    plate.gcode_weight            = grams;
+    plate.first_layer_time        = std::to_string(gres.initial_layer_time);
+    plate.toolpath_outside        = gres.toolpath_outside;
+    plate.timelapse_warning_code  = gres.timelapse_warning_code;
+    plate.is_label_object_enabled = gres.label_object_enabled;
+    plate.is_support_used         = print.is_support_used();
+    plate.limit_filament_maps     = gres.limit_filament_maps;
+    plate.layer_filaments         = gres.layer_filaments;
+    plate.filament_change_sequence = gres.filament_change_sequence;
+    plate.nozzle_change_sequence  = gres.nozzle_change_sequence;
+    plate.optimal_assignment      = gres.optimal_assignment;
+    plate.filament_maps           = print.get_filament_maps();
+    const std::string model_name  = text_of(config, "printer_model");
+    for (const auto& vendor : g_bundle->vendors)
+        for (const auto& m : vendor.second.models)
+            if (m.name == model_name) plate.printer_model_id = m.model_id;
+    if (const auto* o = config.option<ConfigOptionFloats>("nozzle_diameter")) plate.nozzle_diameters = o->serialize();
+
+    PlateBBoxData places = first_layer_places(print, gres);
+    const std::vector<std::string> ids = texts_of(config, "filament_ids"), colours = texts_of(config, "filament_colour");
+    plate.parse_filament_info(&gres);
+    for (FilamentInfo& f : plate.slice_filaments_info) {
+        std::string shown;
+        f.type        = config.get_filament_type(shown, f.id);
+        f.filament_id = size_t(f.id) < ids.size() ? bambu_filament_code(ids[f.id]) : std::string();
+        f.color       = size_t(f.id) < colours.size() ? colours[f.id] : std::string("#FFFFFF");
+        places.filament_ids.push_back(f.id);
+        places.filament_colors.push_back(f.color);
+    }
+
+    std::vector<Rgba> paints;
+    for (const std::string& c : colours) paints.push_back(parse_colour(c));
+    ThumbnailData picture = draw_picture(picture_meshes(model, paints), 512, 512);
+    if (picture.is_valid()) plate.plate_thumbnail = picture;
+
+    StoreParams params;
+    params.path   = path.c_str();
+    params.model  = &model;
+    params.config = &config;
+    params.plate_data_list.push_back(&plate);
+    params.export_plate_idx = 0;
+    params.thumbnail_data.push_back(&picture);
+    params.no_light_thumbnail_data.push_back(&picture);
+    params.id_bboxes.push_back(&places);
+    params.strategy = SaveStrategy::Silence | SaveStrategy::SkipModel | SaveStrategy::WithGcode | SaveStrategy::SkipAuxiliary | SaveStrategy::Zip64;
+    if (!store_bbs_3mf(params) || !fs::exists(path)) throw Slic3r::RuntimeError("the package couldn't be written");
+}
+
 // What Print::validate() refused, with enough to let the app offer the way out.
 struct ValidationError : std::runtime_error {
     StringExceptionType type;
@@ -3294,7 +3423,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
         if (print.empty()) throw Slic3r::RuntimeError("Nothing to slice: is the model inside the build plate?");
 
         GCodeProcessorResult gres;
-        std::string path;
+        std::string path, package;
         try {
             print.process();
             progress(90, "Generating G-code");
@@ -3310,6 +3439,11 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
                 return list;
             };
             path = print.export_gcode(req["output"].get<std::string>(), &gres, pictures);
+            // Without its package a plate can still be saved and shared as G-code: failing at it is no reason to lose the slice.
+            if (req.contains("package") && is_bbl(config)) try {
+                package = req["package"].get<std::string>();
+                write_package(package, model, print, gres, setup);
+            } catch (const std::exception& e) { LOGE("package: %s", e.what()); package.clear(); }
         } catch (const SlicingErrors& e) {
             // Its own text is just "Errors": what went wrong is said per object, and models that
             // share a name and a fault say it once.
@@ -3364,6 +3498,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
                       {"filamentMm", ps.total_used_filament}, {"warnings", w}, {"filaments", usage}, {"tower", tower},
                       {"toolChanges", ps.total_toolchanges}};
         if (calib) result["calibHeight"] = calib_height;
+        if (!package.empty()) result["package"] = package;
         progress(100, "Done");
     } catch (const CanceledException&) {
         g_print = nullptr;

@@ -423,13 +423,6 @@ fun ConnectionSheet(s: AppState) {
     Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState())) {
         Text("Printer connection", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         Text("Where Orca Mobile sends G-code on your network.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (s.isBbl) {
-            Spacer(Modifier.height(12.dp))
-            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Text("Bambu Lab printers use their own LAN protocol, which this app doesn't speak yet. You can slice and share the file, or send it to a printer running one of the systems below.",
-                    Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
-            }
-        }
         val ctx = LocalContext.current
         val discovery = remember { PrinterDiscovery(ctx) }
         DisposableEffect(Unit) { discovery.start(); onDispose { discovery.stop() } }
@@ -451,7 +444,12 @@ fun ConnectionSheet(s: AppState) {
         OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("Address") }, placeholder = { Text(type.hint) }, singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
         Spacer(Modifier.height(8.dp))
-        if (type == HostType.Duet) {
+        if (type == HostType.Bambu) {
+            OutlinedTextField(pw, { pw = it.trim() }, Modifier.fillMaxWidth(), label = { Text("Access code") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
+            Text("On the printer's screen, in its network settings: turn on LAN Only Mode, then Developer Mode. Without the second, newer firmware takes orders only from Bambu's own apps. The address and the access code are shown there too.",
+                Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else if (type == HostType.Duet) {
             OutlinedTextField(pw, { pw = it }, Modifier.fillMaxWidth(), label = { Text("Password (blank = reprap)") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
         } else {
             OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text(if (type == HostType.Moonraker) "API key (optional)" else "API key") }, singleLine = true)
