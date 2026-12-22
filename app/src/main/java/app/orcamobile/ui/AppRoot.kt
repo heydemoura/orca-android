@@ -632,7 +632,7 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
                         Row(Modifier.padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Outlined.WarningAmber, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.tertiary)
                             Spacer(Modifier.width(8.dp))
-                            Text("The printer's spools don't match", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
+                            Text("Look at the printer's spools first", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
                         }
                         for (line in spools) Text(line, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
                     }

@@ -65,8 +65,8 @@ class HeatLimits(val nozzle: Int, val bed: Int, val chamber: Int?, val told: Boo
  */
 data class RemoteFile(val name: String, val size: Long, val modified: Double, val path: String = name)
 
-/** A macro of the printer's own configuration: its name, what its author says it does, and what the printer calls it. */
-data class Macro(val name: String, val about: String, val path: String = name)
+/** A macro of the printer's own configuration: its name, what its author says it does, what the printer calls it, and the values it takes. */
+data class Macro(val name: String, val about: String, val path: String = name, val values: List<MacroValue> = emptyList())
 
 /** A print the printer remembers. [began] in seconds since 1970. */
 data class PastPrint(val name: String, val end: End, val began: Double, val seconds: Double, val filamentMm: Double?) {
@@ -74,7 +74,7 @@ data class PastPrint(val name: String, val end: End, val began: Double, val seco
 }
 
 /** What can be changed on a printer from its page. The systems differ in what they let others do. */
-enum class Can { Heat, Fan, Speed, Flow, NozzleHeight, Move, Stop, Macros, History }
+enum class Can { Heat, Fan, Speed, Flow, NozzleHeight, Move, Stop, Macros, History, Console }
 
 /**
  * A printer on the network: what it is doing and what it can be told to do. One of these for each kind of [HostType].
@@ -108,6 +108,16 @@ abstract class Printer(protected val cfg: HostConfig) {
     /** The prints it has made, the latest first; null when it keeps no list. */
     open fun history(): List<PastPrint>? = null
 
+    /** What went to and fro on the printer's console lately, the latest last. */
+    open fun console(): List<ConsoleLine> = emptyList()
+    /** The commands the printer explains, with what it says of them. */
+    open fun commands(): Map<String, String> = emptyMap()
+
+    /** The spool manager the printer is tied to; null for a printer without one. */
+    open fun shelf(): SpoolShelf? = null
+    /** The spools it looks after, those put away left out. */
+    open fun keptSpools(): List<KeptSpool> = emptyList()
+
     // ---------------- commands ----------------
     abstract fun pause()
     abstract fun resume()
@@ -130,7 +140,12 @@ abstract class Printer(protected val cfg: HostConfig) {
     open fun emergencyStop() = no()
     /** What [Stopped.fix] promises. */
     open fun recover() = no()
-    open fun run(macro: Macro) = no()
+    /** Runs [macro] with what was given for its values, by name; the rest is the macro's own. */
+    open fun run(macro: Macro, values: Map<String, String> = emptyMap()) = no()
+    /** Sends a line typed by hand. What the printer says to it is for [console] to show. */
+    open fun send(gcode: String) = no()
+    /** Has the prints counted against the spool with this number, or against none. */
+    open fun useSpool(id: Int?) = no()
     private fun no(): Unit = throw PrintHostException("This printer can't be told that from here")
 
     // ---------------- the camera ----------------

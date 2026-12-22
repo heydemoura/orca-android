@@ -261,8 +261,8 @@ class PrintHost(private val cfg: HostConfig) {
     internal fun get(path: String, quick: Boolean = false): String = check(open(path, "GET", if (quick) 8000 else 120000))
 
     /** A command with nothing to send but its address. The printer answers once it has carried it out, which can take a while. */
-    internal fun post(path: String): String {
-        val c = open(path, "POST")
+    internal fun post(path: String, patience: Int = 120000): String {
+        val c = open(path, "POST", patience)
         c.setFixedLengthStreamingMode(0)
         c.doOutput = true
         c.outputStream.close()

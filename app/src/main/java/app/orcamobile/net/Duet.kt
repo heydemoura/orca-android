@@ -14,7 +14,7 @@ import java.util.Locale
  * only when the counter it keeps for that part has moved, the way its own web page does it.
  */
 class Duet(cfg: HostConfig) : Printer(cfg) {
-    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.NozzleHeight, Can.Move, Can.Stop, Can.Macros)
+    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.NozzleHeight, Can.Move, Can.Stop, Can.Macros, Can.Console)
     override val afterStop = "The board has to be reset before the printer does anything again."
     private var connected = false
     private var alone = true
@@ -202,7 +202,26 @@ class Duet(cfg: HostConfig) : Printer(cfg) {
     private fun last(line: String) { session { if (alone) http.get("/rr_gcode?gcode=$line", quick = true) else http.post("/machine/code?async=true", line) }; connected = false }
 
     override fun macros(): List<Macro> = list(MACROS) { true }.map { Macro(it.name.removeSuffix(".g"), "", it.name) }.sortedBy { it.name.lowercase() }
-    override fun run(macro: Macro) = gcode("M98 P\"${MACROS + macro.path}\"")
+    override fun run(macro: Macro, values: Map<String, String>) = gcode("M98 P\"${MACROS + macro.path}\"")
+
+    // The board keeps no record of its console: this one is the app's own, for as long as the page is open.
+    private val talk = ArrayList<ConsoleLine>()
+    private fun note(text: String, sent: Boolean = false) = synchronized(talk) {
+        for (l in text.lines().map { it.trim() }.filter { it.isNotEmpty() && it != "ok" }) talk.add(ConsoleLine(l,
+            if (sent) ConsoleLine.Kind.Sent else if (l.startsWith("Error", true)) ConsoleLine.Kind.Error else ConsoleLine.Kind.Said, System.currentTimeMillis() / 1000.0))
+        while (talk.size > 300) talk.removeAt(0)
+    }
+    override fun send(gcode: String) {
+        note(gcode, sent = true)
+        val line = gcode.trim()
+        if (line.uppercase() in setOf("M112", "M999")) return last(line)
+        session { if (alone) http.get("/rr_gcode?gcode=" + http.enc(line)) else note(http.post("/machine/code", line)) }
+    }
+    /** A board on its own hands out what it has said since it was last asked. */
+    override fun console(): List<ConsoleLine> {
+        session { if (alone) note(http.get("/rr_reply", quick = true)) }
+        return synchronized(talk) { talk.toList() }
+    }
 
     override fun files(): List<RemoteFile> = list(ROOT, ::isGcode).sortedByDescending { it.modified }
 

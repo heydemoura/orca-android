@@ -95,6 +95,10 @@ fun PrinterScreen(s: AppState) {
     var files by remember { mutableStateOf(false) }
     var macros by remember { mutableStateOf(false) }
     var past by remember { mutableStateOf(false) }
+    var console by remember { mutableStateOf(false) }
+    var shelf by remember(moon) { mutableStateOf<Shelf?>(null) }
+    var shelfAsked by remember(moon) { mutableIntStateOf(0) }
+    var choosing by remember { mutableStateOf(false) }
     val context = LocalContext.current
     // whether the end of a print is told with a notification (see PrintWatch)
     var told by remember { mutableStateOf(PrintWatch.wanted(context)) }
@@ -136,6 +140,10 @@ fun PrinterScreen(s: AppState) {
         if (!ready) return@LaunchedEffect
         box = withContext(Dispatchers.IO) { runCatching { moon.filaments() }.getOrNull() }
     }
+    // Spoolman doesn't need the printer to be ready either; what is left on the spool is asked again when a print begins or ends
+    LaunchedEffect(moon, st != null, watched, shelfAsked) {
+        if (st != null) withContext(Dispatchers.IO) { runCatching { Shelf.of(moon) } }.onSuccess { shelf = it }
+    }
     // the camera doesn't need the printer to be ready: it is there to look at one that has stopped, too
     val answered = st != null
     LaunchedEffect(moon, answered) {
@@ -148,6 +156,15 @@ fun PrinterScreen(s: AppState) {
             r.exceptionOrNull()?.let { s.toast = it.message ?: "The printer didn't take that" }
             if (r.isSuccess && (word == "cancel" || word == "stop")) PrintWatch.forget(context.applicationContext)
             pending = null; kick++
+        }
+    }
+
+    /** A macro can take many minutes: the rest of the page stays usable meanwhile, and only its failing is told. */
+    fun letRun(name: String, run: () -> Unit) {
+        s.toast = "$name was sent to the printer"
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching(run) }.exceptionOrNull()?.let { s.toast = it.message ?: "The printer didn't take that" }
+            kick++
         }
     }
 
@@ -192,13 +209,15 @@ fun PrinterScreen(s: AppState) {
             }
             if (st != null && st.ready) {
                 Temperatures(st, Can.Heat in moon.can) { heating = it }
-                if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
+                if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History && it != Can.Console } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
             }
             if (st != null) ListRow("Files on the printer", "Print one again, or make room", Icons.Outlined.Folder) { files = true }
-            if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Terminal) { macros = true }
+            if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Bolt) { macros = true }
+            if (st != null && Can.Console in moon.can) ListRow("Console", "Send G-code, read the answers", Icons.Outlined.Terminal) { console = true }
             if (st != null && Can.History in moon.can) ListRow("Print history", "How past prints ended", Icons.Outlined.History) { past = true }
             if (camera) CameraCard(moon)
             box?.let { SpoolsCard(s, it) { boxAsked++ } }
+            shelf?.let { ShelfCard(s, it, busy = pending != null, alone = box == null, onChoose = { choosing = true }) { shelfAsked++ } }
             val ctx = LocalContext.current
             ListRow("The printer's own web page", moon.webPage, Icons.AutoMirrored.Outlined.OpenInNew) {
                 runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(moon.webPage))) }.onFailure { s.toast = "No app here opens web pages" }
@@ -214,8 +233,13 @@ fun PrinterScreen(s: AppState) {
         files = false
         command("start") { moon.start(f.path); PrintWatch.begin(context.applicationContext, s.host, f.name) }
     }
-    if (macros) MacrosSheet(moon, printing = st?.active == true, onClose = { macros = false }) { m -> macros = false; command("macro") { moon.run(m) } }
+    if (macros) MacrosSheet(moon, printing = st?.active == true, onClose = { macros = false }) { m, values -> macros = false; letRun(m.name) { moon.run(m, values) } }
     if (past) HistorySheet(moon) { past = false }
+    if (console) ConsoleSheet(moon, printing = st?.active == true) { console = false; kick++ }
+    if (choosing) shelf?.let { sh -> ShelfSheet(sh, onClose = { choosing = false }) { id ->
+        choosing = false
+        if (id != sh.state.active) command("spool") { try { moon.useSpool(id) } finally { shelfAsked++ } }
+    } }
     if (confirmCancel) AlertDialog(
         onDismissRequest = { confirmCancel = false },
         icon = { Icon(Icons.Outlined.Cancel, null, tint = MaterialTheme.colorScheme.error) },
@@ -505,10 +529,11 @@ fun SpoolsDialog(s: AppState, offer: SpoolOffer) {
     AlertDialog(
         onDismissRequest = { s.spoolOffer = null },
         icon = { Icon(Icons.Outlined.Sync, null) },
-        title = { Text("Use the printer's filaments?") },
+        title = { Text(if (box.kind == FilamentBox.SPOOLMAN) "Use this spool on the plate?" else "Use the printer's filaments?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("${box.kind}. Each place becomes the plate's filament of the same number, so a model prints from the spool it was given.")
+                if (box.kind == FilamentBox.SPOOLMAN) Text("The spool in use becomes the plate's first filament.")
+                else Text("${box.kind}. Each place becomes the plate's filament of the same number, so a model prints from the spool it was given.")
                 for (p in offer.plan) {
                     if (p.place > top && p.place >= s.slots.size) continue   // nothing there and no slot to speak of
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -520,12 +545,12 @@ fun SpoolsDialog(s: AppState, offer: SpoolOffer) {
                         }
                     }
                 }
-                if (s.slots.size > box.places) Text(
+                if (s.slots.size > box.places) Text(if (box.kind == FilamentBox.SPOOLMAN) "The plate's other filaments stay as they are." else
                     (if (s.slots.size == box.places + 1) "Filament ${s.slots.size} has" else "Filaments ${box.places + 1} to ${s.slots.size} have") + " no place in the printer and stay as they are.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
-        confirmButton = { Button(onClick = { s.spoolOffer = null; s.useSpools(offer) }) { Text("Use them") } },
+        confirmButton = { Button(onClick = { s.spoolOffer = null; s.useSpools(offer) }) { Text(if (box.kind == FilamentBox.SPOOLMAN) "Use it" else "Use them") } },
         dismissButton = { TextButton(onClick = { s.spoolOffer = null }) { Text("Cancel") } },
     )
 }

@@ -30,6 +30,7 @@ import app.orcamobile.model.ModelPart
 import app.orcamobile.model.NO_TRIANGLES
 import app.orcamobile.model.PlacedObject
 import app.orcamobile.net.FilamentBox
+import app.orcamobile.ui.grams
 import app.orcamobile.net.HostConfig
 import app.orcamobile.net.HostType
 import app.orcamobile.net.Moonraker
@@ -3356,7 +3357,27 @@ class AppState(app: Application) : AndroidViewModel(app) {
             spool.color?.let { slot.color = it }
         }
         save(); markDirty()
-        toast = "The plate's filaments are the printer's now"
+        toast = if (offer.box.kind == FilamentBox.SPOOLMAN) "The plate's first filament is the spool in use now" else "The plate's filaments are the printer's now"
+    }
+
+    /** The same for a printer that only knows the spool in use, from Spoolman: its material, and whether enough is left on it. */
+    private suspend fun shelfNotes(): List<String> {
+        if (!asksSpools) return emptyList()
+        val spool = withContext(Dispatchers.IO) { runCatching {
+            val m = Moonraker(host)
+            m.shelf()?.takeIf { it.connected }?.active?.let { id -> m.keptSpools().firstOrNull { it.id == id } }
+        }.getOrNull() } ?: return emptyList()
+        // a plate of several filaments has them changed by hand: which of them is on the printer now isn't known
+        val i = (if (usage.any { it.used }) usage.filter { it.used }.map { it.slot } else objects.flatMap { it.usedSlots() }).distinct().singleOrNull() ?: return emptyList()
+        val notes = ArrayList<String>()
+        if (spool.material.isNotEmpty()) {
+            val box = FilamentBox(FilamentBox.SPOOLMAN, i + 1, listOf(Spool(i, "", spool.material, spool.color)))
+            val p = runCatching { spoolPlan(box) }.getOrNull()?.getOrNull(i)
+            if (p != null && p.kind != "kept") notes += "Filament ${i + 1} is ${p.have.ifEmpty { "another material" }} here, and the spool in use, ${spool.title}, is ${spool.material}."
+        }
+        val takes = usage.firstOrNull { it.slot == i }?.grams ?: 0.0
+        if (spool.left != null && takes > spool.left) notes += "${spool.title} has about ${grams(spool.left.coerceAtLeast(0.0))} left by Spoolman's count, and this plate takes ${grams(takes)}."
+        return notes
     }
 
     /**
@@ -3364,7 +3385,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * when they agree, when the printer has no box or when it doesn't say.
      */
     suspend fun spoolNotes(): List<String> {
-        val box = printerSpools()?.takeIf { it.places > 0 } ?: return emptyList()
+        val box = printerSpools()?.takeIf { it.places > 0 } ?: return shelfNotes()
         val plan = runCatching { spoolPlan(box) }.getOrNull() ?: return emptyList()
         val used = (if (usage.any { it.used }) usage.filter { it.used }.map { it.slot } else objects.flatMap { it.usedSlots() }).toSortedSet()
         return used.mapNotNull { i ->

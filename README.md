@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.19.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.20.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -44,7 +44,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink and Duet, over the local network. |
-| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all four. Temperatures, fan, speed, flow, moving the head and emergency stop on Klipper, OctoPrint and Duet; the camera on Klipper, OctoPrint and PrusaLink; macros on Klipper and Duet; the print history and the spools in a CFS or similar unit on Klipper. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all four. Temperatures, fan, speed, flow, moving the head and emergency stop on Klipper, OctoPrint and Duet; the camera on Klipper, OctoPrint and PrusaLink; macros and the console on Klipper and Duet; values for a macro, the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
@@ -224,8 +224,16 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     move the head. OctoPrint doesn't say how fast the fan turns, which speed is set or whether the axes are homed: a dash
     stands for what isn't known. A Duet needs RepRapFirmware 3; on its own (without a Raspberry Pi) it doesn't say
     whether the last print was finished or stopped, and the page and the notification say so.
-  * **Macros** (Klipper and Duet): those in the printer's configuration, run after a second tap with their own default
-    values. Klipper's helpers (a name starting with `_`) and its replacements for standard commands are left out.
+  * **Macros** (Klipper and Duet): those in the printer's configuration, run after a second tap. On Klipper the values a
+    macro takes are read from its own text (`net/Klipper.kt`) and can be filled in, each with the default it goes by when
+    left empty. Klipper's helpers (a name starting with `_`) and its replacements for standard commands are left out.
+  * **Console** (Klipper and Duet, `ui/PrinterConsole.kt`): what was sent to the printer and what it said, and a line to
+    type G-code in, with Klipper's own commands offered while typing. During a print, and for `M112`, it asks before it
+    sends. Temperature reports that weren't asked for are left out. A Duet keeps no record, so there it starts empty.
+  * **Spoolman** (Klipper with Moonraker's `[spoolman]`, `ui/PrinterShelf.kt`): the spool in use and what is left of it,
+    choosing another or none, and putting it on the plate as the first filament on a printer without a filament box.
+    There the Print dialog also says when the plate takes more than is left or was sliced for another material (for a
+    plate that prints with one filament). Spools are added and edited on Spoolman's own page.
   * **Print history** (Klipper): the last 50 prints, how each ended, how long it took and the filament it used.
   * **Files on the printer**: the G-code it holds, newest first, to start again or delete.
   * **"Tell me when it ends"** (`PrintWatch.kt`): a notification when the print ends, pauses or fails, also with the
@@ -347,8 +355,9 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the page). The
   values a page opens with are the last ones sliced, also after a change of printer ("Back to Orca's values"
   brings that printer's).
-* The printer's page: the console and values for a macro, a Duet's camera, PrusaLink with a user name and password (it
-  takes the API key), webcams that only offer WebRTC (those show as still pictures), and a spool manager (Spoolman).
+* The printer's page: values for a Duet's macro, a console for OctoPrint (it gives its answers only to its own page),
+  a Duet's camera, PrusaLink with a user name and password (it takes the API key), and webcams that only offer WebRTC
+  (those show as still pictures).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
 * Bambu Lab LAN printing, Creality Print on
@@ -454,6 +463,9 @@ two-model plate and for the plate with own settings, shapes and edits; the plate
 a prime tower is refused by both in the same words. The moves themselves are not the same line for line (where
 some paths start differs between the two builds). Not tried: a desktop older than the engine here (the file says
 2.5.4), Bambu Studio, and the desktop of the phone's owner.
+The console, the values of macros and Spoolman were checked on the VM (0.20.0) with stand-ins for a Klipper printer and for
+both kinds of Duet, and Spoolman also with the real Moonraker and Spoolman 0.27.1, without a printer behind them. None of
+it has been tried on a real printer yet.
 Cuts at an angle were checked on the VM (0.18.0): twelve through the app's own engine, in all three directions, on
 turned, stretched and mirrored models, with pegs and dowels: both pieces closed, each on its own side of the plane to
 0.002 mm, adding up to the whole, connectors of the right volume square to the face. One made in the app was sliced,
