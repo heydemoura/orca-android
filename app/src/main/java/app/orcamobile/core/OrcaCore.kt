@@ -110,7 +110,7 @@ object OrcaCore {
     external fun cutMesh(requestJson: String): String
     /**
      * Where connectors can go on a cut that isn't made yet: the request of [cutMesh] without `out`, with joints:{type:
-     * "plug" | "dowel", shape: "round" | "square" | "hexagon", taper, size, depth, gap, count | points:[[u, v]…]} ->
+     * "plug" | "dowel" | "snap", shape: "round" | "square" | "hexagon", taper, size, depth, gap, count | points:[[u, v]…]} ->
      * {points:[[u, v]…], fits:[…], face:[[u, v, u, v…]…]}. u and v are the two axes after the cut axis (Z: x, y; X: y, z;
      * Y: z, x) or the first two rows of `frame`, measured from the middle of the model.
      */

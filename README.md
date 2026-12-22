@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.18.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.19.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Bambu Lab LAN printing, Creality Print on stock firmware, and ElegooLink.
-* A few desktop tools (dovetail cuts, painting by height range). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (painting by height range, painting inside a cut). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -68,6 +68,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   can be set. The app places them, or you tap them on and off a drawing of the cut face. One is only accepted where
   there is solid material all round it, so a hole never comes out of the side or into a cavity. The cut face is made
   again with the holes in it, so every piece stays one closed mesh (`cutJoints`, `add_joints`).
+* **Snaps and dovetails**: split pegs that bend together and click into their holes, or a tongue along the whole cut
+  face that slides into a slot in the other piece (width, depth, gap, which way it runs, and a tap to move it). The
+  dovetail is made with the same exact booleans (CGAL) the desktop has, and refused where it wouldn't have walls.
 * **STEP files**: read by the desktop's own reader and meshed once, when they come in, with the desktop's default
   fineness (0.003 mm); each solid is a part. A file that would come to more than 1.5 million triangles is meshed
   more coarsely until it doesn't (`importStep`).
@@ -314,7 +317,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 * Painting: the desktop's height-range and gap-fill tools, its flat circle brush (the brush here is its sphere,
   which follows the surface round an edge), and painting inside a model through a section cut.
-* Cut: snap connectors and dovetails. A cut drops what was painted and
+* Cut: several dovetails side by side, and one that narrows along its way. A cut drops what was painted and
   layer heights drawn by hand.
 * Shapes: dragging one with a finger in the 3D view (sliders and typed numbers place it), other forms than box,
   cylinder and sphere, a mesh from a file as a modifier, seam shapes, moving or resizing the ones a 3MF brings
@@ -455,6 +458,10 @@ Cuts at an angle were checked on the VM (0.18.0): twelve through the app's own e
 turned, stretched and mirrored models, with pegs and dowels: both pieces closed, each on its own side of the plane to
 0.002 mm, adding up to the whole, connectors of the right volume square to the face. One made in the app was sliced,
 the top piece printing its first layer over the whole cut face. None was printed.
+Snaps and dovetails were checked the same way (0.19.0): five cuts with snaps and eleven with a dovetail, level and at an
+angle, up to a ball of 357,000 triangles: every piece closed, the volumes as worked out by hand, the two halves of a dovetail
+apart by the gap and nothing else, and those without room for their walls refused. None was printed, so how firmly a
+snap holds is not known.
 Layer heights drawn by hand were checked on the VM (0.17.0): eight blocks with drawings of every kind (a slope, a
 step, one stretched to twice its height, one beyond the printer's limits, a broken one, a block on its side) sliced
 on one plate, and every layer in the G-code compared with its drawing: at most 0.0001 mm apart. The same for one

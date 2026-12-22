@@ -34,6 +34,7 @@
 #include "libslic3r/AppConfig.hpp"
 #include "libslic3r/libslic3r_version.h"
 #include "libslic3r/Utils.hpp"
+#include "libslic3r/MeshBoolean.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/PrintConfig.hpp"
@@ -3665,14 +3666,19 @@ constexpr double JOINT_FLOOR = 0.6;   // … and past its end
 constexpr double JOINT_GAP_END = 0.2; // a hole is this much deeper than its peg, so that the faces meet
 
 struct Joints {
-    bool dowel = false, taper = false;
+    bool dowel = false, taper = false, snap = false;
     int sides = 48;
     double size = 5, depth = 5, gap = 0.15;   // width across the flats, how far it goes into a piece, room on every side
     std::vector<Vec2d> at;
 
     double corner() const { return 1. / std::cos(PI / sides); }
-    double peg() const { return size / 2 * corner(); }                 // to the corners
-    double hole() const { return (size / 2 + gap) * corner(); }
+    // A snap is a round peg split in two halves that bend together on the way in: half way up they are wider than the mouth
+    // of the hole, by `catches`, and the hole has room for that further in.
+    double catches() const { return std::clamp(0.08 * size / 2, 0.15, 0.4); }
+    double bulge() const { return snap ? gap + catches() : 0.; }
+    double slit() const { return std::max(0.3 * size / 2, catches() + 0.15); }   // half of it
+    double peg() const { return size / 2 * corner() + bulge(); }       // to the corners, at its widest
+    double hole() const { return (size / 2 + gap) * corner() + bulge(); }
     double hole_depth() const { return depth + JOINT_GAP_END; }
     double apart() const { return 2 * hole() + JOINT_WALL; }
     // how wide it still is `h` from the cut face, against its width on it
@@ -3683,8 +3689,9 @@ static Joints read_joints(const json& j)
 {
     Joints n;
     n.dowel = j.value("type", std::string("plug")) == "dowel";
-    n.taper = !n.dowel && j.value("taper", false);
-    const std::string shape = j.value("shape", std::string("round"));
+    n.snap = j.value("type", std::string("plug")) == "snap";
+    n.taper = !n.dowel && !n.snap && j.value("taper", false);
+    const std::string shape = n.snap ? "round" : j.value("shape", std::string("round"));
     n.sides = shape == "square" ? 4 : shape == "hexagon" ? 6 : 48;
     n.size = std::clamp(j.value("size", 5.), 1., 200.);
     n.depth = std::clamp(j.value("depth", 5.), 0.5, 200.);
@@ -3702,6 +3709,39 @@ static std::vector<Vec2d> joint_ring(const Joints& j, const Vec2d& c, double r)
         ring.emplace_back(c.x() + r * std::cos(a), c.y() + r * std::sin(a));
     }
     return ring;
+}
+
+// One column of a connector at c: rings of as many points each, `h` from the cut face, the first one on it.
+struct Stem {
+    std::vector<std::vector<Vec2d>> rings;
+    std::vector<double> h;
+};
+
+static std::vector<Stem> joint_stems(const Joints& j, const Vec2d& c, bool peg)
+{
+    const double depth = peg ? j.depth : j.hole_depth();
+    if (!j.snap) {
+        const double r = peg ? j.peg() : j.hole();
+        return {{{joint_ring(j, c, r), joint_ring(j, c, std::max(0.2, r - j.narrowing(depth)))}, {0., depth}}};
+    }
+    const double r = j.size / 2 * j.corner();
+    if (!peg) return {{{joint_ring(j, c, r + j.gap), joint_ring(j, c, r + j.gap + j.bulge()), joint_ring(j, c, r + j.gap)}, {0., j.depth / 2, depth}}};
+    std::vector<Stem> halves;
+    for (int side : {1, -1}) {
+        Stem half;
+        half.h = {0., j.depth / 2, j.depth};
+        for (double radius : {r, r + j.bulge(), std::max(0.7 * r, j.slit() + 0.6 * (r - j.slit()))}) {
+            const double a = std::acos(j.slit() / radius);
+            std::vector<Vec2d> ring;
+            for (int i = 0; i <= 20; ++i) {
+                const double t = -a + 2 * a * i / 20;
+                ring.emplace_back(c.x() + side * radius * std::cos(t), c.y() + side * radius * std::sin(t));
+            }
+            half.rings.push_back(std::move(ring));
+        }
+        halves.push_back(std::move(half));
+    }
+    return halves;
 }
 
 // The parts of a model in the turned frame, and their outlines just below and above the plane.
@@ -3918,22 +3958,26 @@ static bool add_joints(indexed_triangle_set& its, float z, const Joints& j, cons
     Triangulation::HalfEdges outline;
     for (auto& [e, n] : edges) outline.emplace_back(point_of(e.first), point_of(e.second));
 
-    const double r = peg ? j.peg() : j.hole(), depth = peg ? j.depth : j.hole_depth();
-    const double tip = std::max(0.2, r - j.narrowing(depth));
     double taken = 0;
-    for (const Vec2d& c : at) {
-        const std::vector<Vec2d> mouth = joint_ring(j, c, r), end = joint_ring(j, c, tip);
-        const int n = int(mouth.size()), base = int(its.vertices.size());
-        const float ze = float(z + (peg ? depth : -depth));
-        for (const Vec2d& p : mouth) its.vertices.emplace_back(float(p.x()), float(p.y()), z);
-        for (const Vec2d& p : end) its.vertices.emplace_back(float(p.x()), float(p.y()), ze);
-        its.vertices.emplace_back(float(c.x()), float(c.y()), ze);
+    for (const Vec2d& c : at) for (const Stem& stem : joint_stems(j, c, peg)) {
+        const std::vector<Vec2d>& mouth = stem.rings.front();
+        const int n = int(mouth.size()), levels = int(stem.rings.size()), base = int(its.vertices.size());
+        Vec2d mid = Vec2d::Zero();
+        for (int l = 0; l < levels; ++l)
+            for (const Vec2d& p : stem.rings[l]) {
+                its.vertices.emplace_back(float(p.x()), float(p.y()), l == 0 ? z : float(z + (peg ? stem.h[l] : -stem.h[l])));
+                if (l == levels - 1) mid += p / n;
+            }
+        its.vertices.emplace_back(float(mid.x()), float(mid.y()), float(z + (peg ? stem.h.back() : -stem.h.back())));
         for (int i = 0; i < n; ++i) {
-            const int k = (i + 1) % n, a = base + i, b = base + k;
-            outline.emplace_back(point_of(b), point_of(a));   // the face lies outside of it
-            rest.emplace_back(a, b, b + n);
-            rest.emplace_back(a, b + n, a + n);
-            rest.emplace_back(base + 2 * n, a + n, b + n);
+            const int k = (i + 1) % n;
+            outline.emplace_back(point_of(base + k), point_of(base + i));   // the face lies outside of it
+            for (int l = 0; l + 1 < levels; ++l) {
+                const int a = base + l * n + i, b = base + l * n + k;
+                rest.emplace_back(a, b, b + n);
+                rest.emplace_back(a, b + n, a + n);
+            }
+            rest.emplace_back(base + levels * n, base + (levels - 1) * n + i, base + (levels - 1) * n + k);
             taken += (mouth[i] - c).x() * (mouth[k] - c).y() / 2 - (mouth[i] - c).y() * (mouth[k] - c).x() / 2;
         }
     }
@@ -4014,12 +4058,146 @@ static CutParts cut_parts(const ModelObject* mo, const Matrix3d& m, float z)
     return parts;
 }
 
+// ---------------------------------------------------------------- dovetail
+//
+// A tongue along the whole cut face of the piece below, wider at its top than at the face, and a slot for it in the other
+// one: they slide together from the side. Each piece is the part with one long solid taken off, by CGAL's exact booleans.
+
+struct Dovetail {
+    static constexpr double FLAPS = PI / 3;   // the desktop's own first value
+    double width = 10, depth = 5, gap = 0.15, shift = 0;   // width at the face; shift of its middle from that of the face
+    bool across = false;                                   // runs along u instead of v
+    Vec2d mid = Vec2d::Zero();                             // of the cut face
+
+    double tongue(double h) const { return width / 2 + h / std::tan(FLAPS); }        // half as wide, h from the face
+    double slot(double h) const { return tongue(h) + gap / std::sin(FLAPS); }
+    double slot_depth() const { return depth + gap; }
+    Vec2d centre() const { return mid + (across ? Vec2d(0, shift) : Vec2d(shift, 0)); }
+};
+
+static bool is_dovetail(const json& req)
+{
+    return req.contains("joints") && req["joints"].is_object() && req["joints"].value("type", std::string()) == "dovetail";
+}
+
+// `m` with its outlines: the dovetail is placed from the middle of the cut face
+static Dovetail read_dovetail(const json& j, const CutParts& m)
+{
+    Dovetail d;
+    d.width = std::clamp(j.value("size", 10.), 1., 500.);
+    d.depth = std::clamp(j.value("depth", 5.), 0.5, 200.);
+    d.gap = std::clamp(j.value("gap", 0.15), 0., 2.);
+    d.shift = std::clamp(j.value("shift", 0.), -1000., 1000.);
+    d.across = j.value("across", false);
+    BoundingBox bb;
+    for (auto* side : {&m.below, &m.above}) for (const ExPolygons& e : *side) if (!e.empty()) bb.merge(get_extents(e));
+    if (bb.defined) d.mid = unscaled(bb.center());
+    return d;
+}
+
+// Whether the tongue and the walls of its slot have material to be made of, along most of the way.
+static bool dovetail_fits(const CutParts& m, const Dovetail& d)
+{
+    const double top = d.slot_depth();
+    const std::vector<double> hs{0.01, top / 2, top - 0.01, top + JOINT_WALL};
+    std::vector<ExPolygons> at(hs.size());
+    ExPolygons under;
+    BoundingBox bb;
+    for (size_t p = 0; p < m.its.size(); ++p) {
+        std::vector<float> zs;
+        for (double h : hs) zs.push_back(float(m.z + h));
+        std::vector<ExPolygons> s = slice_mesh_ex(m.its[p], zs);
+        for (size_t i = 0; i < hs.size(); ++i) append(at[i], s[i]);
+        append(under, m.below[p]);
+    }
+    for (ExPolygons& e : at) { e = union_ex(e); if (!e.empty()) bb.merge(get_extents(e)); }
+    under = union_ex(under);
+    if (!under.empty()) bb.merge(get_extents(under));
+    if (!bb.defined) return false;
+    const Vec2d lo = unscaled(bb.min) - Vec2d(1, 1), hi = unscaled(bb.max) + Vec2d(1, 1), c = d.centre();
+    // how much of the way there is material from w1 to w2 beside the middle of it, in mm
+    auto length = [&](const ExPolygons& area, double w1, double w2) {
+        const Vec2d a = d.across ? Vec2d(lo.x(), c.y() + w1) : Vec2d(c.x() + w1, lo.y());
+        const Vec2d b = d.across ? Vec2d(hi.x(), c.y() + w2) : Vec2d(c.x() + w2, hi.y());
+        const ExPolygon band(Polygon({Point::new_scale(a.x(), a.y()), Point::new_scale(b.x(), a.y()), Point::new_scale(b.x(), b.y()), Point::new_scale(a.x(), b.y())}));
+        double sum = 0;
+        for (const ExPolygon& e : intersection_ex(area, ExPolygons{band})) sum += e.area();
+        return sum * SCALING_FACTOR * SCALING_FACTOR / (w2 - w1);
+    };
+    const double run = length(at[0], -d.slot(0), d.slot(0)), most = 0.6 * run;
+    if (run < 2 || length(under, -d.tongue(0), d.tongue(0)) < most) return false;
+    for (size_t i = 0; i < 3; ++i) {
+        const double w = d.slot(hs[i]);
+        if (length(at[i], -w - 1.2, -w) < most || length(at[i], w, w + 1.2) < most) return false;
+    }
+    return length(at[3], -d.slot(top), d.slot(top)) >= most;
+}
+
+// What the piece below (or above) has to lose: everything past the cut face but the tongue, or everything before it and the slot.
+static indexed_triangle_set dovetail_cutter(const Dovetail& d, const BoundingBoxf3& bb, float z, bool below)
+{
+    const double l = bb.size().norm() + std::abs(d.shift) + d.slot(d.slot_depth()) + 10;
+    using Triangles = std::vector<Vec3i32>;
+    const double w0 = below ? d.tongue(0) : d.slot(0), h = below ? d.depth : d.slot_depth(), w1 = below ? d.tongue(h) : d.slot(h);
+    const std::vector<Vec2d> profile = below ? std::vector<Vec2d>{{-l, 0}, {-w0, 0}, {-w1, h}, {w1, h}, {w0, 0}, {l, 0}, {l, l}, {-l, l}}
+                                             : std::vector<Vec2d>{{-l, -l}, {l, -l}, {l, 0}, {w0, 0}, {w1, h}, {-w1, h}, {-w0, 0}, {-l, 0}};
+    const Triangles cap = below ? Triangles{{0, 1, 2}, {0, 2, 7}, {2, 3, 7}, {3, 6, 7}, {3, 5, 6}, {3, 4, 5}}
+                                : Triangles{{0, 1, 2}, {0, 2, 3}, {0, 3, 6}, {0, 6, 7}, {3, 4, 5}, {3, 5, 6}};
+    const Vec2d c = d.centre();
+    indexed_triangle_set its;
+    for (double t : {-l, l})
+        for (const Vec2d& p : profile)
+            its.vertices.push_back((d.across ? Vec3d(c.x() + t, c.y() + p.x(), z + p.y()) : Vec3d(c.x() + p.x(), c.y() + t, z + p.y())).cast<float>());
+    const int n = int(profile.size());
+    for (const Vec3i32& t : cap) {
+        its.indices.emplace_back(t[0], t[2], t[1]);
+        its.indices.emplace_back(t[0] + n, t[1] + n, t[2] + n);
+    }
+    for (int i = 0; i < n; ++i) {
+        const int k = (i + 1) % n;
+        its.indices.emplace_back(i, k, k + n);
+        its.indices.emplace_back(i, k + n, i + n);
+    }
+    if (its_volume(its) < 0) its_flip_triangles(its);
+    return its;
+}
+
+// One part cut with a dovetail. False when its surface is not one the booleans can work with.
+static bool dovetail_cut(const indexed_triangle_set& part, const Dovetail& d, float z, indexed_triangle_set& lower, indexed_triangle_set& upper)
+{
+    indexed_triangle_set whole = part;
+    its_merge_vertices(whole);
+    its_remove_degenerate_faces(whole);
+    if (its_num_open_edges(whole) > 0) { LOGE("dovetail: the surface is open"); return false; }
+    const BoundingBoxf3 bb = TriangleMesh(whole).bounding_box();
+    const double volume = its_volume(whole);
+    lower = whole; upper = whole;
+    try {
+        // a part that is all on one side has nothing to lose there, and all of it on the other
+        MeshBoolean::cgal::minus(lower, dovetail_cutter(d, bb, z, true));
+        MeshBoolean::cgal::minus(upper, dovetail_cutter(d, bb, z, false));
+    } catch (const std::exception& e) {
+        LOGE("dovetail: %s", e.what());
+        return false;
+    }
+    const double left = (lower.indices.empty() ? 0. : its_volume(lower)) + (upper.indices.empty() ? 0. : its_volume(upper));
+    // what is lost is the gap, no more
+    const double h = d.slot_depth();
+    const double room = ((d.slot(0) + d.slot(h)) * h - (d.tongue(0) + d.tongue(d.depth)) * d.depth) * bb.size().norm();
+    if (left > volume * 1.001 + 0.01 || left < volume * 0.999 - room - 0.01) {
+        LOGE("dovetail: %.3f mm3 came out as %.3f", volume, left);
+        return false;
+    }
+    return true;
+}
+
 // Where connectors can go on a cut, before it is made. Request: that of cutMesh without `out`, with
-// joints:{type:"plug"|"dowel", shape:"round"|"square"|"hexagon", taper, size, depth, gap, count | points:[[u,v]…]}.
+// joints:{type:"plug"|"dowel"|"snap", shape:"round"|"square"|"hexagon", taper, size, depth, gap, count | points:[[u,v]…]}.
 // u, v are the two axes after the cut axis (cut across Z: x, y; across X: y, z; across Y: z, x), or the first two rows of
 // `frame`, from the model centre.
 // Answer: {points:[[u,v]…], fits:[bool…], face:[[u,v,u,v…]…]}: the places suggested for `count` of them, or whether
-// each of `points` will do, and the outline of the cut face.
+// each of `points` will do, and the outline of the cut face. A dovetail is {type:"dovetail", size (its width at the face), depth,
+// gap, shift, across}: one point, its middle.
 FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
 {
     try {
@@ -4040,13 +4218,20 @@ FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
         last.below.clear(); last.above.clear();
         last.outline();
         Joints j = read_joints(req.at("joints"));
-        if (req["joints"].contains("count")) j.at = suggest_joints(last, j, std::min<size_t>(req["joints"]["count"].get<size_t>(), 32));
+        const bool dovetail = is_dovetail(req);
+        const Dovetail tail = dovetail ? read_dovetail(req["joints"], last) : Dovetail();
+        if (dovetail) j.at.clear();
+        else if (req["joints"].contains("count")) j.at = suggest_joints(last, j, std::min<size_t>(req["joints"]["count"].get<size_t>(), 32));
         json points = json::array(), fits = json::array(), face = json::array();
         for (size_t i = 0; i < j.at.size(); ++i) {
             bool ok = joint_fits(last, j, j.at[i]);
             for (size_t k = 0; k < i && ok; ++k) ok = (j.at[k] - j.at[i]).norm() > j.apart() - 1e-3;
             points.push_back({j.at[i].x(), j.at[i].y()});
             fits.push_back(ok);
+        }
+        if (dovetail) {
+            points.push_back({tail.centre().x(), tail.centre().y()});
+            fits.push_back(dovetail_fits(last, tail));
         }
         ExPolygons all;
         for (const auto& e : last.above) append(all, e);
@@ -4107,7 +4292,13 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         // the connectors each part gets on either side of the cut
         Joints joints;
         std::vector<std::vector<Vec2d>> low(whole.its.size()), high(whole.its.size());
-        if (req.contains("joints") && req["joints"].is_object()) {
+        const bool dovetail = is_dovetail(req);
+        Dovetail tail;
+        if (dovetail) {
+            whole.outline();
+            tail = read_dovetail(req["joints"], whole);
+            if (!dovetail_fits(whole, tail)) return out(env, err("The dovetail doesn't fit where it was put"));
+        } else if (req.contains("joints") && req["joints"].is_object()) {
             joints = read_joints(req["joints"]);
             whole.outline();
             for (size_t i = 0; i < joints.at.size(); ++i) {
@@ -4121,6 +4312,13 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         }
         for (size_t part = 0; part < whole.its.size(); ++part) {
             indexed_triangle_set upper, lower;
+            if (dovetail) {
+                if (!dovetail_cut(whole.its[part], tail, z, lower, upper))
+                    throw Slic3r::RuntimeError("This model's surface is too damaged for a dovetail. A cut without one, or with pegs, may still work.");
+                emit(lower, 0, int(part));
+                emit(upper, 1, int(part));
+                continue;
+            }
             cut_mesh(whole.its[part], z, &upper, &lower, true);
             bool ok = add_joints(lower, z, joints, low[part], !joints.dowel);
             if (ok && !high[part].empty()) {

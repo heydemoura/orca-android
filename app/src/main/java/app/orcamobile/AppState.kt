@@ -53,6 +53,8 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sqrt
+import kotlin.math.roundToInt
 
 data class PrinterModel(val vendor: String, val model: String, val name: String, val nozzles: List<String>, val presets: List<String>)
 data class Bed(val w: Float, val d: Float, val h: Float, val originX: Float = 0f, val originY: Float = 0f)
@@ -245,26 +247,38 @@ data class CutPlan(val axis: Int, val pos: Float, val near: Boolean = false, val
     fun faces(c: CutPlan) = axis == c.axis && tilt == c.tilt && turn == c.turn
 }
 
-/** How the two pieces of a cut find each other: pegs on one and holes in the other, or holes in both and loose dowels. */
-enum class JointKind(val label: String, val id: String) { Pegs("Pegs", "plug"), Dowels("Dowels", "dowel") }
+/** How the two pieces of a cut find each other: pegs on one and holes in the other, holes in both and loose dowels, pegs that click in, or a tongue that slides into a slot. */
+enum class JointKind(val label: String, val id: String) { Pegs("Pegs", "plug"), Dowels("Dowels", "dowel"), Snaps("Snaps", "snap"), Dovetail("Dovetail", "dovetail") }
 enum class JointShape(val label: String, val id: String, val sides: Int) { Round("Round", "round", 48), Square("Square", "square", 4), Hexagon("Hexagon", "hexagon", 6) }
 
 /**
  * The connectors asked for on a cut. [size] is their width across the flats, [depth] how far they go into a piece, [gap] the
- * room on every side of them. [own]: where the person put them (u, v of the cut face), or null to have [count] placed.
+ * room on every side of them. A dovetail is one, [size] wide at the cut face, [shift] mm from the middle of it; it runs along the
+ * second direction of the face, or the first with [across]. [own]: where the person put them (u, v of the cut face), or null to have [count] placed.
  */
 data class JointPlan(
     val kind: JointKind, val size: Float, val depth: Float, val shape: JointShape = JointShape.Round, val taper: Boolean = false,
     val gap: Float = 0.15f, val count: Int = 2, val own: List<Pair<Float, Float>>? = null,
+    val across: Boolean = false, val shift: Float = 0f,
     /** Size and depth are the app's own first guess, which may be made smaller until there is room. */
     val guess: Boolean = false,
 )
 
 /** What the engine found for a [plan] on a [cut]: where the connectors go, which of them fit there, and the outline of the cut face. */
 class JointSpots(val of: Long, val cut: CutPlan, val plan: JointPlan, val at: List<Pair<Float, Float>>, val fits: List<Boolean>, val face: List<FloatArray>) {
-    /** The outline of connector [i] on the cut face, as u, v pairs. */
+    /** Half as wide as the tongue of a dovetail is at its top. */
+    private val flare get() = plan.size / 2 + plan.depth / sqrt(3f)
+
+    /** The outline of connector [i] on the cut face, as u, v pairs; of a dovetail, how much of the face it takes at its widest. */
     fun outline(i: Int): FloatArray {
-        val n = plan.shape.sides
+        if (plan.kind == JointKind.Dovetail) {
+            val along = if (plan.across) 0 else 1
+            val a = face.minOfOrNull { r -> (along until r.size step 2).minOf { r[it] } } ?: 0f
+            val b = face.maxOfOrNull { r -> (along until r.size step 2).maxOf { r[it] } } ?: 0f
+            val c = if (plan.across) at[i].second else at[i].first
+            return if (plan.across) floatArrayOf(a, c - flare, b, c - flare, b, c + flare, a, c + flare) else floatArrayOf(c - flare, a, c + flare, a, c + flare, b, c - flare, b)
+        }
+        val n = if (plan.kind == JointKind.Snaps) 48 else plan.shape.sides
         val r = plan.size / 2 / cos(PI / n)
         return FloatArray(n * 2) { k -> val a = 2 * PI * (k / 2 + 0.5) / n; (if (k % 2 == 0) at[i].first + r * cos(a) else at[i].second + r * sin(a)).toFloat() }
     }
@@ -1971,7 +1985,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     private fun jointJson(p: JointPlan, at: List<Pair<Float, Float>>?) = JSONObject().put("type", p.kind.id).put("shape", p.shape.id).put("taper", p.taper)
         .put("size", p.size.toDouble()).put("depth", p.depth.toDouble()).put("gap", p.gap.toDouble()).apply {
-            if (at == null) put("count", p.count)
+            if (p.kind == JointKind.Dovetail) put("shift", p.shift.toDouble()).put("across", p.across)
+            else if (at == null) put("count", p.count)
             else put("points", JSONArray().also { a -> at.forEach { a.put(JSONArray().put(it.first.toDouble()).put(it.second.toDouble())) } })
         }
 
@@ -1987,12 +2002,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Finds the places for the connectors of [plan] on [cut], for the 3D view to show. */
     suspend fun findJoints(o: PlacedObject, cut: CutPlan, plan: JointPlan) {
         try {
+            val tail = plan.kind == JointKind.Dovetail
+            val least = if (plan.kind == JointKind.Snaps) 4f else 2f
             var p = plan; var r = askJoints(o, cut, p)
-            while (p.guess && r != null && r.at.size < p.count && (p.size > 2f || p.depth > 2f)) {
-                p = p.copy(size = max(2f, p.size - 1f), depth = max(2f, p.depth - 1f)); r = askJoints(o, cut, p)
+            fun JointSpots.room() = if (tail) fits.all { it } else at.size >= p.count
+            // a dovetail may have its room the other way
+            if (tail && p.guess && r != null && !r.room()) askJoints(o, cut, p.copy(across = !p.across))?.let { if (it.room()) { r = it; p = it.plan } }
+            while (p.guess && r?.room() == false && (p.size > least || p.depth > least)) {
+                p = p.copy(size = max(least, p.size - (if (tail) max(1f, p.size / 6) else 1f)), depth = max(least, p.depth - 1f)); r = askJoints(o, cut, p)
             }
             // no size will do: the first guess says so as well as the smallest
-            if (p != plan && r != null && r.at.isEmpty()) { p = plan; r = askJoints(o, cut, p) }
+            if (p != plan && (if (tail) r?.room() == false else r?.at?.isEmpty() == true)) { p = plan; r = askJoints(o, cut, p) }
             if (jointPlan != plan) return
             jointSpots = r; if (p != plan) jointPlan = p
         } catch (e: org.json.JSONException) { jointSpots = null }
@@ -2003,6 +2023,13 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val spots = jointSpots ?: return
         val o = selected?.takeIf { it.id == spots.of } ?: return
         if (spots.plan != jointPlan || spots.cut != cutPlan) return   // still being worked out
+        if (spots.plan.kind == JointKind.Dovetail) {
+            // the one there is goes where the finger is
+            val at = spots.at.firstOrNull() ?: return
+            val by = if (spots.plan.across) v - at.second else u - at.first
+            jointPlan = spots.plan.copy(shift = ((spots.plan.shift + by) * 10).roundToInt() / 10f, guess = false)
+            return
+        }
         val near = spots.at.minByOrNull { hypot(it.first - u, it.second - v) }
         if (near != null && hypot(near.first - u, near.second - v) <= max(spots.plan.size / 2, reach)) {
             jointPlan = spots.plan.copy(own = spots.at - near); return
