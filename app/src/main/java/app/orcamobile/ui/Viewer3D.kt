@@ -39,19 +39,6 @@ private val vertexCache = WeakHashMap<Mesh, FloatArray>()
 
 private fun vertexData(m: Mesh): FloatArray = synchronized(vertexCache) { vertexCache.getOrPut(m) { m.toVertexData() } }
 
-/** The volumes of a model that aren't printed, each as the vertices the renderer draws it from; kept while the model has them. */
-private val ghostCache = WeakHashMap<FloatArray, List<FloatArray>>()
-
-private fun ghostData(o: PlacedObject): List<FloatArray> = synchronized(ghostCache) {
-    ghostCache.getOrPut(o.extraMesh) {
-        var at = 0
-        o.extras.map { e ->
-            val end = (at + e.triangles * 9).coerceAtMost(o.extraMesh.size)
-            Mesh(o.extraMesh.copyOfRange(at.coerceAtMost(end), end)).toVertexData().also { at = end }
-        }
-    }
-}
-
 /** What the see-through shapes of a model are drawn in (ARGB), by what they are to it. */
 private fun ghostColor(kind: String, dark: Boolean): Int = when (kind) {
     "modifier" -> 0xFFF2C94C.toInt()
@@ -232,7 +219,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 // Text and drawings look like what they will be: raised ones solid in the colour of their filament, engraved
                 // ones dark and level with the face they are cut into.
                 o.extras.mapIndexedNotNull { k, e ->
-                    if (e.shape?.onFace != true || !(e.on || o.id == sel && s.sheet == Sheet.Shape && k == s.shapeIndex)) return@mapIndexedNotNull null
+                    if (e.shape.onFace != true || !(e.on || o.id == sel && s.sheet == Sheet.Shape && k == s.shapeIndex)) return@mapIndexedNotNull null
                     val data = MadeShape.vertexData(e.shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
                     val slot = (e.settings["extruder"]?.toIntOrNull() ?: 0) - 1
                     val color = SceneRenderer.displayColor(colors.getOrElse(if (slot >= 0) slot else o.filament) { colors.first() }, dark)
@@ -251,23 +238,16 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             // the shape that is being sized and placed stands out from the others, and shows even while it is switched off
             val edited = if (s.sheet == Sheet.Shape) s.shapeIndex else -1
             renderer.ghosts = objs.firstOrNull { it.id == sel && (edited >= 0 || it.extras.any { e -> e.on }) }?.let { o ->
-                val data = ghostData(o)
-                val model = modelMatrix(o, bed.originX, bed.originY)
-                val normal = Mat3.inverse(o.xf)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY
                 o.extras.mapIndexedNotNull { k, e ->
-                    if (e.shape?.onFace == true || !e.on && k != edited) return@mapIndexedNotNull null
+                    if (e.shape.onFace == true || !e.on && k != edited) return@mapIndexedNotNull null
                     val id = extraId(o, k)
                     val color = SceneRenderer.displayColor(ghostColor(e.kind, dark), dark)
                     val alpha = if (edited < 0) 0.36f else if (k == edited) 0.55f else 0.16f
                     val shape = e.shape
-                    if (shape != null) {
-                        // one unit of its form, brought into the model's frame and from there onto the plate
-                        val w = Mat3.mulRaw(o.xf, shape.m)
-                        SceneGhost(id, MadeShape.vertexData(shape), shapeMatrix(o, shape, bed), Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, Mat3.det(w) < 0f, color, alpha)
-                    } else {
-                        val vertices = data.getOrNull(k)?.takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
-                        SceneGhost(id, vertices, model, normal, o.mirrored, color, alpha)
-                    }
+                    // one unit of its form, brought into the model's frame and from there onto the plate
+                    val w = Mat3.mulRaw(o.xf, shape.m)
+                    SceneGhost(id, MadeShape.vertexData(shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null, shapeMatrix(o, shape, bed),
+                        Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, Mat3.det(w) < 0f, color, alpha)
                 }
             } ?: emptyList()
             renderer.tower = tower?.let { SceneTower(towerBox(it, bed, objs), it.brim, towerSelected) }
@@ -463,7 +443,7 @@ private fun gripShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float):
 private fun otherShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float): Int? {
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: return null
     val (a, d) = plateRay(s, renderer, o, x, y) ?: return null
-    return o.extras.indices.filter { it != s.shapeIndex && o.extras[it].on }.mapNotNull { k -> o.extras[k].shape?.hit(o.xf, a, d)?.let { k to it } }.minByOrNull { it.second }?.first
+    return o.extras.indices.filter { it != s.shapeIndex && o.extras[it].on }.mapNotNull { k -> o.extras[k].shape.hit(o.xf, a, d)?.let { k to it } }.minByOrNull { it.second }?.first
 }
 
 /** Where the model's own surface is under a screen point, from the middle of the model, and which way it looks there. */
@@ -484,7 +464,7 @@ private fun faceUnder(s: AppState, renderer: SceneRenderer, o: PlacedObject, x: 
  */
 private fun dragShape(s: AppState, renderer: SceneRenderer, g: ShapeGrip, x: Float, y: Float) {
     val o = s.objects.firstOrNull { it.id == g.id } ?: return
-    val e = o.extras.getOrNull(g.index)?.takeIf { it.made } ?: return
+    val e = o.extras.getOrNull(g.index) ?: return
     if (g.shape.onFace) {
         val (at, n) = faceUnder(s, renderer, o, x, y) ?: return
         val f = g.face

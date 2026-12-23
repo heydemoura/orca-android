@@ -370,13 +370,8 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     val drawn = o.layers?.byHand == true
     if (leans && (o.ranges.isNotEmpty() || drawn)) Hint("The top part will stand another way than it did, so it loses its " +
         listOfNotNull(if (o.ranges.isEmpty()) null else "height ranges", if (drawn) "layer heights drawn by hand" else null).joinToString(" and ") + ".")
-    // shapes made here go with the pieces; those of the model's file can't be told from it
-    val lost = listOfNotNull(
-        if (o.extras.any { !it.made && it.isModifier }) "the modifiers of its file" else null,
-        if (o.extras.any { !it.made && !it.isModifier }) "the cut-outs and support shapes of its file" else null,
-        if (o.extras.any { e -> e.kind == "part" && e.shape?.let { cut.sides(o, it) } == (true to true) }) "the raised text or drawing the cut goes through" else null,
-    )
-    if (lost.isNotEmpty()) Hint("The pieces come without " + (if (lost.size > 1) lost.dropLast(1).joinToString(", ") + " and " else "") + lost.last() + ".")
+    // its shapes go with the pieces they reach into
+    if (o.extras.any { e -> e.kind == "part" && cut.sides(o, e.shape) == (true to true) }) Hint("The pieces come without the raised text or drawing the cut goes through.")
 }
 
 /** The connectors of a cut: what they are, how big, how many. Where they go is shown on the model, and changed on a drawing of the cut face. */

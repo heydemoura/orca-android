@@ -338,17 +338,16 @@ data class ModelPart(val name: String, val triangles: Int, val fileSlot: Int = 0
  * A volume of a model that isn't printed itself. [kind] says what it is to the model: a "modifier" (where it overlaps
  * the model, its own [settings] apply), a "negative" part (cut out of the model), a support "blocker" or "enforcer",
  * a shape that says where the seam goes ("seam": to its middle on the wall, "seam_left" and "seam_right": to that end of
- * it, "seam_in": somewhere in it, "seam_out": not in it), or a "part": text or a drawing raised on the model, which is printed. It comes with the model's files, or was made in the app ([shape]: those
- * come after the files' in a model's list); [on] says whether this one is used.
+ * it, "seam_in": somewhere in it, "seam_out": not in it), or a "part": text or a drawing raised on the model, which is
+ * printed. [shape] is its form and place, whether it was made in the app or came with the model's file (see
+ * [MadeShape.found]); [on] says whether this one is used.
  */
 data class ModelExtra(
-    val name: String, val kind: String, val triangles: Int, val on: Boolean = true, val settings: Map<String, String> = emptyMap(),
-    val shape: MadeShape? = null,
+    val name: String, val kind: String, val shape: MadeShape, val on: Boolean = true, val settings: Map<String, String> = emptyMap(),
 ) {
     val isModifier: Boolean get() = kind == "modifier"
     /** Whether it can have settings of its own: a modifier, or text and drawings that are printed. */
     val hasSettings: Boolean get() = isModifier || kind == "part"
-    val made: Boolean get() = shape != null
     val isSeam: Boolean get() = kind.startsWith("seam")
 }
 
@@ -363,7 +362,7 @@ const val ART_SINK = 0.4f
 data class Art(val file: String, val name: String, val ratio: Float, val text: String? = null, val font: String = "", val gap: Float = 0f, val align: Int = 1, val bold: Boolean = false)
 
 /**
- * A shape made in the app to be a modifier, a cut-out or a support shape of a model: a "box", a "cylinder" standing
+ * A shape that is a modifier, a cut-out or a support shape of a model: a "box", a "cylinder" standing
  * on its own Z, a "sphere", a "cone", a "hexagon" (one unit across its flats), a "wedge" (full height on its left, none on
  * its right), or the "mesh" of a file. The engine makes the same forms (made_form in orcacore.cpp). [m] (row-major 3×3) takes the shape at one unit across, centred on its middle, into
  * the frame of the model's mesh, and [x], [y], [z] is where its middle is there. So it turns and resizes with its
@@ -639,6 +638,59 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
             to.writeBytes(out.array())
         }
 
+        /** What [found] makes of a volume: its [form], how it lies in the model ([m], [at], as in a MadeShape) and, when it is none of the app's own forms, its mesh one unit across. */
+        class Found(val form: String, val m: FloatArray, val at: FloatArray, val unit: Mesh?)
+
+        /**
+         * A volume of a model's file as a shape. [t]: its triangles in the frame of the model's mesh; [turn]: how the file
+         * turned and sized it (row-major 3×3), so that it keeps axes of its own. A box, a cylinder, a sphere, a cone, a
+         * hexagon or a wedge is taken for what it is. Null for one without an inside.
+         */
+        fun found(t: FloatArray, turn: FloatArray?): Found? {
+            if (t.size < 36) return null
+            // its axes one unit long each, and right-handed: the triangles look outwards as they are
+            val l = turn?.takeIf { it.size == 9 }?.copyOf() ?: Mat3.IDENTITY.copyOf()
+            for (c in 0..2) { val n = sqrt(l[c] * l[c] + l[3 + c] * l[3 + c] + l[6 + c] * l[6 + c]); if (n < 1e-9f) return found(t, null); for (r in 0..2) l[r * 3 + c] /= n }
+            if (Mat3.det(l) < 0) for (r in 0..2) l[r * 3] = -l[r * 3]
+            val inv = (if (abs(Mat3.det(l)) < 1e-4f) null else Mat3.inverse(l)) ?: return found(t, null)
+            val own = FloatArray(t.size)
+            for (i in t.indices step 3) { val p = Mat3.apply(inv, t[i], t[i + 1], t[i + 2]); own[i] = p[0]; own[i + 1] = p[1]; own[i + 2] = p[2] }
+            val solid = Mesh(own); val b = solid.bounds(); val mid = solid.center()
+            val size = FloatArray(3) { b[it + 3] - b[it] }
+            if (size.min() < 1e-3f) return null
+            for (i in own.indices) own[i] = (own[i] - mid[i % 3]) / size[i % 3]
+            val form = formOf(own, size)
+            if (form == "hexagon") size[1] = size[0]   // it is one unit across its flats, and more across its corners
+            return Found(form ?: "mesh", Mat3.mulRaw(l, Mat3.scale(size[0], size[1], size[2])), Mat3.apply(l, mid[0], mid[1], mid[2]), if (form == null) Mesh(own) else null)
+        }
+
+        /** Which of the app's forms the triangles [u] are, brought to one unit each way from [size] mm; null for none. */
+        private fun formOf(u: FloatArray, size: FloatArray): String? {
+            fun near(a: Float, b: Float) = abs(a - b) < 2e-3f
+            fun all(test: (Float, Float, Float) -> Boolean): Boolean { for (i in u.indices step 3) if (!test(u[i], u[i + 1], u[i + 2])) return false; return true }
+            val round = abs(size[0] - size[1]) < 2e-3f * size[0]; val count = u.size / 9
+            fun ends(z: Float) = near(abs(z), 0.5f)
+            fun r(x: Float, y: Float) = sqrt(x * x + y * y)
+            /** The triangles close round a volume of this much of the box around them. */
+            fun fills(part: Float): Boolean {
+                var v = 0.0
+                for (i in u.indices step 9) v += u[i] * (u[i + 4] * u[i + 8].toDouble() - u[i + 5] * u[i + 7].toDouble()) - u[i + 1] * (u[i + 3] * u[i + 8].toDouble() - u[i + 5] * u[i + 6].toDouble()) +
+                    u[i + 2] * (u[i + 3] * u[i + 7].toDouble() - u[i + 4] * u[i + 6].toDouble())
+                return abs(v / 6 - part) < 0.01
+            }
+            return when {
+                count == 12 && all { x, y, z -> ends(x) && ends(y) && ends(z) } && fills(1f) -> "box"
+                count == 8 && all { x, y, z -> ends(x) && ends(y) && (near(z, -0.5f) || near(z, 0.5f) && near(x, -0.5f)) } && fills(0.5f) -> "wedge"
+                count == 20 && abs(size[1] - size[0] / cos(Math.PI / 6).toFloat()) < 2e-3f * size[0] &&
+                    all { x, y, z -> ends(z) && (near(x, 0f) && near(abs(y), 0.5f) || near(abs(x), 0.5f) && near(abs(y), 0.25f)) } && fills(0.75f) -> "hexagon"
+                count < 90 || !round -> null
+                all { x, y, z -> ends(z) && (near(r(x, y), 0.5f) || r(x, y) < 2e-3f) } && fills(Math.PI.toFloat() / 4) -> "cylinder"
+                all { x, y, z -> near(z, -0.5f) && near(r(x, y), 0.5f) || r(x, y) < 2e-3f && ends(z) } && fills(Math.PI.toFloat() / 12) -> "cone"
+                abs(size[2] - size[0]) < 2e-3f * size[0] && all { x, y, z -> near(sqrt(x * x + y * y + z * z), 0.5f) } && fills(Math.PI.toFloat() / 6) -> "sphere"
+                else -> null
+            }
+        }
+
         /** Two rings of [n] corners, [low] and [high] from the axis and one unit apart (no [high]: the same as the low one), with a floor and a ceiling. */
         private fun upright(n: Int, low: Float, high: Float?, from: Double = 0.0): FloatArray {
             val top = high ?: low; val out = ArrayList<Float>(n * 36)
@@ -738,10 +790,8 @@ data class PlacedObject(
     val settings: Map<String, String> = emptyMap(),
     /** The same for single parts, in the order of [parts]; a missing entry is a part without any. */
     val partSettings: List<Map<String, String>> = emptyList(),
-    /** Its volumes that aren't printed themselves, in the order of its files: modifiers, negative parts, support blockers… */
+    /** The shapes on it: modifiers, cut-outs, support blockers, text… Those its file came with are first. */
     val extras: List<ModelExtra> = emptyList(),
-    /** Their triangles in the frame of [mesh], one volume after the other. */
-    val extraMesh: FloatArray = NO_TRIANGLES,
     /** Stretches of its height with settings of their own, bottom up. */
     val ranges: List<HeightRange> = emptyList(),
 ) {

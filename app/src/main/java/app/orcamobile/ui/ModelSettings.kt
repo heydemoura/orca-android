@@ -115,14 +115,10 @@ internal fun extraKind(e: ModelExtra) = when (e.kind) {
 private fun extraDoes(e: ModelExtra, d: OwnData, xf: FloatArray): String {
     val shape = e.shape
     return when {
-        shape != null && !e.hasSettings -> shapeWords(shape, xf) + if (e.on) "" else " · not used"
+        !e.hasSettings -> shapeWords(shape, xf) + if (e.on) "" else " · not used"
         !e.on -> "${extraKind(e)} · not used"
         e.kind == "modifier" -> "Modifier · " + if (e.settings.isEmpty()) "changes nothing yet" else d.summary(e.settings)
-        e.kind == "part" -> "Raised · " + d.summary(e.settings)
-        e.kind == "negative" -> "Cut out of the model"
-        e.kind == "blocker" -> "Keeps supports away"
-        e.kind == "enforcer" -> "Supports are built here"
-        else -> seamDoes(e.kind)
+        else -> "Raised · " + d.summary(e.settings)
     }
 }
 
@@ -197,17 +193,14 @@ private fun ColumnScope.ModelPage(
 
         ListHeader("Modifiers and other shapes")
         o.extras.forEachIndexed { i, e ->
-            // a modifier leads to its settings; a shape made here that has none, to where it is sized and placed
+            // a modifier leads to its settings; one that has none, to where it is sized and placed
             ExtraRow(e, extraDoes(e, d, o.xf), onToggle = { s.setExtraOn(o.id, i, it) }, openLabel = if (e.isModifier) "Its settings" else "Size and place",
-                onOpen = if (e.isModifier) ({ onOpen(OwnTarget.Extra(i)) }) else if (e.made) ({ s.openShape(i) }) else null)
+                onOpen = if (e.isModifier) ({ onOpen(OwnTarget.Extra(i)) }) else ({ s.openShape(i) }))
         }
-        val fromFile = o.extras.count { !it.made }
         Text(when {
             o.extras.isEmpty() -> "Text or a drawing on the model, or a shape that isn't printed itself: where it overlaps the model it changes how the model prints, cuts a piece out of it, or says where supports or the seam go."
-            fromFile == 0 && o.extras.all { it.shape?.onFace == true } -> "Text and drawings show on the plate the way they will print."
-            fromFile == 0 -> "They show see-through on the plate while the model is selected."
-            fromFile == o.extras.size -> "These shapes came with the model's file. They show see-through on the plate while the model is selected."
-            else -> "Shapes that came with the model's file can be switched off, but not moved. All of them show see-through on the plate while the model is selected."
+            o.extras.all { it.shape.onFace } -> "Text and drawings show on the plate the way they will print."
+            else -> "They show see-through on the plate while the model is selected."
         }, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         AddButton("Add a shape", onShape)
 
@@ -262,7 +255,7 @@ private fun ColumnScope.TargetPage(s: AppState, o: PlacedObject, t: OwnTarget, d
         AddButton("Add a setting", onAdd)
         if (t is OwnTarget.Range) TextButton(onClick = { s.removeRange(o.id, t.index); onBack() }, modifier = Modifier.padding(horizontal = 12.dp)) {
             Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Remove this range")
-        } else if (extra?.made == true) TextButton(onClick = { s.removeShape(o.id, (t as OwnTarget.Extra).index); onBack() }, modifier = Modifier.padding(horizontal = 12.dp)) {
+        } else if (extra != null) TextButton(onClick = { s.removeShape(o.id, (t as OwnTarget.Extra).index); onBack() }, modifier = Modifier.padding(horizontal = 12.dp)) {
             Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(if (extra.isModifier) "Remove this modifier" else "Remove it")
         } else if (settings.size > 1) TextButton(onClick = { s.clearOwn(o.id, t) }, modifier = Modifier.padding(horizontal = 12.dp)) {
             Icon(Icons.Outlined.Close, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Take all ${settings.size} away")

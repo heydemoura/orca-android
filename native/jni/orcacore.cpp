@@ -702,6 +702,10 @@ struct FileFacts {
     Vec3d origin = Vec3d::Zero();   // where its centre sits in the file's own coordinates
     int   plate = -1;               // which of the file's plates it stands on, -1 = the file doesn't say
     std::vector<double> layers;   // layer heights drawn by hand: z, height, going up
+    // of each volume that isn't a printed part, in the order they have in the model: how the file turned and sized
+    // it (its linear part), and which of the model's objects it is in
+    std::vector<std::pair<Matrix3d, size_t>> extras;
+    std::vector<size_t> file_of;   // which of the model's files each of those objects is from
 };
 
 // ---------------------------------------------------------------- settings of a model's own
@@ -866,8 +870,9 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
 {
     ModelObject* mo = model.add_object();
     bool printable = false;
-    size_t extra = 0;
+    size_t extra = 0, object = 0;
     for (const ModelObject* src : sources) {
+        const size_t from = object++;
         if (mo->name.empty()) mo->name = src->name;
         int object_filament = 0;
         if (const ConfigOption* e = src->config.option("extruder")) object_filament = e->getInt();
@@ -890,6 +895,7 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
                 }
             }
             const Transform3d t = it * v->get_matrix();
+            if (facts && !v->is_model_part()) facts->extras.emplace_back(t.linear(), from);
             const bool mirrored = t.linear().determinant() < 0;
             TriangleMesh m = v->mesh();
             m.transform(t, mirrored);
@@ -938,7 +944,10 @@ ModelObject* load_merged(Model& model, const std::vector<std::string>& files, in
     for (size_t f = 0; f < paths.size(); ++f) {
         int index = 0;
         for (const ModelObject* src : read_file(paths[f], cache).objects)
-            if (f > 0 || pick < 0 || index++ == pick) sources.push_back(src);
+            if (f > 0 || pick < 0 || index++ == pick) {
+                sources.push_back(src);
+                if (facts) facts->file_of.push_back(f);
+            }
     }
     if (sources.empty()) throw Slic3r::RuntimeError("No objects in " + (paths.empty() ? std::string("the file") : paths.front()));
     if (facts && pick >= 0) {
@@ -1006,8 +1015,25 @@ void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
         if (!mesh.ReadSTLFile(file.c_str()) || mesh.empty()) throw Slic3r::RuntimeError("Couldn't read " + sh.value("name", std::string("a text or drawing")));
     }
     else mesh = made_form(form);
-    mesh.transform(t, det < 0.);
+    // Its size goes into the mesh and its turn into the volume, as the desktop keeps a volume: opened from a 3MF it
+    // still has axes of its own. One that is askew (its model was stretched after it was turned) is put down as it is.
+    Matrix3d turn = t.linear();
+    Vec3d size = turn.colwise().norm().transpose();
+    if (det < 0.) size.x() = -size.x();
+    for (int c = 0; c < 3; ++c) turn.col(c) /= size(c);
+    const bool square = (turn.transpose() * turn).isApprox(Matrix3d::Identity(), 1e-5);
+    if (square) {
+        Transform3d scale = Transform3d::Identity();
+        scale.linear() = size.asDiagonal();
+        mesh.transform(scale, det < 0.);
+    } else mesh.transform(t, det < 0.);
     ModelVolume* v = mo.add_volume(std::move(mesh), volume_type(kind));
+    if (square) {   // add_volume puts the mesh about its middle and keeps where that was
+        Transform3d put = Transform3d::Identity();
+        put.linear() = turn;
+        put.translation() = t.translation() + turn * v->get_offset();
+        v->set_transformation(Geometry::Transformation(put));
+    }
     v->name = sh.value("name", std::string());
     if ((v->is_modifier() || v->is_model_part()) && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
 }
@@ -1025,8 +1051,9 @@ void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
 // each of its other volumes (modifiers, negative parts, support blockers and enforcers, seam shapes,
 // in file order) whether it is used and, for a modifier, gives its settings; `ranges` are its height
 // ranges, in mm up from the plate, with theirs. A request without `extras` takes those volumes along
-// except the modifiers: what plates saved before the app knew of them got. `shapes` are the ones made
-// in the app (see add_made_shape); they come after the files'. `layer_height` is what a height range
+// except the modifiers: what plates saved before the app knew of them got. An empty `extras` leaves all
+// of them out: the app has made them shapes of its own, which are among `shapes` with those made in it
+// (see add_made_shape). `layer_height` is what a height range
 // that doesn't say prints with.
 ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, FileCache& cache, double layer_height = 0.2)
 {
@@ -1036,6 +1063,7 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
     const json& extras = list("extras");
     ExtraChoice choice;
     choice.take = [&](size_t k, const ModelVolume& v) {
+        if (chosen && extras.empty()) return false;
         if (!chosen || k >= extras.size() || !extras[k].is_object()) return !v.is_modifier();
         return extras[k].value("use", false);
     };
@@ -5090,13 +5118,14 @@ FN(importStep)(JNIEnv* env, jobject, jstring jreq)
 // {name, parts:[{name, triangles, filament, settings:{}}], runs:[part, paint, count, …], paints:[k…], filament,
 //  origin:[x,y,z], plate: which of its file's plates it stands on (-1: not said),
 //  supports, seam, fuzzy: whether any of that is painted on it,
-//  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}],
+//  settings:{}, extras:[{name, kind, triangles, m[9], file, settings:{}}], ranges:[{from, to, settings:{}}],
 //  layers:[z, height…]: layer heights drawn by hand on the desktop, empty for none}.
 // The triangles of the printable parts come first, in runs that share a part and a painted colour
 // (paint 0 = not painted, k = painted with the file's filament k); a painted part comes as the finer
 // triangles the painting was stored in. After them come those of the volumes that aren't printed
 // themselves (`extras`, in file order, `triangles` each): modifiers, negative parts, support blockers
-// and enforcers, seam shapes (`kind`, see extra_kind). `settings` are what the file gives the model,
+// and enforcers, seam shapes (`kind`, see extra_kind); `m` is how the file turned and sized one (row-major
+// 3×3), `file` which of the model's files it is from. `settings` are what the file gives the model,
 // a part, a modifier or a height range (mm up from the plate) of its own, as Orca writes the values.
 bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, const FileFacts& facts)
 {
@@ -5136,10 +5165,18 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
                          {"settings", own_settings(v->config, ssPart)}});
         ++part;
     }
+    size_t extra = 0;
     for (ModelVolume* v : mo->volumes) {
         if (v->is_model_part()) continue;
         add(v->mesh().its, v->get_matrix());
-        extras.push_back({{"name", v->name}, {"kind", extra_kind(*v)}, {"triangles", v->mesh().its.indices.size()},
+        json m = json::array(); size_t file = 0;
+        if (extra < facts.extras.size()) {
+            const auto& [turn, object] = facts.extras[extra];
+            for (int i = 0; i < 9; ++i) m.push_back(turn(i / 3, i % 3));
+            if (object < facts.file_of.size()) file = facts.file_of[object];
+        }
+        ++extra;
+        extras.push_back({{"name", v->name}, {"kind", extra_kind(*v)}, {"triangles", v->mesh().its.indices.size()}, {"m", m}, {"file", file},
                           {"settings", v->is_modifier() ? own_settings(v->config, ssModifier) : json::object()}});
     }
     for (const auto& [range, config] : mo->layer_config_ranges)

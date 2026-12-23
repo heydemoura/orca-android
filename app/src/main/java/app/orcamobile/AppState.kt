@@ -1323,13 +1323,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 partSlots = List(parts.size) { o.partSlot(it) }, paints = m.paints,
                 paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, rb = m.mesh.rotatedBounds(o.xf), marks = m.marks,
                 partSettings = List(parts.size) { if (it < had) o.settingsOf(it) else m.partSettings.getOrElse(it) { emptyMap() } },
-                // the shapes made in the app are measured from the centre too: they move back by as much as it moved
-                extras = m.extras.mapIndexed { k, e -> o.extras.getOrNull(k)?.takeIf { !it.made && it.kind == e.kind && it.triangles == e.triangles } ?: e } +
-                    o.extras.filter { it.made }.map { e ->
+                // the shapes on it are measured from the centre too: they move back by as much as it moved
+                extras = o.extras.map { e ->
                         if (o.mesh.triangles.size < 3 || m.mesh.triangles.size < 3) e
-                        else e.copy(shape = e.shape!!.shifted(m.mesh.triangles[0] - o.mesh.triangles[0], m.mesh.triangles[1] - o.mesh.triangles[1], m.mesh.triangles[2] - o.mesh.triangles[2]))
-                    },
-                extraMesh = m.extraMesh)
+                        else e.copy(shape = e.shape.shifted(m.mesh.triangles[0] - o.mesh.triangles[0], m.mesh.triangles[1] - o.mesh.triangles[1], m.mesh.triangles[2] - o.mesh.triangles[2]))
+                    } + shapesOf(m, from = o.sources.count { !it.endsWith(PAINT_EXT) }))
             update(o.id) { n }
             focusPart = parts.size - 1
             commitPlate()
@@ -1361,7 +1359,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 // what the file gives the model of its own comes with it: its settings, modifiers and height ranges
                 PlacedObject(nextId++, if (models.size == 1) name else m.name.ifBlank { "$name ${k + 1}" }, paths, if (joined || all.size == 1) -1 else k, m.mesh,
                     bed.w / 2 + bed.originX, bed.d / 2 + bed.originY, filament = own, parts = parts, partSlots = partSlots, paints = m.paints, paintSlots = paintSlots, marks = m.marks,
-                    settings = m.settings, partSettings = m.partSettings, extras = m.extras, extraMesh = m.extraMesh, ranges = m.ranges, layers = m.layers?.let { LayerRecipe(byHand = true, hand = it) })
+                    settings = m.settings, partSettings = m.partSettings, extras = shapesOf(m), ranges = m.ranges, layers = m.layers?.let { LayerRecipe(byHand = true, hand = it) })
             }
             // A project of several plates: the models of its first plate join the plate on screen, and each plate
             // after it becomes a plate of this project, laid out the way the file has it.
@@ -1434,14 +1432,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /**
      * What the engine read of one model. [origin] is where its centre sits in the file's own coordinates. What its file
-     * gives it of its own: [settings], those of its parts, its modifiers and other unprinted volumes ([extras], their
-     * triangles in [extraMesh]) and its height ranges. [plate]: which of the file's plates it stands on (from 0), -1
+     * gives it of its own: [settings], those of its parts, its modifiers and other unprinted volumes ([extras],
+     * which [shapesOf] makes shapes of) and its height ranges. [plate]: which of the file's plates it stands on (from 0), -1
      * when the file doesn't say.
      */
     private class Loaded(
         val name: String, val mesh: Mesh, val parts: List<ModelPart>, val paints: List<Int>, val filament: Int, val origin: FloatArray, val marks: Int = 0,
-        val settings: Map<String, String> = emptyMap(), val partSettings: List<Map<String, String>> = emptyList(), val extras: List<ModelExtra> = emptyList(),
-        val extraMesh: FloatArray = NO_TRIANGLES, val ranges: List<HeightRange> = emptyList(), val plate: Int = -1,
+        val settings: Map<String, String> = emptyMap(), val partSettings: List<Map<String, String>> = emptyList(), val extras: List<FileShape> = emptyList(),
+        val ranges: List<HeightRange> = emptyList(), val plate: Int = -1,
         /** Layer heights drawn by hand on the desktop, as [z, layer height…]. */
         val layers: FloatArray? = null,
     ) {
@@ -1449,6 +1447,23 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val numbers: List<Int> get() = (parts.map { it.fileSlot } + paints + filament +
             (listOf(settings) + partSettings + extras.map { it.settings } + ranges.map { it.settings }).flatMap { m -> OWN_SLOT_KEYS.mapNotNull { m[it]?.toIntOrNull() } }).filter { it > 0 }
     }
+
+    /** A volume of a model's file that isn't printed itself: its triangles in the frame of the model's mesh, how the file turned and sized it ([turn]) and which of the model's files it is from. */
+    private class FileShape(val name: String, val kind: String, val settings: Map<String, String>, val turn: FloatArray?, val file: Int, val triangles: FloatArray)
+
+    /**
+     * The shapes the files of a model bring (those from its file number [from] on), as shapes like the ones made here:
+     * they can be moved, sized and changed, and the engine is told to leave the files' own out (see [objectJson]). A
+     * form the app doesn't have itself is kept in a file of its own.
+     */
+    private suspend fun shapesOf(m: Loaded, from: Int = 0): List<ModelExtra> = withContext(Dispatchers.IO) { m.extras.filter { it.file >= from }.mapNotNull { shapeOf(it) } }
+
+    private fun shapeOf(e: FileShape): ModelExtra? {
+        val f = MadeShape.found(e.triangles, e.turn) ?: return null
+        val art = f.unit?.let { unit -> File(modelsDir, "${System.currentTimeMillis()}_${fileShapes.incrementAndGet()}_shape.stl").let { to -> MadeShape.writeUnit(unit, to); Art(to.absolutePath, e.name, 1f) } }
+        return ModelExtra(e.name, e.kind, MadeShape(f.form, f.m, f.at[0], f.at[1], f.at[2], art), settings = e.settings)
+    }
+    private val fileShapes = java.util.concurrent.atomic.AtomicInteger()
 
     /**
      * The models in [files] as the engine reads them ([pick] as in [OrcaCore.loadModels]; an entry is null for an object
@@ -1481,11 +1496,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val rest = if (tri.size > printed) tri.copyOfRange(printed, tri.size) else NO_TRIANGLES
                 fun map(o: JSONObject?): Map<String, String> = o?.let { j -> j.keys().asSequence().associateWith { j.optString(it) } } ?: emptyMap()
                 val partSettings = info.getJSONArray("parts").let { a -> List(a.length()) { map(a.getJSONObject(it).optJSONObject("settings")) } }
-                val extras = info.optJSONArray("extras")?.let { a -> List(a.length()) { a.getJSONObject(it).let { e -> ModelExtra(e.optString("name"), e.optString("kind"), e.optInt("triangles"), true, map(e.optJSONObject("settings"))) } } } ?: emptyList()
+// in the frame of the parts: moved along with them when those were centred here
+                val placed = if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center())
+                var at = 0
+                val extras = info.optJSONArray("extras")?.let { a -> List(a.length()) { a.getJSONObject(it).let { e ->
+                    val end = (at + e.optInt("triangles") * 9).coerceAtMost(placed.size)
+                    val turn = e.optJSONArray("m")?.takeIf { it.length() == 9 }?.let { m -> FloatArray(9) { m.optDouble(it, 0.0).toFloat() } }
+                    FileShape(e.optString("name"), e.optString("kind"), map(e.optJSONObject("settings")), turn, e.optInt("file"), placed.copyOfRange(at.coerceAtMost(end), end)).also { at = end }
+                } } } ?: emptyList()
                 val ranges = info.optJSONArray("ranges")?.let { a -> List(a.length()) { a.getJSONObject(it).let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("settings"))) } } } ?: emptyList()
                 Loaded(info.optString("name"), mesh, parts, paints, info.optInt("filament"), origin, marks, map(info.optJSONObject("settings")), partSettings, extras,
-                    // in the frame of the parts: moved along with them when those were centred here
-                    if (mesh === whole || rest.isEmpty()) rest else Mesh.moved(rest, whole.center()), ranges.sortedBy { it.from }, info.optInt("plate", -1), handLayers(info.optJSONArray("layers")))
+                    ranges.sortedBy { it.from }, info.optInt("plate", -1), handLayers(info.optJSONArray("layers")))
             }
             return FileRead(models, colours, (facts.optInt("profiles") - models.count { it?.layers != null }).coerceAtLeast(0), facts.optJSONArray("plates").strings())
         }
@@ -2136,11 +2157,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val parts = m.parts.mapIndexed { k, part -> part.copy(name = o.parts.getOrNull(from.getOrElse(k) { -1 })?.name ?: part.name) }
                 // The pieces keep the settings of the model and of its parts. What goes by height (layers drawn by hand, height
                 // ranges) comes along at the height it was, unless the piece is put down leaning another way than it stood.
-                // The shapes made in the app go with the pieces they reach into; text that is raised is there once, so not when it
-                // lies across the cut. What the model's own file has in it besides the parts is left behind.
+                // The shapes on it go with the pieces they reach into; text that is raised is there once, so not when it
+                // lies across the cut.
                 val c = floatArrayOf(p.getDouble("cx").toFloat(), p.getDouble("cy").toFloat(), p.getDouble("cz").toFloat())
                 val extras = o.extras.mapNotNull { e ->
-                    val sh = e.shape ?: return@mapNotNull null
+                    val sh = e.shape
                     val on = cut.sides(o, sh, if (e.kind == "part") 0f else joints?.plan?.depth ?: 0f)
                     if (!(if (low) on.first else on.second) || e.kind == "part" && on.first && on.second) return@mapNotNull null
                     val at = sh.place(o.xf)
@@ -2253,7 +2274,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val shift = Mat3.apply(o.xf, m.origin[0], m.origin[1], m.origin[2])
                 val n = o.copy(sources = (shapes + paint(r)).map { it.absolutePath }, pick = -1, mesh = m.mesh, x = o.x + shift[0], y = o.y + shift[1], rb = m.mesh.rotatedBounds(o.xf),
                     parts = m.parts.mapIndexed { i, p -> p.copy(name = name.getOrElse(i) { p.name }) }, partSlots = from.map { o.partSlot(it) }, paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks,
-                    partSettings = from.map { o.settingsOf(it) }, extras = o.extras.filter { it.made }.map { it.copy(shape = it.shape!!.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) }, extraMesh = NO_TRIANGLES)
+                    partSettings = from.map { o.settingsOf(it) }, extras = o.extras.map { it.copy(shape = it.shape.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) })
                 objects[objects.indexOfFirst { it.id == o.id }] = n
                 toast = "${o.name} has ${n.parts.size} parts now. Each can have a filament and settings of its own."
             }
@@ -2347,7 +2368,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val seam = kind.startsWith("seam"); val size = o.size()
         val shape = MadeShape.squareToPlate(form, o.xf, if (seam) floatArrayOf(3f, (size[1] / 5).coerceIn(4f, 12f), size[2]) else MadeShape.startSize(form, size),
             floatArrayOf((o.rb[0] + o.rb[3]) / 2, if (seam) o.rb[4] else (o.rb[1] + o.rb[4]) / 2, (o.rb[2] + o.rb[5]) / 2))
-        update(id) { it.copy(extras = it.extras + ModelExtra(shapeName(o, kind), kind, 0, shape = shape)) }
+        update(id) { it.copy(extras = it.extras + ModelExtra(shapeName(o, kind), kind, shape)) }
         persistPlate()
         if (kind == "enforcer") wantSupports(id)
         return o.extras.size
@@ -2366,7 +2387,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * one again. A name it was given by the app changes with it; one the person gave stays.
      */
     fun setShapeKind(id: Long, index: Int, kind: String) {
-        val o = objects.firstOrNull { it.id == id } ?: return; val e = o.extras.getOrNull(index)?.takeIf { it.made && it.kind != kind } ?: return
+        val o = objects.firstOrNull { it.id == id } ?: return; val e = o.extras.getOrNull(index)?.takeIf { it.kind != kind } ?: return
         val own = kindName(e.kind) != kindName(kind) && Regex(Regex.escape(kindName(e.kind)) + "( \\d+)?").matches(e.name)
         val name = if (own) shapeName(o, kind) else e.name
         update(id) { x -> x.copy(extras = x.extras.mapIndexed { i, y -> if (i == index) y.copy(kind = kind, name = name) else y }) }
@@ -2376,7 +2397,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun renameShape(id: Long, index: Int, name: String) {
         if (name.isBlank()) return
-        update(id) { x -> x.copy(extras = x.extras.mapIndexed { i, y -> if (i == index && y.made) y.copy(name = name.trim().take(60)) else y }) }
+        update(id) { x -> x.copy(extras = x.extras.mapIndexed { i, y -> if (i == index) y.copy(name = name.trim().take(60)) else y }) }
         persistPlate()
     }
 
@@ -2416,7 +2437,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val shape = MadeShape("mesh", plain.m, plain.x, plain.y, plain.z, Art(out.absolutePath, title, 1f))
             val taken = o.extras.mapTo(HashSet()) { it.name }
             val name = generateSequence(1) { it + 1 }.map { if (it == 1) title else "$title $it" }.first { it !in taken }
-            update(id) { it.copy(extras = it.extras + ModelExtra(name, "modifier", 0, shape = shape)) }
+            update(id) { it.copy(extras = it.extras + ModelExtra(name, "modifier", shape)) }
             kept = true
             persistPlate()
             selectedId = id
@@ -2430,12 +2451,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun shapeOf(o: PlacedObject, index: Int): MadeShape? = o.extras.getOrNull(index)?.shape
 
     /** Gives the made shape at [index] another size, place or form. Not saved until [commitPlate]: a slider calls this as it moves. */
-    fun setShape(id: Long, index: Int, shape: MadeShape) = update(id) { o -> o.copy(extras = o.extras.mapIndexed { i, e -> if (i == index && e.made) e.copy(shape = shape) else e }) }
+    fun setShape(id: Long, index: Int, shape: MadeShape) = update(id) { o -> o.copy(extras = o.extras.mapIndexed { i, e -> if (i == index) e.copy(shape = shape) else e }) }
 
     /** Takes a made shape away from its model, with the settings it had as a modifier. */
     fun removeShape(id: Long, index: Int) {
         val file = objects.firstOrNull { it.id == id }?.extras?.getOrNull(index)?.shape?.art?.file
-        update(id) { o -> if (o.extras.getOrNull(index)?.made == true) o.copy(extras = o.extras.filterIndexed { i, _ -> i != index }) else o }
+        update(id) { o -> if (index in o.extras.indices) o.copy(extras = o.extras.filterIndexed { i, _ -> i != index }) else o }
         persistPlate()
         if (file != null) dropUnused(listOf(file))
     }
@@ -2445,7 +2466,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     // ---------------- text and drawings ----------------
     /** The model's files and those of the text and drawings on it. */
-    private val PlacedObject.allFiles: List<String> get() = sources + extras.mapNotNull { it.shape?.art?.file }
+    private val PlacedObject.allFiles: List<String> get() = sources + extras.mapNotNull { it.shape.art?.file }
     private val fontsDir = File(app.filesDir, "fonts")
 
     /** Fonts that can be printed with: those the person brought in, then the phone's, the ones for other scripts last. */
@@ -2583,7 +2604,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val shape = MadeShape.onFace(o.xf, floatArrayOf(p.height * p.art.ratio, p.height, p.depth + ART_SINK), at, n, out, p.art)
         update(o.id) { x ->
             if (p.index in x.extras.indices) x.copy(extras = x.extras.mapIndexed { i, e -> if (i == p.index) e.copy(shape = shape) else e })
-            else x.copy(extras = x.extras + ModelExtra(p.art.name, p.kind, 0, shape = shape))
+            else x.copy(extras = x.extras + ModelExtra(p.art.name, p.kind, shape))
         }
         persistPlate(); plateDirty()
         artToPlace = null; artDraft = null
@@ -2854,10 +2875,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
             // what the model has of its own
             if (o.settings.isNotEmpty()) put("config", JSONObject(o.settings))
             if (o.partSettings.any { it.isNotEmpty() }) put("partConfig", JSONArray().apply { for (i in o.parts.indices) put(JSONObject(o.settingsOf(i))) })
-            // the volumes its files bring are told apart by their place in the files; the shapes made here are sent whole
-            if (o.extras.any { !it.made }) put("extras", JSONArray().apply { for (e in o.extras) if (!e.made) put(JSONObject().put("use", e.on).put("config", JSONObject(e.settings))) })
-            if (o.extras.any { it.made }) put("shapes", JSONArray().apply {
-                for (e in o.extras) e.shape?.let { sh ->
+            // None of the volumes its files bring besides the parts are taken from there: those that are still on the model
+            // are among its shapes. This empty list says so to the engine, and to the app when it reads the plate again.
+            put("extras", JSONArray())
+            if (o.extras.isNotEmpty()) put("shapes", JSONArray().apply {
+                for (e in o.extras) e.shape.let { sh ->
                     put(JSONObject().put("kind", e.kind).put("form", sh.form).put("name", e.name).put("use", e.on)
                         .put("m", JSONArray().apply { sh.m.forEach { put(it.toDouble()) } })
                         .put("at", JSONArray().put(sh.x.toDouble()).put(sh.y.toDouble()).put(sh.z.toDouble()))
@@ -2885,6 +2907,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val whole = HashMap<String, List<Loaded?>>()
         // models that came to this plate while it wasn't on screen and found no spot then: they get one once the others stand
         val later = ArrayList<PlacedObject>()
+        var broughtOver = false
         for (i in 0 until a.length()) {
             val o = a.getJSONObject(i)
             // a model whose paint file went missing still comes back, unpainted
@@ -2909,16 +2932,18 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val parts = if (names.size == m.parts.size) m.parts.mapIndexed { k, p -> p.copy(name = names[k]) } else m.parts
             val partSlots = o.optJSONArray("parts")?.let { p -> List(parts.size) { k -> slot(p.optInt(k, 0)) } } ?: emptyList()
             val paintSlots = o.optJSONArray("paint")?.let { p -> m.paints.map { k -> slot(p.optInt(k - 1, 0)) } } ?: emptyList()
-            // What the model has of its own is what the plate was saved with, not what its file says. The volumes that
-            // aren't printed are the file's; which of them are used is the plate's. A plate saved before the app knew
-            // of them printed without the modifiers and with the others: it comes back like that, each modifier
-            // switched off with the settings its file gives it, ready to be switched on.
+            // What the model has of its own is what the plate was saved with, not what its file says. The shapes its
+            // file came with are among the plate's own since 0.26.0; a plate saved before that says which of them are
+            // used, in the order of the file, and they become the plate's now. One saved before the app knew of them
+            // printed without the modifiers and with the others: it comes back like that, each modifier switched off
+            // with the settings its file gives it, ready to be switched on.
             fun map(j: JSONObject?): Map<String, String> = j?.let { c -> c.keys().asSequence().associateWith { c.optString(it) } } ?: emptyMap()
             val savedExtras = o.optJSONArray("extras")
-            val extras = m.extras.mapIndexed { k, e ->
-                val saved = savedExtras?.optJSONObject(k)
+            val extras = if (savedExtras?.length() == 0) emptyList() else withContext(Dispatchers.IO) { m.extras.mapIndexedNotNull { k, f ->
+                val saved = savedExtras?.optJSONObject(k); val e = shapeOf(f) ?: return@mapIndexedNotNull null
                 if (saved == null) e.copy(on = !e.isModifier) else e.copy(on = saved.optBoolean("use"), settings = map(saved.optJSONObject("config")))
-            }
+            } }
+            if (extras.isNotEmpty()) broughtOver = true
             val shapes = o.optJSONArray("shapes")?.let { a ->
                 (0 until a.length()).mapNotNull { k ->
                     val sh = a.optJSONObject(k) ?: return@mapNotNull null
@@ -2930,18 +2955,20 @@ class AppState(app: Application) : AndroidViewModel(app) {
                         Art(file.absolutePath, a.optString("name"), a.optDouble("ratio", 1.0).toFloat(), if (a.has("text")) a.getString("text") else null, a.optString("font"),
                             a.optDouble("gap", 0.0).toFloat(), a.optInt("align", 1), a.optBoolean("bold"))
                     }
-                    ModelExtra(sh.optString("name"), sh.optString("kind", "modifier"), 0, sh.optBoolean("use", true), map(sh.optJSONObject("config")),
-                        MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat(), art))
+                    ModelExtra(sh.optString("name"), sh.optString("kind", "modifier"),
+                        MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat(), art),
+                        sh.optBoolean("use", true), map(sh.optJSONObject("config")))
                 }
             } ?: emptyList()
             val partSettings = o.optJSONArray("partConfig")?.let { a -> List(parts.size) { k -> map(a.optJSONObject(k)) } } ?: emptyList()
             val ranges = o.optJSONArray("ranges")?.let { a -> (0 until a.length()).mapNotNull { k -> a.optJSONObject(k)?.let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("config"))) } } } ?: emptyList()
             val back = PlacedObject(nextId++, o.getString("name"), files.map { it.absolutePath }, pick, m.mesh, o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), xf,
                 (o.optInt("filament", 1) - 1).coerceIn(0, slots.size - 1), layers, parts, partSlots, m.paints, paintSlots, marks = m.marks,
-                settings = map(o.optJSONObject("config")), partSettings = partSettings, extras = extras + shapes, extraMesh = m.extraMesh, ranges = ranges)
+                settings = map(o.optJSONObject("config")), partSettings = partSettings, extras = extras + shapes, ranges = ranges)
             if (o.optBoolean("place")) later.add(back) else objects.add(back)
         }
-        if (later.isNotEmpty()) { later.forEach { place(it) }; persistPlate() }
+        later.forEach { place(it) }
+        if (later.isNotEmpty() || broughtOver) persistPlate()
         // copies left behind by objects that are no longer on the plate (imports wait for this, so none is in flight)
         dropUnused(modelsDir.listFiles()?.map { it.absolutePath } ?: emptyList())
     }

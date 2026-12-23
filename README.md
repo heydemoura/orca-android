@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.25.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.26.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Creality Print on stock firmware, and ElegooLink. Bambu Lab printing is new and **has not been tried on a real Bambu Lab printer yet**.
-* A few desktop tools (moving the shapes a 3MF brings, the assembly view). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (the assembly view, among others). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -121,8 +121,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   the volumes in it that are not printed: **modifiers** (the model prints with the modifier's settings, or
   filament, where the two overlap), negative parts (cut out of the model), support blockers and enforcers, seam
   shapes. They are listed with what they do, each with a switch, a modifier's settings can be changed, and they
-  show see-through on the plate while the model is selected. Copies keep all of it; the pieces of a cut keep the
-  settings, the height ranges and the shapes made in the app. The desktop keeps this in its object list; here it is one sheet per model.
+  show see-through on the plate while the model is selected. They can be **dragged, resized, turned, renamed, given
+  another job or removed**, like the ones made in the app (below). Copies keep all of it; so do the pieces of a cut:
+  the settings, the height ranges and the shapes that reach into them. The desktop keeps this in its object list; here it is one sheet per model.
 * **Shapes made in the app** ("Add a shape" in that sheet): a box, a cylinder, a sphere, a cone, a hexagon, a wedge or
   **a shape from a file** (STL, OBJ, STEP, 3MF) added to a model as a modifier, a cut-out (negative part), a support
   blocker, a support enforcer or a **seam shape**, which puts the seam where it crosses the wall: in its middle, at its
@@ -347,11 +348,9 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 ## Not there yet
 
-* A cut leaves behind the modifiers, cut-outs and support shapes that came with a file, and raised text or drawings that
-  the cut goes through. The top piece of a cut at an angle stands another way than before, so it loses its height ranges
-  and drawn layers.
-* Shapes: moving or resizing the ones a 3MF brings (they can be switched off), and that goes for the ones made here
-  once they have been saved to a 3MF and opened again. Assembly view.
+* A cut leaves behind raised text or drawings that it goes through. The top piece of a cut at an angle stands another
+  way than before, so it loses its height ranges and drawn layers.
+* The assembly view.
 * Text and drawings: they stay flat, so on a round surface they don't follow the curve. The colours of an SVG are not
   told apart, and text inside one has to be turned into paths first. In a 3MF they travel as shapes:
   the words can't be changed after opening it.
@@ -424,6 +423,11 @@ elsewhere); a T from an STL file as a cut-out, resized; the same models saved to
 beside the originals (seams the same, hole edges within 0.02 mm); a cut through the block, each piece keeping the
 shapes that reach into it. Dragging was tried on a model that is turned, mirrored and stretched, and with text from
 the front of a cube to its side and its top.
+The shapes that come with a 3MF, which 0.26.0 makes the plate's own: six models with cut-outs, modifiers, a support
+blocker and a seam shape of their files, some of them turned, mirrored, stretched and askew, sliced by 0.25.0 and
+by 0.26.0 from the same saved plate. Every line type comes out as long as before (a gap fill of 1.5 mm of filament
+differs by 0.02), and no wall is more than 0.02 mm from where it was. Then saved to a 3MF with their turns, opened
+again, cut in two, and added to a model as a part.
 The printer's page was checked against a simulator that answers with what a real K1 Max with a CFS says
 (`fake_moonraker.py` in the test kit replays answers read from one, and pretends to print what it is sent):
 ready, printing, paused, finished, cancelled, stopped by an error, Klipper starting, shut down, in error and not
