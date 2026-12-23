@@ -9,7 +9,7 @@ import org.json.JSONObject
  * shown until a print starts or ends; otherwise the page says it isn't known.
  */
 class OctoPrint(cfg: HostConfig) : Printer(cfg) {
-    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.Move, Can.Stop)
+    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.Move, Can.Stop, Can.Console)
     override val speeds = 50..200
     override val flows = 75..125
     override val guesses = true
@@ -110,6 +110,9 @@ class OctoPrint(cfg: HostConfig) : Printer(cfg) {
     override fun emergencyStop() = gcode("M112")
     /** With the port and speed OctoPrint has saved. */
     override fun recover() { http.post("/api/connection", JSONObject().put("command", "connect")) }
+    private val talk = OctoTalk(http)
+    override fun console(): List<ConsoleLine> = talk.lines()
+    override fun send(gcode: String) { talk.typed(gcode.trim()); gcode(gcode.trim()) }
     private fun gcode(line: String) { http.post("/api/printer/command", JSONObject().put("command", line)) }
 
     /** Newer servers list their cameras, older ones know a single one. */

@@ -12,6 +12,8 @@ data class Film(val kind: Kind, val url: String) {
         Streamer,
         /** WebRTC by an offer and its answer (WHEP), as MediaMTX and go2rtc take it. */
         Whep,
+        /** WebRTC by way of a Janus server. The address is the server's (`http` or `ws`) with the number of the stream at its end. */
+        Janus,
         /** A video file or an HLS list. */
         Video,
         /** A whole page with the camera in it. */
@@ -24,6 +26,7 @@ data class Film(val kind: Kind, val url: String) {
             "webrtc-camerastreamer" -> Film(Kind.Streamer, url)
             "webrtc-mediamtx" -> Film(Kind.Whep, url.trimEnd('/') + "/whep")
             "webrtc-go2rtc" -> Film(Kind.Whep, go2rtc(url))
+            "webrtc-janus" -> Film(Kind.Janus, url.trimEnd('/')).takeIf { url == "/" || it.url.substringAfterLast('/').toLongOrNull() != null }
             "hlsstream", "html-video" -> Film(Kind.Video, url)
             "iframe" -> Film(Kind.Page, url)
             else -> null

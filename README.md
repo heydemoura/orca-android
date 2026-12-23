@@ -44,7 +44,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink, Duet, and Bambu Lab printers in LAN Only and Developer Mode, over the local network. |
-| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all five. Temperatures, fan, speed and moving the head on all but PrusaLink; flow and emergency stop on Klipper, OctoPrint and Duet; the camera for all, except the bigger Bambu Lab printers; the spools in an AMS; macros with their values and the console on Klipper and Duet; the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all five. Temperatures, fan, speed and moving the head on all but PrusaLink; flow and emergency stop on Klipper, OctoPrint and Duet; the camera for all, except the bigger Bambu Lab printers; the spools in an AMS; macros with their values on Klipper and Duet; the console on Klipper, OctoPrint and Duet; the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
@@ -263,8 +263,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     stands for what isn't known. A Duet needs RepRapFirmware 3; on its own (without a Raspberry Pi) it doesn't say
     whether the last print was finished or stopped, and the page and the notification say so.
   * **Camera**: MJPEG and single pictures, turned and mirrored as the printer's web page has it, for all four systems (a
-    Duet's comes from the settings its web page saves on the board). On Klipper also WebRTC from camera-streamer, go2rtc
-    and MediaMTX, and a page of its own, as they are named in Mainsail and Fluidd (`net/Film.kt`, `ui/FilmView.kt`). Android
+    Duet's comes from the settings its web page saves on the board). On Klipper also WebRTC from camera-streamer, go2rtc,
+    MediaMTX and Janus, and a page of its own, as they are named in Mainsail and Fluidd (`net/Film.kt`, `ui/FilmView.kt`). Android
     plays WebRTC in its browser engine only, so that part is a web view with a page of the app's in it; it speaks to the
     camera and to no server elsewhere. A camera whose video doesn't come falls back to its single pictures, if it has any.
     Where Klipper, OctoPrint or a PrusaLink on a Raspberry Pi list several cameras, the page switches between them and
@@ -284,9 +284,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     macro takes are read from its own text (`net/Klipper.kt`) and can be filled in, each with the default it goes by when
     left empty. On a Duet they are read from the macro's file when it is picked ("param.S", and the default in
     "exists(param.S) ? param.S : 215"). Klipper's helpers (a name starting with `_`) and its replacements for standard commands are left out.
-  * **Console** (Klipper and Duet, `ui/PrinterConsole.kt`): what was sent to the printer and what it said, and a line to
+  * **Console** (Klipper, OctoPrint and Duet, `ui/PrinterConsole.kt`): what was sent to the printer and what it said, and a line to
     type G-code in, with Klipper's own commands offered while typing. During a print, and for `M112`, it asks before it
     sends. Temperature reports that weren't asked for are left out. A Duet keeps no record, so there it starts empty.
+    OctoPrint tells its terminal only to its own page's socket, which the app listens to (`net/OctoTalk.kt`), leaving out
+    the lines of the print and OctoPrint's own questions; the key's user needs the right to see the terminal.
   * **Spoolman** (Klipper with Moonraker's `[spoolman]`, `ui/PrinterShelf.kt`): the spool in use and what is left of it,
     choosing another or none, and putting it on the plate as the first filament on a printer without a filament box.
     There the Print dialog also says when the plate takes more than is left or was sliced for another material (for a
@@ -419,7 +421,6 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 * Calibration: belt printers (said on the page), and a batch of patterns spread over several plates. The
   values a filament test's page opens with are the last ones sliced, also after a change of printer ("Back to Orca's
   values" brings that printer's).
-* The printer's page: a console for OctoPrint (it gives its answers only to its own page) and WebRTC through Janus.
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
 * Bambu Lab: the video of the X1, P2S and H2 series, printing through Bambu's cloud, loading and unloading filament, and
@@ -557,6 +558,9 @@ Cameras were checked on the VM (0.21.0): the real go2rtc 1.11 and MediaMTX, a st
 source, both kinds of Duet, every way of turning the picture, a camera that dies and comes back, and one that never
 plays. The VM can't decode H.264, which most such cameras send: that was seen to play with the same page in Chromium on
 a computer, not yet on a phone.
+OctoPrint's console was checked on the VM (0.34.0) with the real OctoPrint 2.0.3 and 1.11.8 and their virtual printer, idle and in
+the middle of a print, and with a user who may not see the terminal. Janus video was checked with the real Janus 1.4.1, over its web
+address and its socket, for longer than it keeps a silent session, and with the server restarted in between. The picture was VP8.
 Several cameras, PrusaLink's sign-in and the values of a Duet's macros were checked on the VM (0.33.0) with stand-ins: a
 Klipper printer, OctoPrint and a PrusaLink with two cameras each or more, one turned, one switched off and one dead; two
 PrusaLinks that check every signature, one asking as the printer's own board does and one with SHA-256 and a counter,

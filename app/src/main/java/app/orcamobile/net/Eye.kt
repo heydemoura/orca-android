@@ -26,7 +26,15 @@ internal class WebEye(private val http: PrintHost, name: String, private val sai
     private var sought = 0L
     override val id get() = listOf(name, said, turn, service, video).joinToString("\n")
 
-    override fun film(): Film? = if (video.isBlank() || Film.of(service, "/") == null) null else Film.of(service, http.whole(video.trim()))
+    override fun film(): Film? = if (video.isBlank() || Film.of(service, "/") == null) null else Film.of(service, address(video.trim()))
+
+    /** Without a host, Janus is where Mainsail looks for it: at its own port on the printer. */
+    private fun address(at: String) = when {
+        service != "webrtc-janus" -> http.whole(at)
+        at.startsWith("ws://") || at.startsWith("wss://") -> at.replaceFirst("ws", "http").let { http.whole(it) }.replaceFirst("http", "ws")
+        at.startsWith("http://") || at.startsWith("https://") -> http.whole(at)
+        else -> "ws://" + java.net.URL(http.hostAddress).host + ":8188/" + at.trim('/')
+    }
 
     /** The usual places are tried once, and the one that answers is kept. */
     override fun snapshot(): ByteArray? {

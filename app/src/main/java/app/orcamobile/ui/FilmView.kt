@@ -60,7 +60,7 @@ internal fun FilmView(film: Film, turn: CameraTurn, modifier: Modifier, onNews: 
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.allowFileAccess = false; settings.allowContentAccess = false
                     settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                    val origin = Regex("^https?://[^/?#]+").find(film.url)?.value ?: film.url
+                    val origin = Regex("^https?://[^/?#]+").find(film.url.replaceFirst(Regex("^ws"), "http"))?.value ?: film.url
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = request.isForMainFrame
                     }
@@ -80,6 +80,7 @@ internal fun FilmView(film: Film, turn: CameraTurn, modifier: Modifier, onNews: 
                     // "</script>" in an address must not end the script
                     // never for a page that isn't the app's own
                     if (film.kind == Film.Kind.Streamer || film.kind == Film.Kind.Whep) addJavascriptInterface(Talk(this, film.url), "talk")
+                    if (film.kind == Film.Kind.Janus && film.url.startsWith("http")) addJavascriptInterface(Talk(this, film.url.substringBeforeLast('/')), "talk")
                     loadDataWithBaseURL("$origin/", PAGE.replace("@SET@", set.toString().replace("<", "\\u003c")), "text/html", "utf-8", null)
                 }
             },
@@ -96,12 +97,21 @@ internal fun FilmView(film: Film, turn: CameraTurn, modifier: Modifier, onNews: 
 /** Asks the one address of a camera's server for the page in [view], and tells it to end the session it gave. */
 private class Talk(private val view: WebView, private val url: String) {
     @JavascriptInterface
-    fun post(number: Int, body: String, type: String) = thread {
+    fun post(number: Int, body: String, type: String) = ask(number, "", body, type)
+
+    /** For Janus, which gives each session and what is in it a number, and an address below its own. */
+    @JavascriptInterface
+    fun janus(number: Int, path: String, body: String) { if (BELOW.matches(path)) ask(number, path, body, "application/json") }
+
+    /** Without a [body] it is asked for news, which may take half a minute to come. */
+    private fun ask(number: Int, path: String, body: String, type: String) = thread {
         val (status, said, at) = try {
-            val c = open(url, "POST")
-            c.setRequestProperty("Content-Type", type)
-            c.doOutput = true
-            c.outputStream.use { it.write(body.toByteArray()) }
+            val c = open(url + path, if (body.isEmpty()) "GET" else "POST")
+            if (body.isEmpty()) c.readTimeout = 45_000 else {
+                c.setRequestProperty("Content-Type", type)
+                c.doOutput = true
+                c.outputStream.use { it.write(body.toByteArray()) }
+            }
             val code = c.responseCode
             Triple(code, (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty(), c.getHeaderField("Location").orEmpty())
         } catch (e: IOException) { Triple(0, e.message.orEmpty(), "") }
@@ -119,6 +129,8 @@ private class Talk(private val view: WebView, private val url: String) {
 
     private fun open(address: String, method: String) = (URL(address).openConnection() as HttpURLConnection).apply { requestMethod = method; connectTimeout = 4000; readTimeout = 8000 }
     private fun thread(run: () -> Unit) { kotlin.concurrent.thread(isDaemon = true, name = "camera", block = run) }
+
+    private companion object { val BELOW = Regex("(/\\d+){0,2}") }
 }
 
 private const val PAGE = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>
@@ -126,14 +138,14 @@ html,body{margin:0;height:100%;overflow:hidden;background:transparent}
 #v{visibility:hidden}
 #v,#p{position:absolute;border:0;object-fit:contain}
 </style></head><body><script>
-const S=@SET@; const side=S.rot%180!==0; let pc=null, session=null, played=false, over=false, tries=0, timer=0;
+const S=@SET@; const side=S.rot%180!==0; let pc=null, session=null, line=null, played=false, over=false, tries=0, timer=0;
 const say=m=>console.log('film:'+m), wait=ms=>new Promise(r=>setTimeout(r,ms));
 const box=document.createElement(S.kind==='Page'?'iframe':'video'); box.id=S.kind==='Page'?'p':'v'; document.body.appendChild(box);
 function fit(){const w=innerWidth,h=innerHeight; box.style.left=w/2+'px'; box.style.top=h/2+'px'; box.style.width=(side?h:w)+'px'; box.style.height=(side?w:h)+'px';
   box.style.transform='translate(-50%,-50%) scaleX('+(S.fx?-1:1)+') scaleY('+(S.fy?-1:1)+') rotate('+S.rot+'deg)'}
 addEventListener('resize',fit); fit();
 function shown(){const a=box.videoWidth/box.videoHeight; if(a>0){played=true; box.style.visibility='visible'; tries=0; clearTimeout(timer); say('playing '+(side?1/a:a))}}
-function shut(){if(pc){pc.onconnectionstatechange=null; pc.close(); pc=null} if(session){talk.end(session); session=null}}
+function shut(){if(pc){pc.onconnectionstatechange=null; pc.close(); pc=null} if(session){talk.end(session); session=null} if(line){line.end(); line=null}}
 function bye(){over=true; clearTimeout(timer); shut(); box.removeAttribute('src'); box.srcObject=null}
 async function again(why){ if(over)return; clearTimeout(timer); shut(); tries++; console.log('camera: '+why);
   if(played)say('lost'); else if(tries>=2){over=true; say('failed'); return}
@@ -148,6 +160,26 @@ const gathered=c=>c.iceGatheringState==='complete'?0:Promise.race([wait(2000),ne
 const asked={}; let number=0;
 function said(n,status,text,at){const f=asked[n]; delete asked[n]; if(f)status>=200&&status<300?f[0]({text,at}):f[1](Error('answer '+status+' '+text.slice(0,120)))}
 const post=(body,type)=>new Promise((ok,no)=>{asked[++number]=[ok,no]; talk.post(number,body,type)});
+// Janus over its web address (one request a message, and one always waiting for news) or its socket
+async function janus(root,news){
+  const me={sid:0,hid:0,done:false}, open={}, tx=()=>Math.random().toString(36).slice(2,14); line=me;
+  const web=root.startsWith('http'), req=(path,o)=>new Promise((ok,no)=>{asked[++number]=[ok,no]; talk.janus(number,path,o?JSON.stringify(o):'')}).then(r=>JSON.parse(r.text));
+  const reply=m=>{if(m.janus==='error')throw Error('janus '+(m.error||{}).reason); return m};
+  let ws=null, beat=0;
+  me.say=async(o,to)=>{o.transaction=tx();
+    if(web)return reply(await req(to===2?'/'+me.sid+'/'+me.hid:to===1?'/'+me.sid:'',o));
+    if(to)o.session_id=me.sid; if(to===2)o.handle_id=me.hid;
+    return reply(await new Promise((ok,no)=>{open[o.transaction]=ok; me.fail=no; ws.send(JSON.stringify(o))}))};
+  me.end=()=>{me.done=true; clearInterval(beat); if(me.sid)try{me.say({janus:'destroy'},1).catch(()=>0)}catch(e){} if(ws){ws.onclose=null; setTimeout(()=>ws.close(),100)}};
+  const heard=m=>{if(!me.done)news(m)};
+  if(!web){ws=new WebSocket(root,'janus-protocol'); await new Promise((ok,no)=>{ws.onopen=ok; ws.onerror=()=>no(Error('no socket'))});
+    ws.onmessage=e=>{const m=JSON.parse(e.data), f=open[m.transaction]; if(f&&m.janus!=='event'){delete open[m.transaction]; f(m)}else heard(m)};
+    ws.onclose=()=>{if(me.fail)me.fail(Error('socket closed')); if(!me.done&&line===me)again('socket closed')}}
+  me.sid=(await me.say({janus:'create'},0)).data.id;
+  if(web)(async()=>{while(!me.done){try{heard(await req('/'+me.sid))}catch(e){if(!me.done&&line===me)again(''+e); return}}})();
+  else beat=setInterval(()=>me.say({janus:'keepalive'},1).catch(()=>0),25000);
+  me.hid=(await me.say({janus:'attach',plugin:'janus.plugin.streaming'},1)).data.id;
+  return me}
 async function start(){
   timer=setTimeout(()=>again('no picture in time'),9000);
   try{
@@ -163,6 +195,18 @@ async function start(){
       if(r.at)session=r.at;
       if(over){shut();return}
       await c.setRemoteDescription({type:'answer',sdp:r.text});
+    }else if(S.kind==='Janus'){
+      const at=S.url.lastIndexOf('/');
+      const me=await janus(S.url.slice(0,at),async m=>{try{
+        const bad=m.plugindata&&m.plugindata.data&&m.plugindata.data.error;
+        if(bad||m.janus==='hangup'||m.janus==='timeout'||m.janus==='error')return again('janus '+(bad||m.reason||m.janus));
+        if(!m.jsep)return;
+        if(pc){pc.onconnectionstatechange=null; pc.close()}
+        const c=peer(); await c.setRemoteDescription(m.jsep); await c.setLocalDescription(await c.createAnswer()); await gathered(c);
+        if(c===pc&&line===me)await me.say({janus:'message',body:{request:'start'},jsep:{type:'answer',sdp:c.localDescription.sdp}},2)
+      }catch(e){if(line===me)again(''+e)}});
+      if(over||line!==me){me.end();return}
+      await me.say({janus:'message',body:{request:'watch',id:+S.url.slice(at+1)}},2);
     }else if(S.kind==='Video'){box.src=S.url}
   }catch(e){again(''+e)}
 }
