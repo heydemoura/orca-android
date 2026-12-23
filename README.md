@@ -210,20 +210,27 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   picture. How the printer is reached (address, key) is left out. Opened in this app again, such a file is read
   like any project from the desktop: its models, and an offer to take its settings.
 * **Several plates** (More → Add a plate; `ui/Plates.kt`, "several plates" in `AppState.kt`): a project can have
-  up to 36 plates, as on the desktop. One is on screen at a time. Once there are two, a strip above the bottom
+  up to 36 plates, as on the desktop. One is worked on at a time. Once there are two, a strip above the bottom
   bar shows them all with how many models each holds: a tap shows another plate, the last pill adds one, and a
   tap on the plate in view opens its menu: settings, rename, duplicate, lock, move before or after its neighbour,
   remove (asked first when it has models). More → Plates shows them all with their pictures; there a plate is
   held and dragged to change the order, which keeps what was sliced. A model is held and dragged onto another
   plate's tab, or onto the last one for a new plate, or moved from its Move tool, and gets a free spot there. A
   plate can have its own build plate type, print order (layer by layer or one by one) and spiral vase in place of
-  the project's, and be locked, so that nothing on it is dragged or arranged; its tab shows both. On a plate
+  the project's, and be locked, so that nothing on it is dragged or arranged; its tab shows both. The **order the
+  filaments are used in** can be a plate's own too: on the first layer, and on ranges of the layers after it, by dragging
+  the filaments in a row (Orca's `first_layer_print_sequence` and `other_layers_print_sequence`). On a plate
   printed one by one, models are placed and arranged as far apart as the printer's head needs. Each plate is
   sliced, previewed and sent on its own, with the project's printer, filaments and process and its own place for
   the prime tower; the G-code's name says which plate it is, and a result stays valid while another plate is looked
-  at and nothing is changed. Only the plate on screen has its models in memory: the others are kept as the text
-  they are saved as and read by the engine again when shown, so a project of many plates costs no more than its
-  biggest one. A 3MF with several plates comes in plate by plate: the models of its first plate join the plate
+  at and nothing is changed.
+  **Every plate in the view** (the button at the start of the strip) shows them side by side in the desktop's grid,
+  each with its name on the ground before it. A tap on another plate, or on a model there, goes to it without moving the
+  view, and a model held and dragged onto another plate stays where it is let go. Double-tap takes them all in again;
+  the preview shows the one plate.
+  Only the plate that is worked on has to have its models in memory: the others are kept as the text they are saved as
+  and read by the engine again when shown. The view of all plates reads them as well, up to a quarter of the app's
+  memory; a model beyond that is drawn as its footprint. A 3MF with several plates comes in plate by plate: the models of its first plate join the plate
   on screen, and every further plate becomes a plate here, with its name, settings and lock, laid out as in the
   file. The 3MF the app writes holds every plate where the desktop expects it (side by side in its grid), with
   its name, settings, lock, picture and its tower's place. Removing a filament or changing the bed size reaches the models on every plate.
@@ -410,9 +417,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   A project's 3MF file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
-* Several plates: more than one plate in the 3D view at a time, as the desktop's grid has them, and the rest of
-  what the desktop sets per plate (the order the filaments are used in, on the first layer and after it, and which
-  nozzle prints which filament). Plates from a file are always added after the ones there. A model moved to a
+* Several plates: which nozzle prints which filament, set per plate on a printer with two. Plates from a file are always added after the ones there. A model moved to a
   plate with no room left stands in its middle until that plate is shown, also in an export.
 * Presets: the bed model and texture that come in a printer bundle, and the desktop's account sync. A preset can be
   read setting by setting for any printer, but changed only with a printer it suits chosen.
@@ -618,6 +623,12 @@ back. Also on the VM: plates dragged into another order with their G-code kept a
 screen too; a model dragged onto another plate's tab, onto the one that adds a plate and back onto its own; a locked
 plate that lets nothing be dragged or arranged; and a plate printed one by one that Orca refused as too tight and took
 once arranged. Not tried: a second finger put down in the middle of such a drag. None was printed.
+The view of all plates and the filament order (0.35.0) were checked on the VM: going to a plate by its ground and by a
+model on it, models dragged from the plate in work and from another one, the picture staying still meanwhile, back from
+the preview and from painting, upright and sideways, dark and light; and five plates of 400,000 triangles each, of which
+two beside the one in work were read and two shown as footprints. Four cubes in four filaments sliced with an order for the
+first layer, one for layers 2 to 50 and one from 51 up print in exactly those orders on all 100 layers; the orders come
+back from the 3MF the app writes, and follow when a filament is removed. That 3MF wasn't opened on a desktop.
 Several plates were checked on the VM: plates added, renamed, duplicated and removed, a model moved to another
 plate and to a new one, one that had no spot given placed when its plate was
 shown, the app stopped and started in between, a filament removed while a model on another plate named it (in

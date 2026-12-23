@@ -93,7 +93,7 @@ class SceneView(context: Context, val renderer: SceneRenderer) : GLSurfaceView(c
 
     private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(d: ScaleGestureDetector): Boolean {
-            renderer.distance = (renderer.distance / d.scaleFactor).coerceIn(SceneRenderer.MIN_DISTANCE, 3000f)
+            renderer.distance = (renderer.distance / d.scaleFactor).coerceIn(SceneRenderer.MIN_DISTANCE, renderer.farthest)
             requestRender(); return true
         }
     }).apply { isQuickScaleEnabled = false } // double-tap means "reset the view" here, not "start zooming"

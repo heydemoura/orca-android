@@ -558,7 +558,8 @@ struct FilePlates {
 
 // Files already read during one request: a plate often holds several objects out of one file.
 // The settings a plate can have of its own, as the desktop's plate settings have them and the app offers.
-const char* const PLATE_KEYS[] = {"curr_bed_type", "print_sequence", "spiral_mode"};
+const char* const PLATE_KEYS[] = {"curr_bed_type", "print_sequence", "spiral_mode",
+                                  "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums"};
 
 struct FileCache {
     std::map<std::string, std::unique_ptr<Model>> models;

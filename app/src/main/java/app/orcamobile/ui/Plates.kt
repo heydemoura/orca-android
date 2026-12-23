@@ -33,28 +33,36 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInParent
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import app.orcamobile.AppState
+import app.orcamobile.LayerOrder
 import app.orcamobile.PlateTab
 import app.orcamobile.Sheet
 import kotlinx.coroutines.delay
@@ -73,6 +81,7 @@ private fun ownOf(s: AppState, p: PlateTab, beds: List<Pair<String, String>>): S
     p.settings[PlateTab.BED]?.let { v -> beds.firstOrNull { it.first == v }?.second ?: v },
     when (p.settings[PlateTab.ORDER]) { "by object" -> "One by one"; "by layer" -> "Layer by layer"; else -> null },
     when (p.settings[PlateTab.SPIRAL]) { "1" -> "Spiral vase"; "0" -> "No spiral vase"; else -> null },
+    if (p.firstOrder != null || p.otherOrders.isNotEmpty()) "Filament order" else null,
 ).joinToString(" · ").ifEmpty { null }
 
 /** Where the tabs of the plates are in the window, for a model that is dragged onto one: the last is the one that adds a plate. */
@@ -151,13 +160,20 @@ fun PlateStrip(s: AppState) {
     val quiet = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f)
     if (s.carrying) Surface(shape = RoundedCornerShape(12.dp), color = quiet, modifier = Modifier.padding(horizontal = 16.dp)) {
         Text(when {
-            s.dropAt < 0 || s.dropAt == s.plateAt -> "Let go over a plate's tab to move it there"
+            s.dropAt < 0 && s.dropOver >= 0 -> "Let go to move it to ${s.plateName(s.dropOver)}"
+            s.dropAt < 0 || s.dropAt == s.plateAt -> if (s.platesAround) "Let go on another plate to move it there" else "Let go over a plate's tab to move it there"
             s.dropAt >= s.plates.size -> "Let go to put it on a new plate"
             else -> "Let go to move it to ${s.plateName(s.dropAt)}"
         }, Modifier.padding(horizontal = 12.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+    if (s.plates.size > 1) Surface(
+        checked = s.allPlates, onCheckedChange = { s.showAllPlates(it) }, shape = RoundedCornerShape(14.dp), tonalElevation = 2.dp,
+        color = if (s.allPlates) MaterialTheme.colorScheme.secondaryContainer else quiet, contentColor = if (s.allPlates) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+        border = if (s.allPlates) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null, modifier = Modifier.padding(start = 12.dp),
+    ) { Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { Icon(Icons.Outlined.GridView, "Every plate in the view") } }
     LazyRow(
-        Modifier.fillMaxWidth(), state = list, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+        Modifier.weight(1f), state = list, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalAlignment = Alignment.CenterVertically,
     ) {
         itemsIndexed(s.plates, key = { _, p -> p.id }) { i, p ->
@@ -200,6 +216,7 @@ fun PlateStrip(s: AppState) {
                 Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) { Icon(Icons.Filled.Add, "Add a plate") }
             }
         }
+    }
     }
     task?.let { (id, t) -> PlateDialog(s, id, t) { task = null } }
 }
@@ -341,6 +358,7 @@ private fun PlateSettings(s: AppState, i: Int, beds: List<Pair<String, String>>,
         SettingRow("Spiral vase", "One wall that climbs without a seam, no top and no infill" + if (alone) ". With several models the print order has to be one by one." else "") {
             ChoicePicker(listOf("" to "Like the process", "1" to "On", "0" to "Off"), p.settings[PlateTab.SPIRAL].orEmpty()) { s.setPlateSetting(i, PlateTab.SPIRAL, it.ifEmpty { null }) }
         }
+        if (s.slots.size > 1 || p.firstOrder != null || p.otherOrders.isNotEmpty()) FilamentOrder(s, i, p)
         Row(Modifier.fillMaxWidth().toggleable(p.locked, role = Role.Switch) { s.lockPlate(i, it) }.padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 12.dp)) {
                 Text("Locked", style = MaterialTheme.typography.bodyLarge)
@@ -348,6 +366,91 @@ private fun PlateSettings(s: AppState, i: Int, beds: List<Pair<String, String>>,
             }
             Switch(p.locked, null)
         }
+    }
+}
+
+/** In which order plate [i] uses the filaments: on its first layer, and on ranges of the layers after it. */
+@Composable
+private fun FilamentOrder(s: AppState, i: Int, p: PlateTab) {
+    val n = s.slots.size
+    val first = p.firstOrder?.let { PlateTab.complete(it, n) }
+    val others = p.otherOrders.map { it.copy(order = PlateTab.complete(it.order, n)) }
+    val choices = listOf("" to "Automatic", "own" to "My own")
+    SettingRow("First layer filament order", if (first == null) "Automatic starts with the filament that covers the largest areas" else "Hold a filament and drag it. The leftmost prints first") {
+        ChoicePicker(choices, if (first == null) "" else "own") { s.setFilamentOrder(i, if (it.isEmpty()) null else first ?: (1..n).toList(), others) }
+    }
+    if (first != null) OrderRow(s, first) { s.setFilamentOrder(i, it, others) }
+    SettingRow("Other layers filament order", if (others.isEmpty()) "Automatic changes filament with the least purging" else "Your own order can purge more than the automatic one") {
+        ChoicePicker(choices, if (others.isEmpty()) "" else "own") { s.setFilamentOrder(i, first, if (it.isEmpty()) emptyList() else others.ifEmpty { listOf(LayerOrder(2, LayerOrder.LAST, first ?: (1..n).toList())) }) }
+    }
+    fun change(k: Int, o: LayerOrder?) = s.setFilamentOrder(i, first, others.mapIndexedNotNull { x, it -> if (x == k) o else it })
+    others.forEachIndexed { k, o ->
+        Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            LayerBox("From layer", o.from, null, Modifier.weight(1f)) { v -> val from = (v ?: 2).coerceAtLeast(2); change(k, o.copy(from = from, to = maxOf(from, o.to))) }
+            Spacer(Modifier.width(12.dp))
+            LayerBox("To layer", o.to.takeIf { it < LayerOrder.LAST }, "Last", Modifier.weight(1f)) { v -> change(k, o.copy(to = v?.coerceAtLeast(o.from) ?: LayerOrder.LAST)) }
+            IconButton(onClick = { change(k, null) }) { Icon(Icons.Outlined.Delete, "Remove these layers") }
+        }
+        OrderRow(s, o.order) { change(k, o.copy(order = it)) }
+    }
+    if (others.isNotEmpty()) {
+        if (others.size > 1) Text("Where two ranges overlap, the lower one in this list counts. Layers in none are automatic.", Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (others.size < 8) TextButton(onClick = { s.setFilamentOrder(i, first, others + LayerOrder(2, LayerOrder.LAST, others.last().order)) }, Modifier.padding(horizontal = 8.dp)) {
+            Icon(Icons.Filled.Add, null); Spacer(Modifier.width(8.dp)); Text("Add another range")
+        }
+    }
+}
+
+/** The number of a layer; [none] stands in the box while it has no number and nobody types there. It counts once typed: with the keyboard's Done, or when the box is left. */
+@Composable
+private fun LayerBox(label: String, value: Int?, none: String?, modifier: Modifier, onSet: (Int?) -> Unit) {
+    var text by remember(value) { mutableStateOf(value?.toString() ?: "") }
+    var had by remember { mutableStateOf(false) }
+    val focus = LocalFocusManager.current
+    fun set() { val v = text.toIntOrNull(); if (v != value && (v != null || none != null)) onSet(v); if (v == null && none == null) text = value?.toString() ?: "" }
+    OutlinedTextField(if (text.isEmpty() && !had && none != null) none else text, { t -> text = t.filter { it.isDigit() }.take(6) }, modifier.onFocusChanged { if (had && !it.isFocused) set(); had = it.isFocused }, label = { Text(label) }, singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }))
+}
+
+/** The filaments (from 1) in a row that a finger puts in another order: hold one and drag it to its place. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun OrderRow(s: AppState, order: List<Int>, onOrder: (List<Int>) -> Unit) {
+    var now by remember(order) { mutableStateOf(order) }
+    val save by rememberUpdatedState(onOrder)
+    var held by remember { mutableStateOf<Int?>(null) }
+    var finger by remember { mutableStateOf(Offset.Zero) }
+    val spots = remember { HashMap<Int, Rect>() }
+    val haptic = LocalHapticFeedback.current
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp).pointerInput(Unit) {
+            detectDragGesturesAfterLongPress(
+                onDragStart = { at -> held = spots.entries.firstOrNull { it.value.contains(at) }?.key; finger = at; if (held != null) haptic.performHapticFeedback(HapticFeedbackType.LongPress) },
+                onDrag = { change, _ ->
+                    val h = held ?: return@detectDragGesturesAfterLongPress
+                    change.consume(); finger = change.position
+                    val over = spots.entries.firstOrNull { it.key != h && it.key in now && it.value.contains(finger) }?.key
+                    if (over != null) { val to = now.indexOf(over); now = (now - h).toMutableList().apply { add(to, h) }; haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove) }
+                },
+                onDragEnd = { if (held != null) save(now); held = null },
+                onDragCancel = { if (held != null) save(now); held = null },
+            )
+        },
+        horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        now.forEachIndexed { at, f -> key(f) {
+            val color = s.slots.getOrNull(f - 1)?.color ?: 0
+            fun moved(by: Int): Boolean { val o = (now - f).toMutableList().apply { add(at + by, f) }; now = o; onOrder(o); return true }
+            Surface(
+                shape = RoundedCornerShape(12.dp), color = if (held == f) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                border = if (held == f) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+                modifier = Modifier.onGloballyPositioned { c -> spots[f] = c.boundsInParent() }.semantics(mergeDescendants = true) {
+                    stateDescription = "${at + 1} of ${now.size}"
+                    customActions = listOfNotNull(if (at > 0) CustomAccessibilityAction("Use it earlier") { moved(-1) } else null, if (at < now.size - 1) CustomAccessibilityAction("Use it later") { moved(1) } else null)
+                },
+            ) { Box(Modifier.size(width = 56.dp, height = 48.dp), contentAlignment = Alignment.Center) { SlotDot(f - 1, color, 30.dp) } }
+        } }
     }
 }
 

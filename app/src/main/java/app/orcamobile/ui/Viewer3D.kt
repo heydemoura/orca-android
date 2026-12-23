@@ -2,6 +2,7 @@ package app.orcamobile.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -21,6 +22,7 @@ import app.orcamobile.model.PlacedObject
 import app.orcamobile.viewer.SceneGhost
 import app.orcamobile.viewer.SceneMark
 import app.orcamobile.viewer.SceneObject
+import app.orcamobile.viewer.ScenePlate
 import app.orcamobile.viewer.SceneRenderer
 import app.orcamobile.viewer.SceneTower
 import app.orcamobile.viewer.SceneView
@@ -76,6 +78,12 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
     val paintSection = paint?.section
     val paintCover = ((paint?.cover ?: 0f) - 0.12f).coerceIn(0f, 0.42f)
     val paintBand = paint?.takeIf { it.tool == PaintTool.Height }?.let { floatArrayOf(it.from, it.to, it.mark.toFloat()) }
+    // every plate in the view, with what stands on the others
+    val around = s.platesAround
+    val beside = if (around) s.around.toMap() else emptyMap()
+    val dropOver = s.dropOver
+    val dropAt = if (s.carrying) s.dropAt else -1
+    if (!preview) LaunchedEffect(around, s.plates.toList(), s.plateAt, s.plateReady, s.coreReady) { s.loadAround() }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
@@ -85,9 +93,18 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 // where the model being dragged stood, and whether the finger has been away from the tabs of the plates since
                 var heldFrom: FloatArray? = null
                 var tabsLeft = false
+                // where the finger holds what it drags: the last spot on the screen and the one before, and how high above the plate
+                var dragNow = floatArrayOf(0f, 0f); var dragLast = dragNow; var dragHeight = 0f
                 fun choose(hit: Hit?) {
                     s.selectedId = (hit as? Hit.Model)?.id
                     s.towerSelected = hit == Hit.Tower
+                }
+                /** In the view of all plates, something on another plate was touched: that plate takes the screen. False when it can't. */
+                fun goTo(hit: Hit?): Boolean {
+                    val i = when (hit) { is Hit.Model -> hit.plate; is Hit.Plate -> hit.index; else -> -1 }
+                    if (i < 0 || i == s.plateAt) return true
+                    s.showPlate(i)
+                    return s.plateAt == i && s.plateReady && (hit !is Hit.Model || s.objects.any { it.id == hit.id })
                 }
                 // painting: a stroke goes to the engine as the rays under the finger, with points added in between
                 // so that a quick swipe is still one unbroken line
@@ -152,15 +169,18 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                         else {
                             val hit = pickScene(s, renderer, x, y)
                             if (s.sheet == Sheet.Object) s.commitPlate()
-                            choose(hit)
-                            if (hit == null) s.sheet = Sheet.None
+                            choose(if (goTo(hit)) hit else null)
+                            if (hit == null || hit is Hit.Plate) s.sheet = Sheet.None
                         }
                     }
                 }
                 onLongPress = { x, y ->
                     if (renderer.showToolpaths || s.layFlatMode || s.artToPlace != null || s.paint != null || s.sheet == Sheet.Shape) false else {
-                        val hit = pickScene(s, renderer, x, y)
+                        // a model on another plate of the view: that plate takes the screen, and the finger has the model
+                        val hit = pickScene(s, renderer, x, y).let { h -> if (h is Hit.Plate || h is Hit.Model && h.plate >= 0 && !goTo(h)) null else h }
                         if (hit != null) choose(hit)
+                        dragNow = floatArrayOf(x, y); dragLast = dragNow; s.dropOver = -1
+                        dragHeight = (hit as? Hit.Model)?.at?.get(2) ?: 0f
                         draggingTower = hit == Hit.Tower
                         if (hit != null && s.plateLocked) { s.toast = "${s.plateName(s.plateAt)} is locked: its models stay where they are"; false }
                         else {
@@ -171,11 +191,23 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                         }
                     }
                 }
-                onDragObject = { dx, dy ->
+                onDragObject = { ax, ay ->
+                    // the spot that was taken hold of stays under the finger; seen from too low for that, it goes by how far the finger went
+                    val from = renderer.groundAt(dragLast[0], dragLast[1], dragHeight); val to = renderer.groundAt(dragNow[0], dragNow[1], dragHeight)
+                    val exact = from != null && to != null && renderer.elevation > 12f
+                    val dx = if (exact) to!![0] - from!![0] else ax; val dy = if (exact) to!![1] - from!![1] else ay
                     if (draggingTower) s.moveTower(dx, dy)
-                    else s.selectedId?.let { id -> s.update(id) { it.copy(x = it.x + dx, y = it.y + dy) } }
+                    else s.selectedId?.let { id ->
+                        s.update(id) { it.copy(x = it.x + dx, y = it.y + dy) }
+                        if (s.platesAround && s.carrying) s.objects.firstOrNull { it.id == id }?.let { o ->
+                            val b = worldBox(o, s.bed)
+                            val over = s.plateUnder((b[0] + b[3]) / 2, (b[1] + b[4]) / 2).takeIf { it != s.plateAt } ?: -1
+                            if (over != s.dropOver) { s.dropOver = over; if (over >= 0) performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK) }
+                        }
+                    }
                 }
                 onDragAt = { x, y ->
+                    dragLast = dragNow; if (!x.isNaN()) dragNow = floatArrayOf(x, y)
                     if (s.carrying) {
                         val at = if (x.isNaN()) -1 else { val w = IntArray(2); getLocationInWindow(w); PlateTabs.at(x + w[0], y + w[1]) }
                         // a model low on the screen starts out where the tabs come up: they count once the finger has been off them
@@ -187,19 +219,29 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 }
                 onDragEnd = {
                     val at = s.dropAt; val id = s.selectedId; val from = heldFrom
-                    val held = s.carrying
-                    s.carrying = false; s.dropAt = -1; s.dragX = -1f
+                    val held = s.carrying; val over = s.dropOver
+                    s.carrying = false; s.dropAt = -1; s.dragX = -1f; s.dropOver = -1
                     if (held && at >= 0 && id != null && from != null) {
                         // let go over a tab: it goes to that plate, and back to where it was when that is its own
                         s.update(id) { it.copy(x = from[0], y = from[1]) }
                         s.commitPlate()
                         if (at != s.plateAt) s.moveToPlate(id, if (at >= s.plates.size) -1 else at)
+                    } else if (held && over in s.plates.indices && id != null) {
+                        // let go on another plate of the view: it stays right there, all of it on the plate
+                        s.objects.firstOrNull { it.id == id }?.let { o ->
+                            val by = s.plateOffset(over); val b = worldBox(o, s.bed)
+                            fun into(lo: Float, hi: Float, room: Float) = if (hi - lo > room) (room - hi - lo) / 2 else if (lo < 0f) -lo else if (hi > room) room - hi else 0f
+                            s.moveToPlate(id, over, floatArrayOf(o.x - by[0] + into(b[0] - by[0], b[3] - by[0], s.bed.w), o.y - by[1] + into(b[1] - by[1], b[4] - by[1], s.bed.d)))
+                            // it couldn't go after all: back to where it was
+                            if (s.objects.any { it.id == id } && from != null) { s.update(id) { it.copy(x = from[0], y = from[1]) }; s.commitPlate() }
+                        }
                     } else s.commitPlate()
                 }
             }
         },
         update = { v ->
-            if (renderer.bedW != bed.w || renderer.bedD != bed.d) { renderer.bedW = bed.w; renderer.bedD = bed.d; renderer.fitBed() }
+            val otherBed = renderer.bedW != bed.w || renderer.bedD != bed.d
+            renderer.bedW = bed.w; renderer.bedD = bed.d
             renderer.bedH = bed.h
             renderer.darkTheme = dark
             renderer.originX = bed.originX; renderer.originY = bed.originY
@@ -210,6 +252,26 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             v.screenPan = paint != null
             // while a shape of the selected model, or the connectors of a cut, are sized and placed the camera closes in on the model, and steps back after
             s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { (s.sheet == Sheet.Shape || placing || cut != null && (jointsOn || cut.near)) && !preview }?.let { worldBox(it, bed) })
+            // every plate in the view: the others stand round the one on screen as the desktop lays them out
+            val all = around && !preview && paint == null
+            renderer.plates = if (all) s.plates.indices.map { i -> val at = s.plateOffset(i); ScenePlate(at[0], at[1], s.plateName(i), i == s.plateAt, i == dropOver || i == dropAt && i != s.plateAt) } else emptyList()
+            if (otherBed) renderer.fitBed()
+            s.camera.let { cam ->
+                val here = s.plates.getOrNull(s.plateAt)?.id ?: -1L
+                if (preview) {
+                    // a print is looked at on its own plate; a test's preview has a view of its own
+                    if (cam.plates > 1 && cam.overAll == null && !s.testFramed) { cam.overAll = cam.save(); renderer.fitBed() }
+                } else if (paint == null) {
+                    cam.overAll?.let { cam.restore(it); cam.overAll = null }
+                    val count = if (all) s.plates.size else 1
+                    if (cam.plates != count) { cam.plates = count; renderer.fitBed() }
+                    // another plate took the screen, and with it the middle of the coordinates: the picture stays where it is
+                    else if (all && cam.origin != here) s.plates.indexOfFirst { it.id == cam.origin }.takeIf { it >= 0 }?.let { i ->
+                        val by = s.plateOffset(i); cam.targetX += by[0]; cam.targetY += by[1]
+                    }
+                    cam.origin = here
+                }
+            }
             renderer.toolpaths = tp
             renderer.colorByTool = byFilament
             renderer.maxLayer = maxLayer
@@ -233,14 +295,15 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     else SceneObject(o.id, NO_VERTICES, modelMatrix(o, bed.originX, bed.originY), false,
                         palette = paintPalette(paintKind, colors, dark), stride = 7, normal = normal, mirrored = o.mirrored, live = paintMesh)
                 })
-                renderer.tower = null; renderer.cutPlane = null; renderer.marks = emptyList(); renderer.ghosts = emptyList()
+                renderer.tower = null; renderer.otherTowers = emptyList(); renderer.footprints = emptyList(); renderer.cutPlane = null; renderer.marks = emptyList(); renderer.ghosts = emptyList()
                 v.requestRender()
                 return@AndroidView
             }
-            renderer.objects = objs.map { o ->
+            // the models of a plate that stands [dx], [dy] from the one on screen
+            fun scene(objs: List<PlacedObject>, dx: Float = 0f, dy: Float = 0f): List<SceneObject> = objs.map { o ->
                 val inv = Mat3.inverse(o.xf)
                 SceneObject(
-                    o.id, vertexData(o.mesh), modelMatrix(o, bed.originX, bed.originY), o.id == sel, s.isOutside(o),
+                    o.id, vertexData(o.mesh), modelMatrix(o, bed.originX, bed.originY).also { it[12] += dx; it[13] += dy }, o.id == sel, dx == 0f && dy == 0f && s.isOutside(o) && dropOver < 0,
                     palette = palette(o, colors, dark, focusPart.takeIf { o.id == sel }, focusPaint.takeIf { o.id == sel }),
                     stride = o.mesh.stride,
                     normal = inv?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY,
@@ -262,10 +325,20 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                         for (c in 0..2) color[c] = if (lift) color[c] + 0.3f else color[c] * 0.35f
                     }
                     val w = Mat3.mulRaw(o.xf, shape.m)
-                    SceneObject(extraId(o, k), data, shapeMatrix(o, shape, bed), false, palette = color,
+                    SceneObject(extraId(o, k), data, shapeMatrix(o, shape, bed).also { it[12] += dx; it[13] += dy }, false, palette = color,
                         normal = Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, mirrored = Mat3.det(w) < 0f)
                 }
             }
+            val others = if (!all) emptyList() else s.plates.indices.filter { it != s.plateAt }.mapNotNull { i -> beside[s.plates[i].id]?.let { s.plateOffset(i) to it } }
+            renderer.objects = scene(objs) + others.flatMap { (at, p) -> scene(p.objects, at[0], at[1]) }
+            renderer.otherTowers = others.mapNotNull { (at, p) -> p.tower?.let { t ->
+                SceneTower(towerBox(t, bed, p.objects).also { b -> for (k in intArrayOf(0, 3)) { b[k] += at[0]; b[k + 1] += at[1] } }, t.brim, false)
+            } }
+            val grey = if (dark) floatArrayOf(0.62f, 0.68f, 0.74f) else floatArrayOf(0.36f, 0.41f, 0.46f)
+            renderer.footprints = others.flatMap { (at, p) -> p.missing.map { f ->
+                val x0 = f[0] - bed.originX + at[0]; val y0 = f[1] - bed.originY + at[1]; val x1 = f[2] - bed.originX + at[0]; val y1 = f[3] - bed.originY + at[1]
+                SceneMark(floatArrayOf(x0, y0, 0.2f, x1, y0, 0.2f, x1, y1, 0.2f, x0, y1, 0.2f), grey, true)
+            } }
             // the selected model shows what it has besides its printed parts: modifiers, cut-outs, support shapes
             // the shape that is being sized and placed stands out from the others, and shows even while it is switched off
             val edited = if (s.sheet == Sheet.Shape) s.shapeIndex else -1
@@ -421,8 +494,11 @@ private fun jointMarks(o: PlacedObject, bed: Bed, cut: CutPlan, spots: JointSpot
 }
 
 private sealed interface Hit {
-    data class Model(val id: Long) : Hit
+    /** A model, where on it (renderer coordinates, when that is known), and which plate it stands on when that isn't the one on screen. */
+    data class Model(val id: Long, val at: FloatArray? = null, val plate: Int = -1) : Hit
     data object Tower : Hit
+    /** Bare ground of another plate, in the view of all plates. */
+    data class Plate(val index: Int) : Hit
 }
 
 /** A point on the plate (renderer coordinates) in the coordinates of an object's mesh, or null if its transform can't be undone. */
@@ -437,21 +513,26 @@ private fun toLocal(o: PlacedObject, bed: Bed, inv: FloatArray, p: FloatArray) =
 private fun pickScene(s: AppState, renderer: SceneRenderer, sx: Float, sy: Float): Hit? {
     val (near, far) = renderer.ray(sx, sy) ?: return null
     var best: Hit? = null; var bestT = Float.MAX_VALUE
-    var boxed: Long? = null; var boxT = Float.MAX_VALUE
-    for (o in s.objects) {
+    var boxed: Hit? = null; var boxT = Float.MAX_VALUE
+    fun look(objects: List<PlacedObject>, near: FloatArray, far: FloatArray, plate: Int) { for (o in objects) {
         val tb = renderer.rayBox(near, far, worldBox(o, s.bed)) ?: continue
-        if (tb < boxT) { boxT = tb; boxed = o.id }
+        if (tb < boxT) { boxT = tb; boxed = Hit.Model(o.id, null, plate) }
         // t stays the fraction of the way from near to far under the transform, so it compares across objects
         val inv = Mat3.inverse(o.xf) ?: continue
         val a = toLocal(o, s.bed, inv, near); val b = toLocal(o, s.bed, inv, far)
         val hit = o.mesh.raycast(a[0], a[1], a[2], b[0] - a[0], b[1] - a[1], b[2] - a[2]) ?: continue
-        if (hit[0] < bestT) { bestT = hit[0]; best = Hit.Model(o.id) }
+        if (hit[0] < bestT) { bestT = hit[0]; best = Hit.Model(o.id, FloatArray(3) { near[it] + (far[it] - near[it]) * hit[0] }, plate) }
+    } }
+    look(s.objects, near, far, -1)
+    if (s.platesAround) for (i in s.plates.indices) if (i != s.plateAt) s.around[s.plates[i].id]?.let { p ->
+        val at = s.plateOffset(i)
+        look(p.objects, floatArrayOf(near[0] - at[0], near[1] - at[1], near[2]), floatArrayOf(far[0] - at[0], far[1] - at[1], far[2]), i)
     }
     s.tower?.let { t ->
         val tt = renderer.rayBox(near, far, towerBox(t, s.bed, s.objects))
         if (tt != null && tt < bestT) { bestT = tt; best = Hit.Tower }
     }
-    return best ?: boxed?.let { Hit.Model(it) }
+    return best ?: boxed ?: if (!s.platesAround) null else renderer.groundAt(sx, sy, 0f)?.let { g -> s.plateUnder(g[0], g[1]).takeIf { it >= 0 && it != s.plateAt }?.let { Hit.Plate(it) } }
 }
 
 /** The ray under a screen point from the middle of an object, in millimetres along the plate's axes: origin, then direction. */

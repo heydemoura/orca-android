@@ -11,8 +11,8 @@ android {
         applicationId = "app.orcamobile"
         minSdk = 28
         targetSdk = 36
-        versionCode = 36
-        versionName = "0.34.0"
+        versionCode = 37
+        versionName = "0.35.0"
         // -Pabis=arm64-v8a builds a phone-only APK (each engine library is tens of MB)
         ndk { abiFilters += ((project.findProperty("abis") as String?)?.split(",") ?: listOf("x86_64", "arm64-v8a")) }
     }
