@@ -145,7 +145,7 @@ object Backup {
             for (i in 0 until a.length()) a.getJSONObject(i).let { m -> m.getString("name"); m.getString("path"); m.getDouble("x"); m.getDouble("y") }
         }
         return ProjectInfo(id, name, o.optLong("created"), o.optLong("modified"), ProjectStore.modelCount(state), o.optString("printer"), o.optInt("filaments", 1),
-            ProjectStore.filesOfState(state), ProjectStore.plateCount(state), o.optString("folder").trim().take(60)) to state
+            ProjectStore.filesOfState(state), ProjectStore.plateCount(state), Folders.saved(o)) to state
     }
 
     /**

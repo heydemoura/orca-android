@@ -4119,11 +4119,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /** Puts projects in [folder] (blank: in none). Where one is kept isn't a change to it: its date stays. */
-    fun moveProjects(ids: Collection<String>, folder: String) = viewModelScope.launch {
-        val to = folder.trim().take(60)
+    fun moveProjects(ids: Collection<String>, folder: String) = moveProjects(ids.associateWith { folder })
+
+    /** Everything in the folder [from], and in the folders in it, goes to [to] (blank: to none), in the same order there. */
+    fun moveFolder(from: String, to: String) =
+        moveProjects(projects.filter { Folders.within(it.folder, from) }.associate { it.id to Folders.join(to, it.folder.removePrefix(from).removePrefix("/")) })
+
+    private fun moveProjects(where: Map<String, String>) = viewModelScope.launch {
         settleProject()
         var failed = false
-        for (id in ids) {
+        for ((id, folder) in where) {
+            val to = Folders.clean(folder)
             val i = projects.indexOfFirst { it.id == id }
             if (i < 0 || projects[i].folder == to) continue
             val info = projects[i].copy(folder = to)
@@ -4135,8 +4141,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (failed) toast = "Not every project could be moved. Is the phone's storage full?"
     }
 
-    /** The folders there are, by name. */
-    val projectFolders: List<String> get() = projects.mapNotNull { it.folder.takeIf { f -> f.isNotEmpty() } }.distinct().sortedBy { it.lowercase() }
+    /** The folders there are, by name, each followed by those in it. */
+    val projectFolders: List<String> get() = Folders.all(projects.map { it.folder })
 
     /** How the list of projects is sorted: one of [ProjectSort]. */
     var projectSort by mutableStateOf(runCatching { ProjectSort.valueOf(prefs.getString("project_sort", "") ?: "") }.getOrDefault(ProjectSort.Changed))

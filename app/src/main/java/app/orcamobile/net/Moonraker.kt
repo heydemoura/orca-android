@@ -6,8 +6,14 @@ import org.json.JSONObject
 /** A spool in a printer's filament box: its place (the tool number it prints as, from 0), and what the printer knows of it. */
 data class Spool(val place: Int, val label: String, val material: String, val color: Int?)
 
+/**
+ * A box whose filament can be put in the nozzle and taken out of it from here. [now] is the place the filament in the nozzle came from, null when there is none;
+ * [other] says it came from somewhere else, a holder beside the printer. [busy] while the printer is changing it.
+ */
+data class Feeding(val now: Int?, val other: Boolean, val busy: Boolean)
+
 /** The spools a printer holds, as it reports them. [places] counts the box's places, empty ones included. */
-class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>, private val labels: List<String>? = null) {
+class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>, private val labels: List<String>? = null, val feeding: Feeding? = null, /** The places it can feed from by itself. */ val fed: IntRange = 0 until places) {
     fun at(place: Int): Spool? = spools.firstOrNull { it.place == place }
 
     /** What the printer calls a place: "1A" in a CFS (first box, first spool), a gate or a lane elsewhere. */

@@ -199,8 +199,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   and the plate that was open is the one the app starts with. The list shows each project with a picture of its
   first plate drawn by the engine, how many models and plates it has, when it last changed, and the printer it
   was made for when that is not the one in use. A project is opened, renamed, duplicated and deleted from there, and moved to a folder
-  (a folder is there as long as a project is in it; it can be renamed, joined with another, or have its projects
-  taken out). The list is sorted by last change, name, age or printer, and can be searched by name, folder and
+  (a folder is there as long as a project is in it; it can be renamed, put in another folder, joined with one, or have its projects
+  taken out; six levels deep at most). The list is sorted by last change, name, age or printer, and can be searched by name, folder and
   printer, through all folders at once. "New project" is an empty plate with
   the printer, filaments and settings left as they are; a plate that is no project yet is asked about before it
   makes way. A model file is kept once however many projects use it, and goes when nothing does. A project whose
@@ -310,7 +310,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     Bambu's own apps; the app says so). It needs the address and the access code from the printer's screen. A plate goes
     over as a package (`.gcode.3mf`) with its pictures, filaments and checksum, and before a print each filament of the
     plate is matched to a spool in the AMS by material and colour, to be changed by hand; a spool of another material, or a
-    plate sliced for another model, is pointed out. Bed levelling, flow calibration and a timelapse are asked for there. The
+    plate sliced for another model, is pointed out. Between prints a spool in the AMS is loaded into the nozzle or unloaded with a tap (printers with one nozzle). Bed levelling, flow calibration and a timelapse are asked for there. The
     page has the four speeds, the light, the fan and the camera of the A1 and P1 series; the X1, P2S and H2 send video the app
     can't show. These printers sign their own certificates, so the first one met is remembered, and an address that
     answers with another gets neither the access code nor a file until Test is pressed again. The access code never leaves
@@ -445,7 +445,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   are read as one they are named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
-* Projects: folders don't go inside folders; the app does not sync, and an automatic backup is made when the app is left, not while it is closed.
+* Projects: the app does not sync, and an automatic backup is made when the app is left, not while it is closed.
   A project's 3MF file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
@@ -460,8 +460,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   values" brings that printer's).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
-* Bambu Lab: the video of the X1, P2S and H2 series, printing through Bambu's cloud, loading and unloading filament, and
-  which AMS feeds which nozzle on printers with two.
+* Bambu Lab: the video of the X1, P2S and H2 series, printing through Bambu's cloud, loading and unloading filament on
+  printers with two nozzles, and which AMS feeds which nozzle on printers with two.
 * Creality Print on stock firmware, and ElegooLink.
 
 ## Checked on
@@ -632,7 +632,8 @@ The list of presets and renaming were checked on the VM (0.28.0) with presets fo
 scratch with its own filament and process, a filament built on another of the user's and one whose base is missing: every
 file was compared before and after, a saved project and the one open followed with their unsaved changes, and the G-code
 sliced afterwards names the renamed presets. Names that are taken, Orca's own or can't be a file are refused. Projects
-were sorted, searched and moved between folders with fourteen of them.
+were sorted, searched and moved between folders with fourteen of them. Folders in folders (0.43.0) were moved, renamed, joined and emptied there,
+six levels deep, and folders from before with a slash in their name stayed one folder.
 
 The console, the values of macros and Spoolman were checked on the VM (0.20.0) with stand-ins for a Klipper printer and for
 both kinds of Duet, and Spoolman also with the real Moonraker and Spoolman 0.27.1, without a printer behind them. None of
@@ -646,6 +647,7 @@ integration, OrcaSlicer's own code) and checked on the VM (0.23.0) against a sta
 real FTP server that insists on one TLS session as the printers do, and a script that answers like the printer: finding it,
 a wrong access code, Developer Mode off, a changed certificate, a three-colour plate, another spool than the
 one proposed, the spool holder, starting a file again, every control, the camera, orders refused or not answered, and the notification at the end.
+Loading, changing and unloading filament (0.43.0) likewise: the orders are those of OrcaSlicer's Device tab, and none is offered during a print.
 **No real Bambu Lab printer has been tried**: if you have one, please say how it went.
 What the pieces of a cut keep was checked on the VM (0.24.0): cuts and splits of painted models through the app's own engine
 (turned, stretched, mirrored, with pegs and dovetails, of several parts, a ball of 357,000 triangles), the paint on the pieces compared

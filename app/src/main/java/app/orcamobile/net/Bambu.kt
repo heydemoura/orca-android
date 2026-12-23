@@ -106,7 +106,57 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
         val holder = feedsOf(s).filter { it.holder && it.material.isNotEmpty() }
         if (named.isEmpty() && holder.isEmpty()) return null
         val all = named + holder
-        return FilamentBox(if (named.isEmpty()) "Spool holder" else FilamentBox.AMS, all.size, all.mapIndexedNotNull { i, f -> f.takeIf { it.material.isNotEmpty() }?.let { Spool(i, it.label, it.material, it.color) } }, all.map { it.label })
+        return FilamentBox(if (named.isEmpty()) "Spool holder" else FilamentBox.AMS, all.size, all.mapIndexedNotNull { i, f -> f.takeIf { it.material.isNotEmpty() }?.let { Spool(i, it.label, it.material, it.color) } }, all.map { it.label }, feeding(s, named), named.indices)
+    }
+
+    /** On a printer with two nozzles it also matters which one: that isn't told from here yet. */
+    private fun feeding(s: JSONObject, named: List<Feed>): Feeding? {
+        if (named.isEmpty() || twoNozzles(s)) return null
+        val now = s.optJSONObject("ams")?.text("tray_now")?.toIntOrNull() ?: return null
+        return Feeding(named.indexOfFirst { it.tray == now }.takeIf { it >= 0 }, now == HOLDER, changing(s))
+    }
+    private fun changing(s: JSONObject) = s.optInt("ams_status") shr 8 and 0xFF == 1
+
+    override fun loadFilament(place: Int) {
+        val s = ask()
+        val to = places(s).getOrNull(place)?.takeIf { it.material.isNotEmpty() } ?: throw PrintHostException("There is no filament in that place any more.")
+        change(s, to.tray)
+    }
+    override fun unloadFilament() = change(ask(), NOTHING)
+
+    /** What Orca's Device tab sends. The order is the same for both: the place to go to, or none. */
+    private fun change(s: JSONObject, to: Int) {
+        if (s.text("gcode_state") in BUSY) throw PrintHostException("The printer is printing. Its filament can be changed when that is over.")
+        if (changing(s)) throw PrintHostException("The printer is already changing its filament.")
+        val now = s.optJSONObject("ams")?.text("tray_now")?.toIntOrNull() ?: NOTHING
+        if (to == now) return
+        val load = to != NOTHING; val of = if (load) to else now
+        fun box(tray: Int) = if (tray == HOLDER) 255 else if (tray >= 128) tray else tray / 4
+        val old = heatOf(s, now); val new = if (load) heatOf(s, to) else null
+        val told = line.order("print", "ams_change_filament") {
+            put("curr_temp", if (!load) old ?: 210 else if (old != null && new != null) old else -1); put("tar_temp", if (!load) old ?: 210 else if (old != null && new != null) new else -1)
+            put("ams_id", box(of)); put("target", if (load) to else 255); put("slot_id", if (!load) 255 else if (to >= 128) 0 else to % 4)
+        }
+        if (told) return
+        // not every firmware answers: then it is what the printer does that counts
+        val end = System.currentTimeMillis() + 6000
+        while (true) {
+            val after = ask()
+            if (changing(after) || after.optJSONObject("ams")?.text("tray_now")?.toIntOrNull() == to) return
+            if (System.currentTimeMillis() > end) throw PrintHostException("The printer didn't answer. Look at the printer itself, and try again.")
+            Thread.sleep(700)
+        }
+    }
+
+    /** The middle of what the spool in [tray] prints at, as the printer has it; null when it doesn't say. */
+    private fun heatOf(s: JSONObject, tray: Int): Int? {
+        val t = if (tray == HOLDER) s.optJSONObject("vt_tray") else {
+            val boxes = s.optJSONObject("ams")?.optJSONArray("ams") ?: return null
+            val box = (0 until boxes.length()).mapNotNull { boxes.optJSONObject(it) }.firstOrNull { it.optInt("id") == if (tray >= 128) tray else tray / 4 }?.optJSONArray("tray") ?: return null
+            (0 until box.length()).mapNotNull { box.optJSONObject(it) }.firstOrNull { it.optInt("id") == if (tray >= 128) 0 else tray % 4 }
+        } ?: return null
+        val low = t.text("nozzle_temp_min").toIntOrNull() ?: return null; val high = t.text("nozzle_temp_max").toIntOrNull() ?: return null
+        return ((low + high) / 2).takeIf { it in 150..320 }
     }
 
     // ---------------- printing ----------------
@@ -244,6 +294,9 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
     }
 
     companion object {
+        /** The printer's own numbers for the holder beside it, and for no filament at all. */
+        private const val HOLDER = 254
+        private const val NOTHING = 255
         private val BUSY = setOf("PREPARE", "SLICING", "RUNNING", "PAUSE")
         /** The errors that mean someone ended the print. */
         private val CANCELLED = setOf(0x0300400CL, 0x0500400EL)

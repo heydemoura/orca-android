@@ -186,7 +186,7 @@ private fun ColumnScope.OfferPage(s: AppState, o: BackupOffer) {
                     Text(when (p.kept) {
                         Kept.Same -> "On this phone already"
                         Kept.Differs -> "Differs from the one here. Comes in beside it."
-                        Kept.New -> p.info.modelsText + (if (p.info.folder.isNotEmpty()) " · in ${p.info.folder}" else "") + " · " + ProjectStore.ago(p.info.modified)
+                        Kept.New -> p.info.modelsText + (if (p.info.folder.isNotEmpty()) " · in ${app.orcamobile.Folders.label(p.info.folder)}" else "") + " · " + ProjectStore.ago(p.info.modified)
                     }, style = MaterialTheme.typography.bodySmall, color = if (p.kept == Kept.Differs) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Spacer(Modifier.width(12.dp))

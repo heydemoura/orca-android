@@ -150,6 +150,10 @@ abstract class Printer(protected val cfg: HostConfig) {
     open fun run(macro: Macro, values: Map<String, String> = emptyMap()) = no()
     /** Sends a line typed by hand. What the printer says to it is for [console] to show. */
     open fun send(gcode: String) = no()
+    /** Feeds the filament at [place] of [filaments] into the nozzle; what is in it is pulled back first. */
+    open fun loadFilament(place: Int) = no()
+    /** Pulls back what is in the nozzle. */
+    open fun unloadFilament() = no()
     /** Has the prints counted against the spool with this number, or against none. */
     open fun useSpool(id: Int?) = no()
     private fun no(): Unit = throw PrintHostException("This printer can't be told that from here")

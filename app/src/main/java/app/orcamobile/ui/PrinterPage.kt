@@ -12,6 +12,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -147,7 +148,13 @@ fun PrinterScreen(s: AppState) {
     LaunchedEffect(watched, told) { if (told && watched.isNotEmpty()) PrintWatch.begin(context.applicationContext, s.host, watched) }
     LaunchedEffect(moon, ready, boxAsked) {
         if (!ready) return@LaunchedEffect
-        box = withContext(Dispatchers.IO) { runCatching { moon.filaments() }.getOrNull() }
+        while (true) {
+            val now = withContext(Dispatchers.IO) { runCatching { moon.filaments() }.getOrNull() }
+            // one that says what is in the nozzle is asked again and again: that changes
+            if (now != null || box?.feeding == null) box = now
+            if (box?.feeding == null) break
+            delay(2500)
+        }
     }
     // Spoolman doesn't need the printer to be ready either; what is left on the spool is asked again when a print begins or ends
     LaunchedEffect(moon, st != null, watched, shelfAsked) {
@@ -229,7 +236,7 @@ fun PrinterScreen(s: AppState) {
         }
         val around: @Composable () -> Unit = {
             if (eyes.isNotEmpty()) CameraCard(eyes, moon.address) { eyesAsked++ }
-            box?.let { SpoolsCard(s, it) { boxAsked++ } }
+            box?.let { b -> SpoolsCard(s, b, if (st?.ready == true && !st.active && pending == null) ({ place -> command("feed") { if (place == null) moon.unloadFilament() else moon.loadFilament(place) }; boxAsked++ }) else null) { boxAsked++ } }
             shelf?.let { ShelfCard(s, it, busy = pending != null, alone = box == null, onChoose = { choosing = true }) { shelfAsked++ } }
         }
         val page: @Composable () -> Unit = {
@@ -543,7 +550,25 @@ private fun decodeFrame(bytes: ByteArray, turn: CameraTurn): ImageBitmap? = runC
 }.getOrNull()
 
 @Composable
-private fun SpoolsCard(s: AppState, box: FilamentBox, onAskAgain: () -> Unit) {
+private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?) -> Unit)?, onAskAgain: () -> Unit) {
+    val feeding = box.feeding
+    val mayFeed = feeding != null && !feeding.busy && onFeed != null
+    // the place that was tapped; -1: what came from the holder
+    var asked by remember { mutableStateOf<Int?>(null) }
+    asked?.let { place ->
+        val out = place < 0 || place == feeding?.now
+        val it = if (place < 0) "what is in the nozzle" else "${box.label(place)} · ${box.at(place)?.material.orEmpty()}"
+        AlertDialog(
+            onDismissRequest = { asked = null },
+            title = { Text(if (out) "Unload $it?" else "Load $it?") },
+            text = {
+                Text("The printer does this now: stay near it. The nozzle heats up, " + (if (out) "and the filament is cut and pulled back." else
+                    (feeding?.now?.let { "${box.label(it)} is cut and pulled back, " } ?: if (feeding?.other == true) "the filament from the holder has to be pulled out, " else "") + "and ${box.label(place)} is fed in.") + " It takes a minute or two.")
+            },
+            confirmButton = { TextButton(enabled = mayFeed, onClick = { asked = null; onFeed?.invoke(if (out) null else place) }) { Text(if (out) "Unload" else "Load") } },
+            dismissButton = { TextButton(onClick = { asked = null }) { Text("Cancel") } },
+        )
+    }
     Card {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -560,7 +585,11 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onAskAgain: () -> Unit) {
                 for (place in first until first + 4) {
                     if (place >= box.places) { Spacer(Modifier.weight(1f)); continue }
                     val spool = box.at(place)
-                    Surface(Modifier.weight(1f), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                    val inUse = feeding != null && feeding.now == place
+                    // the holder's place comes after the box's: what is on it is put in by hand
+                    val feeds = mayFeed && spool != null && (inUse || place in box.fed)
+                    Surface(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).then(if (feeds) Modifier.clickable(onClickLabel = if (inUse) "Unload it" else "Load it", role = Role.Button) { asked = place } else Modifier),
+                        shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest, border = if (inUse) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null) {
                         Column(Modifier.padding(horizontal = 4.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             SpoolDot(spool?.color, loaded = spool != null, size = 26.dp)
                             Text(box.label(place), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -570,6 +599,16 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onAskAgain: () -> Unit) {
                     }
                 }
             }
+        }
+        if (feeding != null) Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (feeding.busy) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)) }
+            Text(when {
+                feeding.busy -> "The printer is changing its filament."
+                feeding.now != null -> "${box.label(feeding.now)} is in the nozzle." + if (mayFeed) " Tap it to unload it, or another to load that." else ""
+                feeding.other -> "The filament in the nozzle came from the holder."
+                else -> "Nothing is in the nozzle." + if (mayFeed && box.spools.isNotEmpty()) " Tap a place to load it." else ""
+            }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (feeding.other && mayFeed) TextButton(onClick = { asked = -1 }) { Text("Unload") }
         }
         if (box.spools.isNotEmpty()) {
             FilledTonalButton(onClick = { s.offerSpools(box) }, enabled = !s.spoolAsking, modifier = Modifier.padding(top = 12.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
