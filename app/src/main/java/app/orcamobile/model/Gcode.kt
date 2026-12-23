@@ -23,6 +23,65 @@ data class GcodeStats(
     val sizeBytes: Long = 0,
 )
 
+/**
+ * A belt printer prints in tilted layers, and its G-code is in the coordinates of its axes: how far the belt has run and
+ * how high up the tilted gantry the nozzle is. This takes them back to the plate the models were laid out on, as the
+ * desktop's preview does (BeltTransformPipeline::build_gcode_back_transform). [m] is 3 rows of x, y, z and a shift.
+ */
+class BeltFrame(private val m: DoubleArray, /** What the layers are stacked along, on the plate. */ val up: FloatArray) {
+    fun x(x: Float, y: Float, z: Float) = (m[0] * x + m[1] * y + m[2] * z + m[3]).toFloat()
+    fun y(x: Float, y: Float, z: Float) = (m[4] * x + m[5] * y + m[6] * z + m[7]).toFloat()
+    fun z(x: Float, y: Float, z: Float) = (m[8] * x + m[9] * y + m[10] * z + m[11]).toFloat()
+
+    companion object {
+        private const val EDGE = 256 * 1024
+
+        /** Null for the G-code of any other printer. Orca writes the settings at the end of the file. */
+        fun of(file: File): BeltFrame? = runCatching {
+            java.io.RandomAccessFile(file, "r").use { f ->
+                fun part(from: Long, size: Int) = ByteArray(size).let { b -> f.seek(from); f.readFully(b); String(b, Charsets.ISO_8859_1) }
+                val size = min(EDGE.toLong(), f.length()).toInt()
+                val said = HashMap<String, String>()
+                part(f.length() - size, size).lineSequence().forEach { l -> if (l.startsWith("; ")) l.indexOf(" = ").let { if (it > 2) said[l.substring(2, it)] = l.substring(it + 3).trim() } }
+                read(said)
+            }
+        }.getOrNull()
+
+        fun read(said: Map<String, String>): BeltFrame? {
+            if (said["belt_printer"] != "1") return null
+            val about = said["belt_slice_rotation"]
+            val turn = Math.toRadians(said["belt_slice_rotation_angle"]?.toDoubleOrNull() ?: return null)
+            val tilt = if (said["belt_frame_tilt_decouple"] == "1") Math.toRadians(said["belt_frame_tilt_angle"]?.toDoubleOrNull() ?: 0.0) else turn
+            // the axes of the machine to those of the plate: MachineFrameTransform, undone
+            val s = sin(tilt); val leans = (about == "x" || about == "y") && abs(s) > 1e-4
+            val k = if (leans) abs(s) else 1.0; val cot = if (leans) cos(tilt) / s else 0.0
+            val frame = when {
+                about == "x" -> arrayOf(doubleArrayOf(1.0, 0.0, 0.0), doubleArrayOf(0.0, k, 0.0), doubleArrayOf(0.0, -cot * k, 1.0))
+                about == "y" -> arrayOf(doubleArrayOf(k, 0.0, 0.0), doubleArrayOf(0.0, 1.0, 0.0), doubleArrayOf(cot * k, 0.0, 1.0))
+                else -> arrayOf(doubleArrayOf(1.0, 0.0, 0.0), doubleArrayOf(0.0, 1.0, 0.0), doubleArrayOf(0.0, 0.0, 1.0))
+            }
+            // then which axis of the plate each of them is: "pos_y", "neg_y", or "rev_y", counted back from the far end
+            val corners = said["printable_area"].orEmpty().split(',').mapNotNull { p -> p.split('x').mapNotNull { it.toDoubleOrNull() }.takeIf { it.size == 2 } }
+            val far = doubleArrayOf(corners.maxOfOrNull { it[0] } ?: 0.0, corners.maxOfOrNull { it[1] } ?: 0.0, said["printable_height"]?.toDoubleOrNull() ?: 0.0)
+            val m = DoubleArray(12); val given = BooleanArray(3)
+            for (i in 0..2) {
+                val way = said["gcode_remap_" + "xyz"[i]] ?: ("pos_" + "xyz"[i])
+                val axis = "xyz".indexOf(way.last()); if (axis < 0 || given[axis]) return null
+                given[axis] = true
+                val sign = if (way.startsWith("pos")) 1.0 else -1.0
+                for (c in 0..2) m[axis * 4 + c] = sign * frame[i][c]
+                if (way.startsWith("rev")) m[axis * 4 + 3] = far[axis]
+            }
+            val up = when (about) {
+                "x" -> floatArrayOf(0f, sin(turn).toFloat(), cos(turn).toFloat())
+                "y" -> floatArrayOf(-sin(turn).toFloat(), 0f, cos(turn).toFloat())
+                else -> floatArrayOf(0f, 0f, 1f)
+            }
+            return BeltFrame(m, up)
+        }
+    }
+}
+
 object Gcode {
     /** Orca's feature names and colours, in the order the legend shows them. */
     val featureColors: Map<String, Int> = linkedMapOf(
@@ -74,6 +133,7 @@ object Gcode {
      */
     fun parse(file: File, maxSegments: Int = 2_000_000, palette: List<Int>? = null): Pair<Toolpaths, GcodeStats> {
         val t0 = System.nanoTime()
+        val belt = BeltFrame.of(file)
         var moves = 0
         val maxBytes = maxSegments * Toolpaths.STRIDE
         var buf = ByteBuffer.allocateDirect(min(1 shl 20, maxBytes)).order(ByteOrder.nativeOrder())
@@ -108,6 +168,12 @@ object Gcode {
         fun flush() {
             if (!has) return
             has = false
+            if (belt != null) {
+                // the points were kept as the printer counts them, in which a layer is level
+                val x0 = ax; val y0 = ay; val z0 = az; val x1 = bx; val y1 = by; val z1 = bz
+                ax = belt.x(x0, y0, z0); ay = belt.y(x0, y0, z0); az = belt.z(x0, y0, z0)
+                bx = belt.x(x1, y1, z1); by = belt.y(x1, y1, z1); bz = belt.z(x1, y1, z1)
+            }
             if (pc != CUSTOM) {
                 box[0] = min(box[0], min(ax, bx)); box[1] = min(box[1], min(ay, by)); box[2] = min(box[2], min(az, bz))
                 box[3] = max(box[3], max(ax, bx)); box[4] = max(box[4], max(ay, by)); box[5] = max(box[5], max(az, bz))
@@ -204,8 +270,9 @@ object Gcode {
                 if (n < 2) continue
                 val letter = line[0]
                 if (letter == 'T') {
-                    // a tool change; Bambu's T255/T1000… housekeeping commands are not filaments
-                    line.substring(1).toIntOrNull()?.let { if (it in 0 until Toolpaths.MAX_TOOLS) tool = it }
+                    // a tool change, which names the hotend as well on printers with two nozzles ("T1 H-1"); Bambu's
+                    // T255/T1000… housekeeping commands are not filaments
+                    line.substring(1).substringBefore(' ').toIntOrNull()?.let { if (it in 0 until Toolpaths.MAX_TOOLS) tool = it }
                     continue
                 }
                 if (letter != 'G' && letter != 'M') continue
@@ -265,7 +332,11 @@ object Gcode {
                     }
                     90 -> { absXYZ = true; absE = true }
                     91 -> { absXYZ = false; absE = false }
-                    92 -> for (w in line.split(' ')) if (w.startsWith("E")) e = w.substring(1).toFloatOrNull() ?: e
+                    92 -> for (w in line.split(' ')) {
+                        if (w.startsWith("E")) e = w.substring(1).toFloatOrNull() ?: e
+                        // a belt has no end to count from: its start G-code says where the print begins
+                        else if (belt != null && w.startsWith("Z")) z = w.substring(1).toFloatOrNull() ?: z
+                    }
                 }
             }
         }
@@ -275,7 +346,7 @@ object Gcode {
         val colours = palette ?: fileColours ?: emptyList()
         val tp = Toolpaths(buf, segCount, layerEnds.toArray(), layerZ.toArray(), truncated,
             toolMask = if (toolsSeen == 0L) 1L else toolsSeen, palette = IntArray(Toolpaths.MAX_TOOLS) { colours.getOrElse(it) { OTHER } },
-            bounds = box.takeIf { it[3] >= it[0] })
+            bounds = box.takeIf { it[3] >= it[0] }, up = belt?.up ?: floatArrayOf(0f, 0f, 1f))
         Log.i("OrcaCore", "preview: $moves extrusion moves -> $segCount segments, ${layerZ.size} layers, ${file.length() / 1024} KB in ${(System.nanoTime() - t0) / 1_000_000} ms" + if (truncated) " (truncated)" else "")
         return tp to GcodeStats(printTime, grams, mm, if (layerCountHint > 0) layerCountHint else layerZ.size, file.length())
     }

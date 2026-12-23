@@ -35,8 +35,10 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -50,9 +52,11 @@ import app.orcamobile.Screen
 import app.orcamobile.Sheet
 import app.orcamobile.Tower
 import app.orcamobile.model.PlacedObject
+import app.orcamobile.net.HostType
 import app.orcamobile.net.PrintHost
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
@@ -60,7 +64,13 @@ import kotlin.math.roundToInt
 fun AppRoot(s: AppState) {
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(s.toast) {
-        s.toast?.let { snackbar.showSnackbar(it); s.toast = null }
+        s.toast?.let {
+            val undo = s.toastUndo?.takeIf { u -> u.first == it }?.second
+            // one with a button stays longer: there is something to decide
+            if (undo == null) snackbar.showSnackbar(it)
+            else if (snackbar.showSnackbar(it, "Undo", withDismissAction = true, duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) (s.toastUndo?.takeIf { u -> u.first == it }?.second ?: undo)()
+            s.toast = null
+        }
     }
     // A slice or an upload goes on with the screen off or another app in front (see Work). While it is being
     // watched the screen stays lit, and Android (13 on) is asked, once, whether the app may show how far the job
@@ -77,9 +87,10 @@ fun AppRoot(s: AppState) {
             mayNotify.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
+    val side = sideways()
     Scaffold(
         // a sheet covers the foot of the screen: while one is open it shows the messages itself (see Sheets)
-        snackbarHost = { if (s.sheet == Sheet.None) SnackbarHost(snackbar) },
+        snackbarHost = { if (s.sheet == Sheet.None || s.sheet == Sheet.Shape || side && s.sheet == Sheet.Object) SnackbarHost(snackbar, if (s.screen == Screen.Device) Modifier else Modifier.besidePanel()) },
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0),
     ) { pad ->
@@ -88,7 +99,9 @@ fun AppRoot(s: AppState) {
                 Screen.Plate -> PlateScreen(s)
                 Screen.Preview -> PreviewScreen(s)
                 Screen.Device -> PrinterScreen(s)
+                Screen.Assembly -> AssemblyScreen(s)
             }
+            if (s.sheet == Sheet.Shape && !side) ShapePanel(s, Modifier.align(Alignment.BottomCenter))
             if (s.slicing || s.slicingAll != null) SlicingOverlay(s)
             s.busy?.let { BusyOverlay(it) }
         }
@@ -96,7 +109,10 @@ fun AppRoot(s: AppState) {
     Sheets(s, snackbar)
     s.sliceProblem?.let { SliceProblemDialog(s, it) }
     if (s.pendingFiles.size > 1) JoinFilesDialog(s)
+    s.pendingProject?.let { PendingProjectDialog(s, it) }
+    s.pendingDrawing?.let { DrawingDialog(s, it) }
     s.importReport?.let { ImportReportDialog(s, it) }
+    s.backupReport?.let { BackupReportDialog(s, it) }
     s.spoolOffer?.let { SpoolsDialog(s, it) }
     // one question at a time: the report of an import first, the project's settings after it
     if (s.importReport == null && s.pendingFiles.size <= 1) s.projectOffer?.let { ProjectOfferDialog(s, it) }
@@ -113,6 +129,7 @@ private fun SliceProblemDialog(s: AppState, p: app.orcamobile.SliceProblem) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(p.message)
+                if (p.kind == "reach") Text(if (s.twoNozzles) "Move it in from the edge of the plate, or give the filament the other nozzle." else "Move it in from the edge of the plate.", Modifier.padding(top = 12.dp))
                 if (mixed) Text("Slicing anyway switches this check off for the next slices too. It is under Process, Multi-material.",
                     Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
@@ -121,7 +138,30 @@ private fun SliceProblemDialog(s: AppState, p: app.orcamobile.SliceProblem) {
             if (mixed) TextButton(onClick = { s.sliceProblem = null; s.allowMixedTemps(true); s.slice() }) { Text("Slice anyway") }
             else TextButton(onClick = { s.sliceProblem = null }) { Text("OK") }
         },
-        dismissButton = if (mixed) ({ TextButton(onClick = { s.sliceProblem = null }) { Text("Cancel") } }) else null,
+        dismissButton = when {
+            mixed -> ({ TextButton(onClick = { s.sliceProblem = null }) { Text("Cancel") } })
+            p.kind == "reach" && s.twoNozzles -> ({ TextButton(onClick = { s.sliceProblem = null; s.showNozzles() }) { Text("Nozzles") } })
+            else -> null
+        },
+    )
+}
+
+/** A drawing in several colours: one piece, or a part for each colour. */
+@Composable
+private fun DrawingDialog(s: AppState, d: app.orcamobile.DrawingOffer) {
+    var leave by remember(d) { mutableStateOf(emptySet<Int>()) }
+    val left = d.inks.size - leave.size
+    AlertDialog(
+        onDismissRequest = { s.dropDrawing() },
+        title = { Text("${d.name} has ${d.inks.size} colours") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("In its colours, each one becomes a part with a filament of its own. As one piece, it all prints in one.")
+                InkChoice(d.inks, leave) { leave = it }
+            }
+        },
+        confirmButton = { Button(onClick = { s.importDrawing(true, leave) }, enabled = left > 0) { Text("In its colours") } },
+        dismissButton = { TextButton(onClick = { s.importDrawing(false, leave) }, enabled = left > 0) { Text("One piece") } },
     )
 }
 
@@ -177,9 +217,10 @@ private fun SliceWarnings(warnings: List<String>) {
 fun PlateScreen(s: AppState) {
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris -> s.importPicked(uris) }
     Box(Modifier.fillMaxSize()) {
-        Viewer3D(s, preview = false, modifier = Modifier.fillMaxSize())
+        Viewer3D(s, preview = false, modifier = Modifier.fillMaxSize().besidePanel())
         // painting takes the whole screen: the plate's own bars would only invite a slice of a model half painted
         s.paint?.let { PaintOverlay(s, it); return@Box }
+        if (sideways()) { PlateSideways(s) { picker.launch(arrayOf("*/*")) }; return@Box }
         TopScrim()
 
         Column(Modifier.fillMaxWidth().align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.statusBars)) {
@@ -193,7 +234,7 @@ fun PlateScreen(s: AppState) {
         ) {
             val sel = s.objects.firstOrNull { it.id == s.selectedId }
             val tower = if (sel == null && s.towerSelected) s.tower else null
-            AnimatedVisibility(sel != null, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
+            AnimatedVisibility(sel != null && !s.carrying, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
                 if (sel != null) ObjectToolbar(s, sel)
             }
             AnimatedVisibility(tower != null, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
@@ -202,24 +243,54 @@ fun PlateScreen(s: AppState) {
             // not while the plate is still coming back: at start-up, and when another plate or project takes the screen
             if (s.objects.isEmpty() && s.coreReady && s.plateReady) EmptyHint { picker.launch(arrayOf("*/*")) }
             // the plates of the project, once it has several; a selected model's tools take their place while it is selected
-            if (s.plates.size > 1 && sel == null && tower == null) PlateStrip(s)
-            BottomActions(
-                count = s.objects.size,
-                onAdd = { picker.launch(arrayOf("*/*")) },
-                onSlice = { s.slice() },
-                sliceEnabled = s.objects.isNotEmpty() && s.coreReady && s.printerPreset.isNotEmpty(),
-                hasResult = !s.dirtySinceSlice && s.gcodeFile != null,
-                onPreview = { s.showPreview() },
-            )
+            if (s.platesShown && (sel == null && tower == null || s.carrying)) PlateStrip(s)
+            PlateActions(s, { picker.launch(arrayOf("*/*")) })
+        }
+    }
+}
+
+/** The plate with the phone on its side: the plates of the project under the view, everything else in the panel. */
+@Composable
+private fun BoxScope.PlateSideways(s: AppState, onAdd: () -> Unit) {
+    val sel = s.objects.firstOrNull { it.id == s.selectedId }
+    val tower = if (sel == null && s.towerSelected) s.tower else null
+    Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().besidePanel().clearOfEdges(), horizontalAlignment = Alignment.CenterHorizontally) {
+        if (s.objects.isEmpty() && s.coreReady && s.plateReady) EmptyHint(onAdd)
+        if (s.platesShown) PlateStrip(s)
+    }
+    SidePanel {
+        when {
+            // the tools of a model stand beside it, where upright they are a sheet below it
+            s.sheet == Sheet.Object -> { BackHandler { s.commitPlate(); s.sheet = Sheet.None }; ObjectSheet(s, side = true) }
+            s.sheet == Sheet.Shape -> ShapePanelSide(s)
+            else -> {
+                TopBar(s)
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    if (sel != null) ObjectToolbar(s, sel)
+                    if (tower != null) TowerToolbar(s, tower)
+                    PresetStrip(s, stacked = true)
+                }
+                PlateActions(s, onAdd, side = true)
+            }
         }
     }
 }
 
 @Composable
+private fun PlateActions(s: AppState, onAdd: () -> Unit, side: Boolean = false) = BottomActions(
+    count = s.objects.size,
+    onAdd = onAdd,
+    onSlice = { s.slice() },
+    sliceEnabled = s.objects.isNotEmpty() && s.coreReady && s.printerPreset.isNotEmpty(),
+    hasResult = !s.dirtySinceSlice && s.gcodeFile != null,
+    onPreview = { s.showPreview() },
+    side = side,
+)
+
+@Composable
 fun TopBar(s: AppState) {
     var menu by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
-    val presetPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { s.importPresets(it) }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("Clear the plate?") },
@@ -247,7 +318,9 @@ fun TopBar(s: AppState) {
         }
         Box {
             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
-            DropdownMenu(menu, onDismissRequest = { menu = false }) {
+            // where it doesn't fit it ends in the middle of a row, which says that it goes on
+            val room = LocalConfiguration.current.screenHeightDp - 24
+            DropdownMenu(menu, onDismissRequest = { menu = false }, modifier = if (sideways()) Modifier.heightIn(max = (16 + 48 * ((room / 48f - 0.5f).toInt() + 0.5f)).dp) else Modifier) {
                 DropdownMenuItem(text = { Text("Projects") }, leadingIcon = { Icon(Icons.Outlined.FolderOpen, null) }, onClick = { menu = false; s.sheet = Sheet.Projects })
                 DropdownMenuItem(text = { Text("Add text") }, leadingIcon = { Icon(Icons.Outlined.TextFields, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.openText(null) })
                 DropdownMenuItem(text = { Text("Arrange plate") }, leadingIcon = { Icon(Icons.Outlined.GridView, null) }, onClick = { menu = false; s.arrange() })
@@ -256,11 +329,15 @@ fun TopBar(s: AppState) {
                     onClick = { menu = false; if (s.objects.size > 1) confirmClear = true else s.clearPlate() })
                 if (s.plates.size > 1) DropdownMenuItem(text = { Text("Slice all plates") }, leadingIcon = { Icon(Icons.Outlined.DynamicFeed, null) },
                     enabled = s.coreReady && s.printerPreset.isNotEmpty() && s.modelsTotal > 0, onClick = { menu = false; s.sliceAll() })
+                DropdownMenuItem(text = { Text("Plates") }, leadingIcon = { Icon(Icons.Outlined.Dashboard, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.sheet = Sheet.Plates })
+                DropdownMenuItem(text = { Text("Assembly") }, leadingIcon = { Icon(Icons.Outlined.ViewInAr, null) }, enabled = s.coreReady && s.plateReady && s.modelsTotal > 0, onClick = { menu = false; s.openAssembly() })
+                DropdownMenuItem(text = { Text("Measure") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.plateReady && s.modelsTotal > 0, onClick = { menu = false; s.openAssembly(measure = true) })
                 DropdownMenuItem(text = { Text("Add a plate") }, leadingIcon = { Icon(Icons.Outlined.LibraryAdd, null) }, enabled = s.coreReady, onClick = { menu = false; s.addPlate() })
                 DropdownMenuItem(text = { Text("Calibration") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.printerPreset.isNotEmpty(),
                     onClick = { menu = false; s.openCalibration() })
                 DropdownMenuItem(text = { Text("Change printer") }, leadingIcon = { Icon(Icons.Outlined.Print, null) }, onClick = { menu = false; s.sheet = Sheet.Setup })
-                DropdownMenuItem(text = { Text("Bring in presets") }, leadingIcon = { Icon(Icons.Outlined.FileOpen, null) }, enabled = s.coreReady, onClick = { menu = false; presetPicker.launch(arrayOf("*/*")) })
+                DropdownMenuItem(text = { Text("Your presets") }, leadingIcon = { Icon(Icons.Outlined.Tune, null) }, enabled = s.coreReady, onClick = { menu = false; s.sheet = Sheet.Presets })
+                DropdownMenuItem(text = { Text("Backup") }, leadingIcon = { Icon(Icons.Outlined.SettingsBackupRestore, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.sheet = Sheet.Backup })
                 DropdownMenuItem(text = { Text("About Orca Mobile") }, leadingIcon = { Icon(Icons.Outlined.Info, null) }, onClick = { menu = false; s.sheet = Sheet.About })
             }
         }
@@ -268,43 +345,48 @@ fun TopBar(s: AppState) {
 }
 
 @Composable
-fun PresetStrip(s: AppState) {
-    Row(
+fun PresetStrip(s: AppState, stacked: Boolean = false) {
+    if (stacked) Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { PresetChips(s, Modifier.fillMaxWidth()) }
+    else Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        PresetChip(Icons.Outlined.Print, "Printer", s.printerPreset.ifEmpty { "Choose printer" }, s.overrides["printer"]!!.isNotEmpty()) { s.sheet = if (s.printerPreset.isEmpty()) Sheet.Setup else Sheet.Printer }
+    ) { PresetChips(s, Modifier.widthIn(max = 254.dp)) }
+}
+
+/** The printer, the filaments and the process, each the way to its own sheet. */
+@Composable
+private fun PresetChips(s: AppState, modifier: Modifier) {
+        PresetChip(Icons.Outlined.Print, "Printer", s.printerPreset.ifEmpty { "Choose printer" }, s.overrides["printer"]!!.isNotEmpty(), modifier) { s.sheet = if (s.printerPreset.isEmpty()) Sheet.Setup else Sheet.Printer }
         val slots = s.slots
         val edited = slots.any { it.overrides.isNotEmpty() }
-        if (slots.size == 1) PresetChip("Filament", edited, onClick = { s.sheet = Sheet.Filament },
+        if (slots.size == 1) PresetChip("Filament", edited, modifier = modifier, onClick = { s.sheet = Sheet.Filament },
             leading = { Box(Modifier.size(18.dp).clip(CircleShape).background(Color(slots[0].color)).border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)) }) {
             Text(slots[0].preset.ifEmpty { "—" }, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         // several filaments: each one as its numbered colour dot
-        else PresetChip("Filaments", edited, onClick = { s.sheet = Sheet.Filament }, leading = null) {
+        else PresetChip("Filaments", edited, modifier = modifier, onClick = { s.sheet = Sheet.Filament }, leading = null) {
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                 slots.take(6).forEachIndexed { i, f -> SlotDot(i, f.color, 20.dp) }
                 if (slots.size > 6) Text("+${slots.size - 6}", style = MaterialTheme.typography.bodyMedium)
             }
         }
-        PresetChip(Icons.Outlined.Layers, "Process", s.processPreset.ifEmpty { "—" }, s.overrides["print"]!!.isNotEmpty()) { s.processPage = null; s.sheet = Sheet.Process }
-    }
+        PresetChip(Icons.Outlined.Layers, "Process", s.processPreset.ifEmpty { "—" }, s.overrides["print"]!!.isNotEmpty(), modifier) { s.processPage = null; s.sheet = Sheet.Process }
 }
 
 @Composable
-fun PresetChip(icon: ImageVector, label: String, value: String, modified: Boolean = false, onClick: () -> Unit) =
-    PresetChip(label, modified, onClick, leading = { Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }) {
+fun PresetChip(icon: ImageVector, label: String, value: String, modified: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) =
+    PresetChip(label, modified, onClick, modifier, leading = { Icon(icon, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) }) {
         Text(value, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 
 @Composable
-fun PresetChip(label: String, modified: Boolean, onClick: () -> Unit, leading: (@Composable () -> Unit)?, value: @Composable () -> Unit) {
+fun PresetChip(label: String, modified: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, leading: (@Composable () -> Unit)?, value: @Composable () -> Unit) {
     Surface(
-        onClick = onClick, shape = RoundedCornerShape(14.dp),
+        onClick = onClick, modifier = modifier, shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.92f),
         tonalElevation = 2.dp,
     ) {
-        Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp).widthIn(max = 230.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (leading != null) { leading(); Spacer(Modifier.width(8.dp)) }
             Column {
                 Text(label + if (modified) " · edited" else "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -330,12 +412,13 @@ fun EmptyHint(onAdd: () -> Unit) {
 }
 
 @Composable
-fun BottomActions(count: Int, onAdd: () -> Unit, onSlice: () -> Unit, sliceEnabled: Boolean, hasResult: Boolean, onPreview: () -> Unit) {
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp) {
+fun BottomActions(count: Int, onAdd: () -> Unit, onSlice: () -> Unit, sliceEnabled: Boolean, hasResult: Boolean, onPreview: () -> Unit, side: Boolean = false) {
+    // in the panel at the side it is the foot of the panel, narrower, and has no edge of its own
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = if (side) RectangleShape else RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp) {
         // the bar's surface runs under the system navigation bar; only its content keeps clear of it
-        Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(horizontal = 16.dp, vertical = if (side) 8.dp else 12.dp), verticalAlignment = Alignment.CenterVertically) {
             FilledTonalButton(onClick = onAdd, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
-                Icon(Icons.Filled.Add, null); Spacer(Modifier.width(6.dp)); Text("Add model")
+                Icon(Icons.Filled.Add, null); Spacer(Modifier.width(6.dp)); Text(if (side && hasResult) "Add" else "Add model")
             }
             Spacer(Modifier.width(8.dp))
             // The count is the one thing in this bar that can go: on a narrow phone, once the preview button is there
@@ -387,8 +470,8 @@ fun ObjectToolbar(s: AppState, o: PlacedObject) {
                     val roomy = maxWidth >= 200.dp
                     Column {
                         Text(o.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (s.isOutside(o)) Text("Doesn't fit the plate here", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, maxLines = 1)
-                        else Text("%.0f × %.0f × %.0f mm".format(size[0], size[1], size[2]) + if (roomy) " · long-press to drag" else "", style = MaterialTheme.typography.labelSmall,
+                        if (s.isOutside(o)) Text(if (roomy) "Doesn't fit the plate here" else "Doesn't fit", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error, maxLines = 1)
+                        else Text((if (roomy) "%.0f × %.0f × %.0f mm · long-press to drag" else "%.0f×%.0f×%.0f mm").format(size[0], size[1], size[2]), style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -478,36 +561,37 @@ fun PreviewScreen(s: AppState) {
     var scrubbing by remember { mutableStateOf(false) }
     var legend by remember { mutableStateOf(false) }
     var confirmPrint by remember { mutableStateOf(false) }
+    val share = rememberCoroutineScope()
     val ctx = LocalContext.current
     Box(Modifier.fillMaxSize()) {
-        Viewer3D(s, preview = true, maxLayer = top, scrubbing = scrubbing, modifier = Modifier.fillMaxSize())
-        TopScrim()
+        Viewer3D(s, preview = true, maxLayer = top, scrubbing = scrubbing, modifier = Modifier.fillMaxSize().besidePanel())
+        val side = sideways()
+        if (!side) TopScrim()
 
-        Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        val head: @Composable (Modifier) -> Unit = { m -> Row(m.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { s.leavePreview() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to plate") }
             Column(Modifier.weight(1f)) {
                 Text("Preview", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                 Text(s.gcodeFile?.name ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
             }
             IconButton(onClick = { legend = !legend }) { Icon(Icons.Outlined.Palette, "What the colours mean") }
-        }
+        } }
+        if (!side) head(Modifier.windowInsetsPadding(WindowInsets.statusBars))
 
-        if (legend) Legend(s, Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.statusBars).padding(top = 60.dp, start = 12.dp))
+        if (legend) Legend(s, if (side) Modifier.align(Alignment.TopStart).clearOfEdges().padding(12.dp) else Modifier.align(Alignment.TopStart).windowInsetsPadding(WindowInsets.statusBars).padding(top = 60.dp, start = 12.dp))
 
         if (layers > 1) LayerSlider(
             value = top, max = layers - 1, z = tp!!.layerZ.getOrElse(top) { 0f },
             onChange = { top = it }, onScrub = { scrubbing = it },
-            modifier = Modifier.align(Alignment.CenterEnd).padding(end = 6.dp, top = 80.dp, bottom = 240.dp)
+            modifier = if (side) Modifier.align(Alignment.CenterEnd).besidePanel().clearOfEdges().padding(end = 6.dp, top = 8.dp, bottom = 8.dp)
+                else Modifier.align(Alignment.CenterEnd).padding(end = 6.dp, top = 80.dp, bottom = 240.dp)
         )
 
-        Surface(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
-            color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp
-        ) {
-            Column(Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(16.dp)) {
+        val result: @Composable ColumnScope.() -> Unit = {
                 val st = s.stats
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Stat(Icons.Outlined.Schedule, "Time", st?.printTime ?: "—", Modifier.weight(1f))
+                    // hours and minutes are what fits at the side
+                    Stat(Icons.Outlined.Schedule, "Time", st?.printTime?.let { if (side && 'h' in it && it.endsWith("s")) it.substringBeforeLast(' ') else it } ?: "—", Modifier.weight(1f))
                     Stat(Icons.Outlined.Scale, "Filament", st?.filamentGrams?.let { "$it g" } ?: "—", Modifier.weight(1f))
                     Stat(Icons.Outlined.Layers, "Layers", "${st?.layers ?: 0}", Modifier.weight(0.8f))
                 }
@@ -520,7 +604,7 @@ fun PreviewScreen(s: AppState) {
                             Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 SlotDot(u.slot, s.slots.getOrNull(u.slot)?.color ?: 0xFF9AA3AD.toInt(), 20.dp)
                                 Spacer(Modifier.width(6.dp))
-                                Text("%.1f g".format(u.grams), style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                Text("%.1f g".format(u.grams) + when (u.nozzle) { 1 -> " · Left"; 2 -> " · Right"; else -> "" }, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                             }
                         }
                     }
@@ -533,16 +617,20 @@ fun PreviewScreen(s: AppState) {
                     Spacer(Modifier.height(8.dp))
                     Text("This is a very large print: the preview shows its first %,d moves. The file sent to the printer is complete.".format(tp.count), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                Spacer(Modifier.height(12.dp))
+        }
+        val sending: @Composable ColumnScope.() -> Unit = {
                 if (s.uploading) {
                     // all of it sent is not yet all of it received: the printer still has to take it in and answer
                     if (s.uploadProgress < 1f) LinearProgressIndicator(progress = { s.uploadProgress }, Modifier.fillMaxWidth()) else LinearProgressIndicator(Modifier.fillMaxWidth())
                     Text(if (s.uploadProgress < 1f) "Sending to printer… ${(s.uploadProgress * 100).toInt()}%" else "Waiting for the printer's answer…", style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(top = 6.dp))
                 } else Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = {
-                        val f = s.gcodeFile ?: return@IconButton
-                        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
-                        ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/x.gcode").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share G-code"))
+                        share.launch {
+                            val f = s.shareable() ?: return@launch
+                            val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
+                            val type = if (f.name.endsWith(".3mf")) "model/3mf" else "text/x.gcode"
+                            ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share G-code"))
+                        }
                     }) { Icon(Icons.Outlined.Share, "Share G-code") }
                     OutlinedButton(onClick = { s.send(false) }, Modifier.weight(1f), contentPadding = PaddingValues(vertical = 14.dp)) {
                         Icon(Icons.Outlined.Upload, null); Spacer(Modifier.width(6.dp)); Text("Upload")
@@ -570,7 +658,17 @@ fun PreviewScreen(s: AppState) {
                     Spacer(Modifier.width(8.dp))
                     Text("Change", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 } else if (!s.host.configured) Text("No printer connection yet. Tap Print to set one up.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
-            }
+        }
+        if (side) SidePanel {
+            head(Modifier)
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), content = result)
+            Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 10.dp), content = sending)
+        }
+        else Surface(
+            Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
+            color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp
+        ) {
+            Column(Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(16.dp)) { result(); Spacer(Modifier.height(12.dp)); sending() }
         }
     }
     if (confirmPrint) PrintDialog(s) { confirmPrint = false }
@@ -590,10 +688,15 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
     var answer by remember { mutableStateOf<Result<PrintHost.State?>?>(null) }
     // where the spools in the printer's filament box differ from what the plate was sliced for
     var spools by remember { mutableStateOf<List<String>>(emptyList()) }
+    // a Bambu Lab printer has to be told which of its spools each filament comes from
+    val bambu = s.host.type == HostType.Bambu
+    var plan by remember { mutableStateOf<BambuPlan?>(null) }
     LaunchedEffect(attempt) {
         answer = null
-        val asked = withContext(Dispatchers.IO) { runCatching { host.state() } }
-        spools = if (asked.getOrNull() is PrintHost.State.Ready) s.spoolNotes() else emptyList()
+        var asked = withContext(Dispatchers.IO) { runCatching { host.state() } }
+        if (bambu && asked.getOrNull() is PrintHost.State.Ready)
+            runCatching { BambuPlan.of(s) }.onSuccess { plan = it }.onFailure { asked = Result.failure(it) }
+        else spools = if (asked.getOrNull() is PrintHost.State.Ready) s.spoolNotes() else emptyList()
         answer = asked
     }
     val a = answer
@@ -606,6 +709,7 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
         title = {
             Text(when {
                 a == null -> "Checking the printer"
+                failure is OtherPlate -> "This plate is for another printer"
                 failure != null -> "No answer from the printer"
                 state is PrintHost.State.Busy -> "The printer is busy"
                 state is PrintHost.State.NotReady -> "The printer isn't ready"
@@ -632,22 +736,24 @@ private fun PrintDialog(s: AppState, onClose: () -> Unit) {
                         Row(Modifier.padding(top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Outlined.WarningAmber, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.tertiary)
                             Spacer(Modifier.width(8.dp))
-                            Text("The printer's spools don't match", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
+                            Text("Look at the printer's spools first", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.tertiary)
                         }
                         for (line in spools) Text(line, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)
                     }
+                    plan?.let { BambuChoices(it) }
                 }
             }
         },
         confirmButton = {
             when {
                 a == null -> Button(onClick = {}, enabled = false) { Text("Start print") }
+                failure is OtherPlate -> Button(onClick = onClose) { Text("OK") }
                 failure != null -> Button(onClick = { attempt++ }) { Text("Try again") }
                 uploadOnly -> Button(onClick = { onClose(); s.send(false) }) { Text("Upload only") }
-                else -> Button(onClick = { onClose(); s.send(true) }) { Text("Start print") }
+                else -> Button(onClick = { onClose(); plan?.keep(s); s.send(true, plan?.job()) }, enabled = plan?.complete != false) { Text("Start print") }
             }
         },
-        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+        dismissButton = { if (failure !is OtherPlate) TextButton(onClick = onClose) { Text("Cancel") } },
     )
 }
 
@@ -710,7 +816,7 @@ fun Legend(s: AppState, modifier: Modifier) {
     val tp = s.toolpaths
     val several = (tp?.tools ?: 1) > 1
     Surface(modifier.widthIn(max = 280.dp), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.95f)) {
-        Column(Modifier.padding(12.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(12.dp)) {
             if (several) {
                 SingleChoiceSegmentedButtonRow {
                     SegmentedButton(selected = !s.colorByFilament, onClick = { s.colorByFilament = false }, shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("Line type") }

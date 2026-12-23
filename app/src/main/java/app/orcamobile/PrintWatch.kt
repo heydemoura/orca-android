@@ -6,6 +6,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import app.orcamobile.net.Bambu
+import app.orcamobile.net.BambuKeys
 import app.orcamobile.net.HostConfig
 import app.orcamobile.net.HostType
 import app.orcamobile.net.Printer
@@ -67,12 +69,13 @@ object PrintWatch {
     /** One look at the printer. Blocking. */
     internal fun look(ctx: Context) {
         val job = current(ctx) ?: return
-        val file = job.optString("file"); val name = file.substringAfterLast('/')
+        val file = job.optString("file"); val name = file.substringAfterLast('/').removeSuffix(".3mf").removeSuffix(".gcode")
         val host = HostConfig.fromJson(job.optJSONObject("host"))
+        BambuKeys.init(ctx)
         val moon = Printer.of(host)
         val st = runCatching { moon.status() }.getOrNull()
         // PrusaLink names the file on the printer without its folder
-        fun same(a: String) = a == file || (host.type == HostType.PrusaLink && a == name)
+        fun same(a: String) = a == file || (host.type == HostType.PrusaLink && a == file.substringAfterLast('/')) || (host.type == HostType.Bambu && a == Bambu.title(file))
         // it was switched off, or another print took its place, while the printer was being asked
         if (current(ctx)?.toString() != job.toString()) return
         fun keep(change: JSONObject.() -> Unit) { prefs(ctx).edit().putString("job", job.apply(change).toString()).apply() }
@@ -90,8 +93,8 @@ object PrintWatch {
             (st.job == "ended" && same(st.file)) || (host.type != HostType.Moonraker && job.optBoolean("seen") && (st.job == "ended" || (st.job == "standby" && (same(st.file) || st.file.isEmpty())))) ->
                 over("$name has ended", "The printer doesn't say whether it was finished or stopped.")
             !same(st.file) || st.job == "standby" -> stop(ctx)   // it does something else by now: nothing to say about this one
-            st.job == "complete" -> over("$name is printed", "It took ${span(st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds)}.")
-            st.job == "cancelled" -> over("$name was cancelled", if (st.printSeconds >= 60) "It stopped after ${span(st.printSeconds)}." else "It stopped right after it began.")
+            st.job == "complete" -> over("$name is printed", (st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds).let { if (it > 0) "It took ${span(it)}." else "It can be taken off the bed." })
+            st.job == "cancelled" -> over("$name was cancelled", if (st.printSeconds >= 60) "It stopped after ${span(st.printSeconds)}." else if (host.type == HostType.Bambu) "The print is over." else "It stopped right after it began.")
             st.job == "error" -> over("$name was stopped by an error", st.jobMessage.ifEmpty { "Have a look at the printer." })
             st.paused -> {
                 // a pause waits for someone (a filament that ran out, a change by hand): said once each time

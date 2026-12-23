@@ -41,6 +41,8 @@ class SceneView(context: Context, val renderer: SceneRenderer) : GLSurfaceView(c
     var onTap: ((Float, Float) -> Unit)? = null
     /** Called while dragging a selected object with one finger after a long-press. Delta in bed mm. */
     var onDragObject: ((Float, Float) -> Unit)? = null
+    /** Where the finger is on the view while it drags an object; called before [onDragObject], and with nothing (NaN) when a second finger ends the drag. */
+    var onDragAt: ((Float, Float) -> Unit)? = null
     var onLongPress: ((Float, Float) -> Boolean)? = null
     var onDragEnd: (() -> Unit)? = null
 
@@ -91,7 +93,7 @@ class SceneView(context: Context, val renderer: SceneRenderer) : GLSurfaceView(c
 
     private val scale = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(d: ScaleGestureDetector): Boolean {
-            renderer.distance = (renderer.distance / d.scaleFactor).coerceIn(SceneRenderer.MIN_DISTANCE, 3000f)
+            renderer.distance = (renderer.distance / d.scaleFactor).coerceIn(SceneRenderer.MIN_DISTANCE, renderer.farthest)
             requestRender(); return true
         }
     }).apply { isQuickScaleEnabled = false } // double-tap means "reset the view" here, not "start zooming"
@@ -156,7 +158,7 @@ class SceneView(context: Context, val renderer: SceneRenderer) : GLSurfaceView(c
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> { lastX = e.x; lastY = e.y; multi = false; draggingObject = false; renderer.touching = true }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                if (draggingObject) onDragEnd?.invoke()
+                if (draggingObject) { onDragAt?.invoke(Float.NaN, Float.NaN); onDragEnd?.invoke() }
                 multi = true; draggingObject = false; focus(e)
             }
             MotionEvent.ACTION_MOVE -> {
@@ -167,6 +169,7 @@ class SceneView(context: Context, val renderer: SceneRenderer) : GLSurfaceView(c
                 } else if (!multi) {
                     val dx = e.x - lastX; val dy = e.y - lastY
                     if (draggingObject) {
+                        onDragAt?.invoke(e.x, e.y)
                         val (mx, my) = screenToBedDelta(dx, dy)
                         onDragObject?.invoke(mx, my)
                     } else {
@@ -179,7 +182,7 @@ class SceneView(context: Context, val renderer: SceneRenderer) : GLSurfaceView(c
             }
             MotionEvent.ACTION_POINTER_UP -> { lastX = e.x; lastY = e.y }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                if (draggingObject) onDragEnd?.invoke()
+                if (draggingObject) { if (e.actionMasked == MotionEvent.ACTION_CANCEL) onDragAt?.invoke(Float.NaN, Float.NaN); onDragEnd?.invoke() }
                 draggingObject = false
                 renderer.touching = false; requestRender() // back to full detail
             }

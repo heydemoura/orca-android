@@ -65,8 +65,8 @@ class HeatLimits(val nozzle: Int, val bed: Int, val chamber: Int?, val told: Boo
  */
 data class RemoteFile(val name: String, val size: Long, val modified: Double, val path: String = name)
 
-/** A macro of the printer's own configuration: its name, what its author says it does, and what the printer calls it. */
-data class Macro(val name: String, val about: String, val path: String = name)
+/** A macro of the printer's own configuration: its name, what its author says it does, what the printer calls it, and the values it takes. */
+data class Macro(val name: String, val about: String, val path: String = name, val values: List<MacroValue> = emptyList())
 
 /** A print the printer remembers. [began] in seconds since 1970. */
 data class PastPrint(val name: String, val end: End, val began: Double, val seconds: Double, val filamentMm: Double?) {
@@ -74,7 +74,7 @@ data class PastPrint(val name: String, val end: End, val began: Double, val seco
 }
 
 /** What can be changed on a printer from its page. The systems differ in what they let others do. */
-enum class Can { Heat, Fan, Speed, Flow, NozzleHeight, Move, Stop, Macros, History }
+enum class Can { Heat, Fan, Speed, Flow, NozzleHeight, Move, Stop, Macros, History, Console }
 
 /**
  * A printer on the network: what it is doing and what it can be told to do. One of these for each kind of [HostType].
@@ -85,11 +85,13 @@ abstract class Printer(protected val cfg: HostConfig) {
     protected val http = PrintHost(cfg)
     val address: String = cfg.url.removePrefix("http://").removePrefix("https://").trimEnd('/')
     /** Where the printer's own web page is. */
-    open val webPage: String get() = http.base
+    open val webPage: String? get() = http.base
     abstract val can: Set<Can>
     /** How far speed and flow can be turned, percent. */
     open val speeds: IntRange = 30..200
     open val flows: IntRange = 80..120
+    /** The speeds a printer has that knows only some, by their names there; null when any percentage will do. */
+    open val paces: List<Pair<String, Int>>? = null
     /** The printer takes fan, speed and flow but doesn't report them: they show as not known until they were set from here. */
     open val guesses: Boolean = false
     /** What it takes to go on after an emergency stop. */
@@ -105,8 +107,22 @@ abstract class Printer(protected val cfg: HostConfig) {
 
     /** The macros that can be run by hand; null for a printer without any such thing. */
     open fun macros(): List<Macro>? = null
+    /** Whether [macros] leaves the values out, for [explained] to be asked about the one that is to be run. */
+    open val explains: Boolean = false
+    /** The same macro with the values it takes. */
+    open fun explained(macro: Macro): Macro = macro
     /** The prints it has made, the latest first; null when it keeps no list. */
     open fun history(): List<PastPrint>? = null
+
+    /** What went to and fro on the printer's console lately, the latest last. */
+    open fun console(): List<ConsoleLine> = emptyList()
+    /** The commands the printer explains, with what it says of them. */
+    open fun commands(): Map<String, String> = emptyMap()
+
+    /** The spool manager the printer is tied to; null for a printer without one. */
+    open fun shelf(): SpoolShelf? = null
+    /** The spools it looks after, those put away left out. */
+    open fun keptSpools(): List<KeptSpool> = emptyList()
 
     // ---------------- commands ----------------
     abstract fun pause()
@@ -130,52 +146,20 @@ abstract class Printer(protected val cfg: HostConfig) {
     open fun emergencyStop() = no()
     /** What [Stopped.fix] promises. */
     open fun recover() = no()
-    open fun run(macro: Macro) = no()
+    /** Runs [macro] with what was given for its values, by name; the rest is the macro's own. */
+    open fun run(macro: Macro, values: Map<String, String> = emptyMap()) = no()
+    /** Sends a line typed by hand. What the printer says to it is for [console] to show. */
+    open fun send(gcode: String) = no()
+    /** Feeds the filament at [place] of [filaments] into the nozzle; what is in it is pulled back first. With two nozzles, [side] says which. */
+    open fun loadFilament(place: Int, side: Int? = null) = no()
+    /** Pulls back what is in the nozzle: in the one on that [side], with two. */
+    open fun unloadFilament(side: Int? = null) = no()
+    /** Has the prints counted against the spool with this number, or against none. */
+    open fun useSpool(id: Int?) = no()
     private fun no(): Unit = throw PrintHostException("This printer can't be told that from here")
 
-    // ---------------- the camera ----------------
-    private var camera: String? = null
-    private var cameraSought = 0L
-    /** The camera's address for single pictures as the printer gives it, or null when it has none. */
-    protected open fun cameraSaid(): String? = null
-    open fun hasCamera(): Boolean = runCatching { cameraSaid() != null }.getOrDefault(false)
-
-    /**
-     * A picture from the printer's camera, or null when it has none that answers. The printer knows the camera's
-     * address as its own web page uses it, which is seldom a whole address: the usual places are tried once
-     * and the one that answers is kept.
-     */
-    open fun snapshot(): ByteArray? {
-        camera?.let { return http.bytes(it) }
-        // looking for it asks several addresses that may each take their time not to answer: not at every picture
-        val now = System.currentTimeMillis()
-        if (cameraSought != 0L && now - cameraSought < 15_000) return null
-        cameraSought = now
-        val said = runCatching { cameraSaid() }.getOrNull() ?: return null
-        val tries = if (said.startsWith("http://") || said.startsWith("https://")) {
-            // an address written for the printer itself ("http://127.0.0.1:8080/…") means the printer, seen from here
-            val own = runCatching { java.net.URL(said) }.getOrNull()?.takeIf { it.host in setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]") }
-            listOf(if (own == null) said else http.hostAddress + (if (own.port > 0) ":${own.port}" else "") + own.file) +
-                (if (own != null) listOf(http.hostAddress + "/webcam" + own.file) else emptyList())
-        } else {
-            val path = if (said.startsWith("/")) said else "/$said"
-            // the web page's own port, those of Creality's K1 pages, and the camera server itself
-            listOf(http.hostAddress + path, http.hostAddress + ":4408" + path, http.hostAddress + ":4409" + path, http.hostAddress + ":8080/?action=snapshot")
-        }
-        // a web page answering in the camera's place (a printer's own page does, for any address) is not a picture
-        for (url in tries) http.bytes(url)?.takeIf { isPicture(it) }?.let { camera = url; return it }
-        return null
-    }
-
-    /**
-     * The camera as moving pictures: every frame goes to [onFrame] until it answers false. The camera servers of
-     * such printers that give single pictures ("action=snapshot") give the same ones as an endless stream. Returns
-     * false when this one doesn't, for the caller to go on with single pictures. Call [snapshot] first: it finds the camera.
-     */
-    open fun stream(onFrame: (ByteArray) -> Boolean): Boolean {
-        val url = camera?.takeIf { it.contains("action=snapshot") }?.replace("action=snapshot", "action=stream") ?: return false
-        return http.stream(url, onFrame)
-    }
+    /** The cameras that look at it, the one to show first at the front. */
+    open fun cameras(): List<Eye> = emptyList()
 
     companion object {
         fun of(cfg: HostConfig): Printer = when (cfg.type) {
@@ -183,6 +167,7 @@ abstract class Printer(protected val cfg: HostConfig) {
             HostType.OctoPrint -> OctoPrint(cfg)
             HostType.PrusaLink -> PrusaLink(cfg)
             HostType.Duet -> Duet(cfg)
+            HostType.Bambu -> Bambu(cfg)
         }
 
         /** For a printer that doesn't say how hot it may get. */

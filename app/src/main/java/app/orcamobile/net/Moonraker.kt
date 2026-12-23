@@ -6,14 +6,39 @@ import org.json.JSONObject
 /** A spool in a printer's filament box: its place (the tool number it prints as, from 0), and what the printer knows of it. */
 data class Spool(val place: Int, val label: String, val material: String, val color: Int?)
 
+/** On a printer with two nozzles: the left or the right one, by the numbers Orca's filaments are shared out with. */
+object Side {
+    const val LEFT = 1
+    const val RIGHT = 2
+    /** A box behind a filament switch, which feeds whichever is asked for. */
+    const val EITHER = 0
+    fun name(side: Int?) = when (side) { LEFT -> "left"; RIGHT -> "right"; else -> "" }
+}
+
+/** What one nozzle holds: the filament from [place] of the box, null when there is none; [other] says it came from somewhere else, a holder beside the printer. [side] is null where there is only the one. */
+data class Held(val side: Int?, val place: Int?, val other: Boolean) {
+    val nozzle: String get() = if (side == null) "the nozzle" else "the ${Side.name(side)} nozzle"
+}
+
+/** A box whose filament can be put in the nozzle and taken out of it from here: what is in each nozzle now. [busy] while the printer is changing it. */
+data class Feeding(val held: List<Held>, val busy: Boolean) {
+    val two: Boolean get() = held.size > 1
+    fun of(side: Int?): Held? = held.firstOrNull { it.side == side } ?: held.singleOrNull()
+    fun holding(place: Int): Held? = held.firstOrNull { it.place == place }
+}
+
 /** The spools a printer holds, as it reports them. [places] counts the box's places, empty ones included. */
-class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>) {
+class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>, private val labels: List<String>? = null, val feeding: Feeding? = null, /** The places it can feed from by itself. */ val fed: IntRange = 0 until places,
+                  /** The nozzle each place feeds (see [Side]), on a printer with two. */ private val sides: List<Int?>? = null) {
+    fun side(place: Int): Int? = sides?.getOrNull(place)
+
     fun at(place: Int): Spool? = spools.firstOrNull { it.place == place }
 
     /** What the printer calls a place: "1A" in a CFS (first box, first spool), a gate or a lane elsewhere. */
-    fun label(place: Int): String = when (kind) {
+    fun label(place: Int): String = labels?.getOrNull(place) ?: when (kind) {
         CFS -> "${place / 4 + 1}${'A' + place % 4}"
         HAPPY_HARE -> "Gate $place"
+        SPOOLMAN -> "The spool in use"
         else -> "Lane ${place + 1}"
     }
 
@@ -21,6 +46,8 @@ class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>) {
         const val CFS = "Creality CFS"
         const val HAPPY_HARE = "Happy Hare"
         const val LANES = "Filament lanes"
+        const val SPOOLMAN = "Spoolman"
+        const val AMS = "Bambu AMS"
     }
 }
 
@@ -138,7 +165,10 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
             .filter { !it.startsWith("_") && !STANDARD.matches(it) }
         val told = if (names.isEmpty()) null else runCatching { result("/printer/objects/query?configfile=settings").getJSONObject("status").getJSONObject("configfile").getJSONObject("settings") }.getOrNull()
         // "G-Code macro" is what Klipper says for one whose author said nothing
-        return names.map { n -> Macro(n, told?.optJSONObject("gcode_macro " + n.lowercase())?.text("description")?.takeIf { !it.equals("G-Code macro", true) }.orEmpty()) }.sortedBy { it.name.lowercase() }
+        return names.map { n ->
+            val own = told?.optJSONObject("gcode_macro " + n.lowercase())
+            Macro(n, own?.text("description")?.takeIf { !it.equals("G-Code macro", true) }.orEmpty(), values = MacroText.values(own?.text("gcode").orEmpty()))
+        }.sortedBy { it.name.lowercase() }
     }
 
     override fun history(): List<PastPrint> {
@@ -155,6 +185,14 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
     override fun cancel() { http.post("/printer/print/cancel") }
 
     private fun run(gcode: String) { http.post("/printer/gcode/script?script=" + http.enc(gcode)) }
+    /** For what may take long: Klipper answers once it is done, and levelling a bed or a macro that heats takes minutes. */
+    private fun runLong(gcode: String) {
+        try { http.post("/printer/gcode/script?script=" + http.enc(gcode), LONG) } catch (e: PrintHostException) {
+            // Moonraker only knows the address of commands once Klipper has spoken to it
+            if (e.code == 404) throw PrintHostException("Klipper isn't running, so there is nothing to take that command.", 503)
+            throw e
+        }
+    }
 
     override fun setNozzle(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=$degrees")
     override fun setBed(degrees: Int) = run("SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=$degrees")
@@ -174,7 +212,54 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
     override fun motorsOff() = run("M84")
     /** Stops everything at once, heaters too. Klipper has to be restarted after it. */
     override fun emergencyStop() { http.post("/printer/emergency_stop") }
-    override fun run(macro: Macro) = run(macro.path)
+    override fun run(macro: Macro, values: Map<String, String>) = runLong(MacroText.command(macro.path, values))
+    /** An emergency stop doesn't wait in line behind the command before it. */
+    override fun send(gcode: String) = if (gcode.trim().equals("M112", true)) emergencyStop() else runLong(gcode.trim())
+
+    override fun console(): List<ConsoleLine> {
+        val a = result("/server/gcode_store?count=300").optJSONArray("gcode_store") ?: return emptyList()
+        val out = ArrayList<ConsoleLine>(); var asked = false
+        for (i in 0 until a.length()) {
+            val o = a.optJSONObject(i) ?: continue
+            val time = o.num("time") ?: 0.0; val sent = o.text("type") == "command"
+            val text = o.text("message").trim()
+            if (sent) asked = text.equals("M105", true)
+            // some printers say how hot they are every second: only told to who asked
+            if (text.isEmpty() || (!sent && !asked && HEAT.containsMatchIn(text))) continue
+            val bad = !sent && text.startsWith("!!")
+            out.add(ConsoleLine(if (sent) text else text.lines().joinToString("\n") { it.removePrefix("//").removePrefix("!!").trim() }.trim(),
+                if (sent) ConsoleLine.Kind.Sent else if (bad) ConsoleLine.Kind.Error else ConsoleLine.Kind.Said, time))
+        }
+        return out
+    }
+
+    override fun commands(): Map<String, String> {
+        val o = result("/printer/gcode/help")
+        return o.keys().asSequence().associateWith { o.text(it).takeIf { t -> !t.equals("G-Code macro", true) }.orEmpty() }
+    }
+
+    // ---------------- Spoolman, which Moonraker speaks to ----------------
+    override fun shelf(): SpoolShelf? = try {
+        result("/server/spoolman/status").let { SpoolShelf(it.optBoolean("spoolman_connected"), it.num("spool_id")?.toInt()) }
+    } catch (e: PrintHostException) { if (e.code == 404) null else throw e }
+
+    override fun keptSpools(): List<KeptSpool> {
+        val said = JSONObject(http.post("/server/spoolman/proxy", JSONObject().put("request_method", "GET").put("path", "/v1/spool").put("use_v2_response", true)))
+        // an older Moonraker hands on Spoolman's answer as it is
+        val a = said.optJSONArray("result") ?: said.optJSONObject("result")?.let { r ->
+            r.optJSONObject("error")?.let { throw PrintHostException("Spoolman says: " + it.text("message").ifEmpty { "error " + it.optInt("status_code") }) }
+            r.optJSONArray("response")
+        } ?: throw PrintHostException("Spoolman's answer isn't understood")
+        return (0 until a.length()).mapNotNull { a.optJSONObject(it) }.filter { !it.optBoolean("archived") }.map { o ->
+            val f = o.optJSONObject("filament") ?: JSONObject()
+            KeptSpool(o.optInt("id"), f.text("name").trim(), f.optJSONObject("vendor")?.text("name").orEmpty().trim(), f.text("material").trim(),
+                colour(f.text("color_hex").ifEmpty { f.text("multi_color_hexes").substringBefore(',') }),
+                o.num("remaining_weight"), o.num("initial_weight") ?: f.num("weight"), o.text("location").trim())
+        }
+    }
+
+    /** Leaving the number out is how "none" is said. */
+    override fun useSpool(id: Int?) { http.post("/server/spoolman/spool_id", JSONObject().apply { if (id != null) put("spool_id", id) }) }
     override fun recover() { http.post("/printer/firmware_restart") }
 
     /** The G-code files on the printer, the newest first. */
@@ -255,12 +340,17 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
         if (boxes == 0) null else FilamentBox(FilamentBox.CFS, boxes * 4, spools)
     }.getOrNull()
 
-    override fun cameraSaid(): String? {
-        val cams = result("/server/webcams/list").optJSONArray("webcams") ?: return null
-        return (0 until cams.length()).map { cams.getJSONObject(it) }.firstOrNull { it.optBoolean("enabled", true) && it.optString("snapshot_url").isNotBlank() }?.optString("snapshot_url")
+    /** Those in use, as they are set up in Mainsail or Fluidd. */
+    override fun cameras(): List<Eye> {
+        val cams = result("/server/webcams/list").optJSONArray("webcams") ?: return emptyList()
+        return (0 until cams.length()).mapNotNull { cams.optJSONObject(it) }.filter { it.optBoolean("enabled", true) }.map {
+            WebEye(http, it.text("name"), it.text("snapshot_url").ifBlank { null }, CameraTurn(it.optBoolean("flip_horizontal"), it.optBoolean("flip_vertical"), it.optInt("rotation")), it.text("service"), it.text("stream_url")) to it
+        }.filter { (_, o) -> o.text("snapshot_url").isNotBlank() || (o.text("stream_url").isNotBlank() && Film.of(o.text("service"), "/") != null) }.map { it.first }
     }
 
     companion object {
+        private const val LONG = 60 * 60 * 1000
+        private val HEAT = Regex("^(ok\\s+)?(B|C|T\\d*):\\s*-?\\d")
         private val STANDARD = Regex("[GMT]\\d+(\\.\\d+)?|PAUSE|RESUME|CANCEL_PRINT", RegexOption.IGNORE_CASE)
         private val LIGHT = Regex("(^|_)(led|light|lights|caselight|case_light|chamber_light)$", RegexOption.IGNORE_CASE)
 

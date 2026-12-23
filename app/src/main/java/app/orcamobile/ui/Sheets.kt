@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -21,6 +23,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -47,16 +50,22 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun Sheets(s: AppState, messages: SnackbarHostState) {
-    if (s.sheet == Sheet.None) return
+    // the shape in hand has a panel of its own, which leaves the model above it within reach (see ShapePanel)
+    if (s.sheet == Sheet.None || s.sheet == Sheet.Shape) return
+    val side = sideways()
+    // with the phone on its side the tools of a model are in the panel beside it (see PlateSideways)
+    if (side && s.sheet == Sheet.Object) return
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
-        onDismissRequest = { if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) s.commitPlate(); s.sheet = Sheet.None; s.processPage = null },
+        onDismissRequest = { if (s.sheet == Sheet.Object) s.commitPlate(); s.sheet = Sheet.None; s.processPage = null },
         sheetState = state,
+        // height is what a phone on its side has least of
+        dragHandle = { SheetHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        // the model stays fully visible while it is being edited, or a shape that belongs to it
-        scrimColor = if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) androidx.compose.ui.graphics.Color.Transparent else BottomSheetDefaults.ScrimColor,
+        // the model stays fully visible while it is being edited
+        scrimColor = if (s.sheet == Sheet.Object) androidx.compose.ui.graphics.Color.Transparent else BottomSheetDefaults.ScrimColor,
     ) {
-        Box {
+        Box(if (side) Modifier.clearOfSides() else Modifier) {
             when (s.sheet) {
                 Sheet.Setup -> PrinterPicker(s)
                 Sheet.Printer -> PresetSheet(s, "printer")
@@ -65,13 +74,15 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
                 Sheet.Connection -> ConnectionSheet(s)
                 Sheet.Object -> ObjectSheet(s)
                 Sheet.ModelSettings -> ModelSettingsSheet(s)
-                Sheet.Shape -> ShapeSheet(s)
                 Sheet.Art -> ArtSheet(s)
                 Sheet.Calibration -> CalibrationSheet(s)
                 Sheet.Projects -> ProjectsSheet(s)
+                Sheet.Backup -> BackupSheet(s)
                 Sheet.About -> AboutSheet(s)
                 Sheet.Sliced -> SlicedSheet(s)
-                Sheet.None -> {}
+                Sheet.Plates -> PlatesSheet(s)
+                Sheet.Presets -> OwnPresetsSheet(s)
+                Sheet.Shape, Sheet.None -> {}
             }
             // what the app has to say while a sheet is open is said on the sheet: the screen's own place for it is behind it
             SnackbarHost(messages, Modifier.align(Alignment.BottomCenter))
@@ -79,8 +90,17 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
     }
 }
 
+/** The handle of a sheet; a slim one where there is little height. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SheetHandle() {
+    if (sideways()) Box(Modifier.padding(vertical = 9.dp).size(32.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.onSurfaceVariant))
+    else BottomSheetDefaults.DragHandle()
+}
+
 @Composable
 fun SheetTitle(title: String, subtitle: String? = null, onBack: (() -> Unit)? = null) {
+    if (typingSideways()) return
     Row(Modifier.fillMaxWidth().padding(start = if (onBack == null) 20.dp else 4.dp, end = 20.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (onBack != null) IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         Column {
@@ -113,6 +133,7 @@ fun PrinterPicker(s: AppState) {
     var mine by remember { mutableStateOf<List<UserPrinter>>(emptyList()) }
     LaunchedEffect(s.presetRev, s.importReport, s.coreReady) { if (s.coreReady) mine = s.userPrinters() }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { s.importPresets(it) }
+    val backup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) s.openBackup(it) }
     Column(Modifier.fillMaxHeight(0.92f)) {
         when {
             vendor == null -> {
@@ -129,7 +150,12 @@ fun PrinterPicker(s: AppState) {
                 LazyColumn(Modifier.weight(1f), state = listState) {
                     // someone who has the printer set up on a computer wants this before the brands; once it has been
                     // used, their printers are what is on top and it goes to the foot of the list
-                    if (mine.isEmpty() && q.isEmpty()) item { ImportPresetsRow { importer.launch(arrayOf("*/*")) }; HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
+                    if (mine.isEmpty() && q.isEmpty()) item {
+                        ImportPresetsRow { importer.launch(arrayOf("*/*")) }
+                        // the first thing on a new phone, for someone who comes from another
+                        if (s.printerPreset.isEmpty()) ListRow("Coming from another phone?", "Bring in a backup made there", Icons.Outlined.SettingsBackupRestore) { backup.launch(arrayOf("*/*")) }
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    }
                     if (own.isNotEmpty()) {
                         item { ListHeader("Yours") }
                         items(own) { p ->
@@ -271,9 +297,10 @@ fun PresetSheet(s: AppState, type: String) {
         }
         val current = s.presetName(type)
         SheetTitle(title, if (type == "filament" && s.slots.size > 1) "Filament ${s.activeSlot + 1} · $current" else current)
-        if (type == "filament") SlotBar(s)
+        val typing = typingSideways()
+        if (type == "filament" && !typing) SlotBar(s)
         val tabs = if (type == "printer") listOf("Settings", "Change") else listOf("Presets", "Settings")
-        TabRow(selectedTabIndex = tab, containerColor = androidx.compose.ui.graphics.Color.Transparent) {
+        if (!typing) TabRow(selectedTabIndex = tab, containerColor = androidx.compose.ui.graphics.Color.Transparent) {
             tabs.forEachIndexed { i, t ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) },
                     selectedContentColor = MaterialTheme.colorScheme.primary, unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -354,13 +381,16 @@ fun PrinterSummary(s: AppState) {
     }
     if (s.printerOwn) {
         var confirmDelete by remember { mutableStateOf(false) }
+        var renaming by remember { mutableStateOf(false) }
         val ctx = LocalContext.current
         val scope = rememberCoroutineScope()
         Row(Modifier.padding(horizontal = 12.dp)) {
-            TextButton(onClick = { scope.launch { sharePreset(ctx, s, "printer", s.printerPreset) } }) { Icon(Icons.Outlined.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Share preset") }
-            TextButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Delete preset") }
+            TextButton(onClick = { scope.launch { sharePreset(ctx, s, "printer", s.printerPreset) } }) { Icon(Icons.Outlined.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Share") }
+            TextButton(onClick = { renaming = true }) { Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Rename") }
+            TextButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Delete") }
         }
         if (confirmDelete) DeletePresetDialog(s, "printer", s.printerPreset) { confirmDelete = false }
+        if (renaming) RenamePresetDialog(s, "printer", s.printerPreset) { renaming = false }
     }
 }
 
@@ -389,15 +419,18 @@ fun BedSizeEditor(s: AppState) {
     }
 }
 
+/** The kinds of build plate Orca knows, each with its name. */
+internal suspend fun bedChoices(s: AppState): List<Pair<String, String>> {
+    val d = s.optionDefs(listOf("curr_bed_type")).optJSONObject("curr_bed_type")
+    val v = d?.optJSONArray("enum_values").strings(); val l = d?.optJSONArray("enum_labels").strings()
+    return v.mapIndexed { i, x -> x to (l.getOrNull(i)?.ifEmpty { null } ?: x) }.filter { it.first != "Default Plate" }
+}
+
 /** Orca stores a bed temperature per plate type; this picks the plate that's on the printer. */
 @Composable
 fun PlatePicker(s: AppState) {
     var choices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    LaunchedEffect(Unit) {
-        val d = s.optionDefs(listOf("curr_bed_type")).optJSONObject("curr_bed_type")
-        val v = d?.optJSONArray("enum_values").strings(); val l = d?.optJSONArray("enum_labels").strings()
-        choices = v.mapIndexed { i, x -> x to (l.getOrNull(i)?.ifEmpty { null } ?: x) }.filter { it.first != "Default Plate" }
-    }
+    LaunchedEffect(Unit) { choices = bedChoices(s) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Build plate", style = MaterialTheme.typography.bodyMedium)
@@ -417,19 +450,21 @@ fun ConnectionSheet(s: AppState) {
     var url by remember { mutableStateOf(s.host.url) }
     var key by remember { mutableStateOf(s.host.apiKey) }
     var pw by remember { mutableStateOf(s.host.password) }
+    var user by remember { mutableStateOf(s.host.user) }
+    var byName by remember { mutableStateOf(s.host.user.isNotBlank()) }
+    // only what the chosen way of signing in uses is kept
+    fun typed() = when {
+        type == HostType.PrusaLink && byName -> HostConfig(type, url, "", pw, user.trim())
+        type == HostType.PrusaLink -> HostConfig(type, url, key)
+        else -> HostConfig(type, url, key, pw)
+    }
+    val signed = type != HostType.PrusaLink || !byName || user.isNotBlank()
     var testing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     val scope = rememberCoroutineScope()
     Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp).verticalScroll(rememberScrollState())) {
         Text("Printer connection", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         Text("Where Orca Mobile sends G-code on your network.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        if (s.isBbl) {
-            Spacer(Modifier.height(12.dp))
-            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-                Text("Bambu Lab printers use their own LAN protocol, which this app doesn't speak yet. You can slice and share the file, or send it to a printer running one of the systems below.",
-                    Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
-            }
-        }
         val ctx = LocalContext.current
         val discovery = remember { PrinterDiscovery(ctx) }
         DisposableEffect(Unit) { discovery.start(); onDispose { discovery.stop() } }
@@ -451,10 +486,27 @@ fun ConnectionSheet(s: AppState) {
         OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(), label = { Text("Address") }, placeholder = { Text(type.hint) }, singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
         Spacer(Modifier.height(8.dp))
-        if (type == HostType.Duet) {
+        if (type == HostType.Bambu) {
+            OutlinedTextField(pw, { pw = it.trim() }, Modifier.fillMaxWidth(), label = { Text("Access code") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
+            Text("On the printer's screen, in its network settings: turn on LAN Only Mode, then Developer Mode. Without the second, newer firmware takes orders only from Bambu's own apps. The address and the access code are shown there too.",
+                Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else if (type == HostType.Duet) {
             OutlinedTextField(pw, { pw = it }, Modifier.fillMaxWidth(), label = { Text("Password (blank = reprap)") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
         } else {
-            OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text(if (type == HostType.Moonraker) "API key (optional)" else "API key") }, singleLine = true)
+            if (type == HostType.PrusaLink) Row(Modifier.selectableGroup().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(!byName, { byName = false; result = null }, label = { Text("API key") })
+                // the name every Prusa printer has, unless it was changed on a Raspberry Pi
+                FilterChip(byName, { byName = true; result = null; if (user.isBlank()) user = "maker" }, label = { Text("Name and password") })
+            }
+            if (type == HostType.PrusaLink && byName) {
+                OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("User name") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(pw, { pw = it }, Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                Text("Both are on the printer's screen, under Settings, Network, PrusaLink.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text(if (type == HostType.Moonraker) "API key (optional)" else "API key") }, singleLine = true)
         }
         Spacer(Modifier.height(16.dp))
         result?.let { (ok, msg) ->
@@ -462,15 +514,15 @@ fun ConnectionSheet(s: AppState) {
             Spacer(Modifier.height(8.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(enabled = url.isNotBlank() && !testing, onClick = {
+            OutlinedButton(enabled = url.isNotBlank() && signed && !testing, onClick = {
                 testing = true; result = null
                 scope.launch {
-                    val r = s.testHost(HostConfig(type, url, key, pw))
+                    val r = s.testHost(typed())
                     result = r.fold({ true to it }, { false to (it.message ?: "Failed") })
                     testing = false
                 }
             }) { if (testing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text("Test") }
-            Button(onClick = { s.saveHost(HostConfig(type, url, key, pw)); s.sheet = Sheet.None }, modifier = Modifier.weight(1f)) { Text("Save") }
+            Button(enabled = signed, onClick = { s.saveHost(typed()); s.sheet = Sheet.None }, modifier = Modifier.weight(1f)) { Text("Save") }
         }
     }
 }

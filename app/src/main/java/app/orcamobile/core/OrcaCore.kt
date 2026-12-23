@@ -45,6 +45,15 @@ object OrcaCore {
     external fun savePreset(requestJson: String): String
     /** Deletes one of the user's presets (with a printer made from scratch, the presets made for it alone) -> {ok, parent, also}. */
     external fun deletePreset(type: String, name: String): String
+    /**
+     * All of the user's presets, whatever printer is chosen: [{type, name, parent, vendor, known, printers:[…], settings, changed}].
+     * known = false: what it is built on isn't there.
+     */
+    external fun ownPresets(): String
+    /** The settings one of the user's presets holds itself -> {ok, settings:{key: value}}. */
+    external fun ownPreset(type: String, name: String): String
+    /** Gives one of the user's presets another name, in the presets that go with it too -> {ok, name, also}. The printer has to be selected again. */
+    external fun renamePreset(type: String, name: String, to: String): String
     /** Copies the file of one of the user's presets to [out], as the desktop imports it. */
     external fun exportPreset(type: String, name: String, out: String): String
     /**
@@ -104,7 +113,8 @@ object OrcaCore {
     /**
      * Cut a model with a plane square to an axis, or to the third row of `frame` (whose first two are the directions of the
      * cut face), part by part: {path | paths[], object?, xf[9], axis | frame[9], pos, out, joints?} ->
-     * {parts:[{side, paths[], from[], cx, cy, cz, sx, sy, sz}], dowel?, dowels?}. With joints ([cutJoints], with their
+     * {parts:[{side, paths[], from[], paint?, cx, cy, cz, sx, sy, sz}], dowel?, dowels?}. `paint` is the file with what was
+     * painted on the model, for the faces of that piece; there is none when nothing painted is on it. With joints ([cutJoints], with their
      * points) the pieces get connectors; `dowel` is the file of a separate one and `dowels` how many it takes.
      */
     external fun cutMesh(requestJson: String): String
@@ -116,9 +126,10 @@ object OrcaCore {
      */
     external fun cutJoints(requestJson: String): String
     /**
-     * Takes a model apart without moving anything: {path | paths[], object?, by: "parts" | "shells", out, most?} ->
-     * {ok, pieces:[{path, from, c:[x, y, z], triangles}]}, each piece a file in the model's own frame, `from` the part it came
-     * out of, `c` its middle there. {ok:false, kind: "whole" | "many"} when there is nothing to take apart, or too much.
+     * Takes a model apart without moving anything: {path | paths[], object?, by: "parts" | "shells", out, most?, together?} ->
+     * {ok, pieces:[{path, from, paint?, c:[x, y, z], triangles}], paint?}, each piece a file in the model's own frame, `from` the part it came
+     * out of, `c` its middle there. `paint` is the paint of each piece, or with `together` (the pieces stay one model) one file for all.
+     * {ok:false, kind: "whole" | "many"} when there is nothing to take apart, or too much.
      */
     external fun splitMesh(requestJson: String): String
     /**
@@ -127,6 +138,11 @@ object OrcaCore {
      * way; w and h say how wide and tall it is in mm with text 10 mm high, or as the drawing's file has it.
      */
     external fun artMesh(requestJson: String): String
+    /**
+     * Bends text or a drawing along the surface of a model: {path | paths, object?, xf, file, m, at (as in a made shape, lying flat),
+     * lift, out, show?, top?, pieces?:[{file, out}] (its colours, bent along with it)} -> {ok, m, at, seat: {m, at}, triangles}, or {ok:false, kind:"long"} when it doesn't go round.
+     */
+    external fun wrapArt(requestJson: String): String
     /**
      * Meshes the solids of a STEP file as the desktop does, one file each: {path, out, most?} -> {ok, parts:[{path, name}],
      * triangles, deflection}. The app works with those files from then on.
@@ -149,6 +165,13 @@ object OrcaCore {
      * [xf] (row-major 3×3). Returns the transform with the new turn applied.
      */
     external fun autoOrient(paths: String, pick: Int, xf: FloatArray): FloatArray?
+
+    /**
+     * What was tapped on one or two models of the assembly view, by Orca's own measuring, and how far apart they are.
+     * Request: {picks:[{key, object, m[9], t[3], at[3], near}…]}, see `measure` in orcacore.cpp. Returns {ok, features:[{type:
+     * point|edge|circle|plane, …}], distance?, middles?, angle?, across?}. No picks: what it keeps ready is let go.
+     */
+    external fun measure(requestJson: String): String
 
     // ---- painting on a model: one at a time, kept loaded in the engine between calls ----
     /**

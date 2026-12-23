@@ -1,5 +1,7 @@
 package app.orcamobile.ui
 
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.border
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +20,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -82,17 +86,41 @@ fun ArtSheet(s: AppState) {
                         }
                     }
                 } else SectionLabel("Its size")
+                val coloured = d.coloured && d.use == ArtUse.Raised
+                if (d.inks.size > 1) {
+                    InkChoice(d.inks, d.leave) { s.artDraft = d.copy(leave = it) }
+                    if (d.use == ArtUse.Raised) AppSwitchRow("In its colours", "Each colour gets a filament of its own. Otherwise it is all one piece.", d.coloured) { s.artDraft = d.copy(coloured = it) }
+                }
+                if (d.use != ArtUse.Alone) AppSwitchRow("Follow the surface", "It bends round the model instead of lying flat: for a cup, a vase or a corner.", d.wrap) { s.artDraft = d.copy(wrap = it) }
                 LabeledSlider("Height", d.height, 2f..60f, "mm", step = 0.5f, format = ::mm) { s.artDraft = d.copy(height = it.coerceIn(1f, 500f)) }
                 LabeledSlider(if (d.use == ArtUse.Alone) "Thick" else if (d.use == ArtUse.Raised) "Raised" else "Deep", d.depth, 0.2f..10f, "mm", step = 0.1f, format = ::mm) { s.artDraft = d.copy(depth = it.coerceIn(0.1f, 100f)) }
-                if (d.svg != null) Hint("Everything filled or outlined in the drawing becomes one shape. Its colours don't count.")
+                if (d.svg != null && !coloured) Hint("Everything filled or outlined in the drawing becomes one shape.")
             }
         }
         // always in sight, however long the sheet is on a small phone
-        Button(onClick = { focus.clearFocus(); s.artDraft?.let { s.makeArt(it) } }, enabled = d.svg != null || d.text.isNotBlank(), modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 16.dp), contentPadding = PaddingValues(vertical = 14.dp)) {
+        Button(onClick = { focus.clearFocus(); s.artDraft?.let { s.makeArt(it) } }, enabled = if (d.svg != null) d.inks.size < 2 || d.leave.size < d.inks.size else d.text.isNotBlank(), modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 16.dp), contentPadding = PaddingValues(vertical = 14.dp)) {
             Text(if (d.edit >= 0) "Change it" else if (d.use == ArtUse.Alone) "Put it on the plate" else "Next: tap where it goes", fontWeight = FontWeight.SemiBold)
         }
     }
 }
+
+/** The colours of a drawing, each to be tapped off and on: a background nobody wants, for one. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun InkChoice(inks: List<Int>, leave: Set<Int>, onLeave: (Set<Int>) -> Unit) {
+    SectionLabel("Its colours")
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        inks.forEachIndexed { i, c ->
+            val on = c !in leave
+            FilterChip(on, { onLeave(if (on) leave + c else leave - c) }, { InkDot(c) }, Modifier.semantics { contentDescription = "Colour ${i + 1}, ${"#%06X".format(c and 0xFFFFFF)}" },
+                leadingIcon = if (on) ({ Icon(Icons.Filled.Check, null, Modifier.size(18.dp)) }) else null)
+        }
+    }
+    Hint(if (leave.isEmpty()) "Tap a colour to leave it out, a background for one." else if (leave.size == inks.size) "At least one colour has to stay." else "What is left out isn't printed. What lay over it stays.")
+}
+
+@Composable
+internal fun InkDot(color: Int) = Box(Modifier.size(22.dp).clip(CircleShape).background(Color(color)).border(1.dp, MaterialTheme.colorScheme.outline, CircleShape))
 
 @Composable
 private fun FontList(s: AppState, chosen: String, onBack: () -> Unit, onPick: (String) -> Unit) {

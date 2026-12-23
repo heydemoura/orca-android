@@ -14,7 +14,7 @@ import java.util.Locale
  * only when the counter it keeps for that part has moved, the way its own web page does it.
  */
 class Duet(cfg: HostConfig) : Printer(cfg) {
-    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.NozzleHeight, Can.Move, Can.Stop, Can.Macros)
+    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.NozzleHeight, Can.Move, Can.Stop, Can.Macros, Can.Console)
     override val afterStop = "The board has to be reset before the printer does anything again."
     private var connected = false
     private var alone = true
@@ -202,7 +202,58 @@ class Duet(cfg: HostConfig) : Printer(cfg) {
     private fun last(line: String) { session { if (alone) http.get("/rr_gcode?gcode=$line", quick = true) else http.post("/machine/code?async=true", line) }; connected = false }
 
     override fun macros(): List<Macro> = list(MACROS) { true }.map { Macro(it.name.removeSuffix(".g"), "", it.name) }.sortedBy { it.name.lowercase() }
-    override fun run(macro: Macro) = gcode("M98 P\"${MACROS + macro.path}\"")
+    /** What a macro takes is only in the macro itself, which is read when it is about to be run. */
+    override val explains = true
+    override fun explained(macro: Macro) = macro.copy(values = DuetMacro.values(read(MACROS + macro.path)))
+    override fun run(macro: Macro, values: Map<String, String>) =
+        gcode("M98 P\"${MACROS + macro.path}\"" + values.filterValues { it.isNotBlank() }.map { (name, given) -> " " + name + DuetMacro.written(given.trim()) }.joinToString(""))
+
+    // ---------------- the camera ----------------
+    /**
+     * The board knows nothing of a camera: its web page keeps one in its own settings, a file on the board. An
+     * address with "[HOSTNAME]" in it means the board.
+     */
+    override fun cameras(): List<Eye> {
+        val o = try { JSONObject(read(PAGE)) } catch (e: PrintHostException) { if (e.code == 404) return emptyList() else throw e }
+        val w = (o.optJSONObject("main") ?: o).optJSONObject("webcam") ?: return emptyList()
+        val url = w.text("url").trim().replace("[HOSTNAME]", java.net.URL(http.hostAddress).host)
+        if (url.isEmpty() || !w.optBoolean("enabled", true)) return emptyList()
+        val flip = w.text("flip").lowercase()
+        return listOf(PageEye(http.whole(url), w.optInt("updateInterval", 5000) > 0, w.optBoolean("embedded"), CameraTurn(flip == "x" || flip == "both", flip == "y" || flip == "both", w.optInt("rotation"))))
+    }
+    /** One address for both: it gives single pictures when the page is set to ask again and again ([single]), else an endless stream. */
+    private inner class PageEye(private val url: String, private val single: Boolean, private val page: Boolean, override val turn: CameraTurn) : Eye("") {
+        override val id get() = "$url $single $page $turn"
+        override fun film(): Film? = if (page) Film(Film.Kind.Page, url) else null
+        override fun snapshot(): ByteArray? {
+            fun one() = http.bytes(url)?.takeIf { isPicture(it) }
+            fun first(): ByteArray? { var got: ByteArray? = null; http.stream(url) { got = it; false }; return got?.takeIf { isPicture(it) } }
+            return if (single) one() ?: first() else first() ?: one()
+        }
+        override fun stream(onFrame: (ByteArray) -> Boolean): Boolean = http.stream(url, onFrame)
+    }
+
+    /** A small text file on the board. */
+    private fun read(path: String): String = session { http.get(if (alone) "/rr_download?name=" + http.enc(path) else "/machine/file/" + http.enc(path), quick = true) }
+
+    // The board keeps no record of its console: this one is the app's own, for as long as the page is open.
+    private val talk = ArrayList<ConsoleLine>()
+    private fun note(text: String, sent: Boolean = false) = synchronized(talk) {
+        for (l in text.lines().map { it.trim() }.filter { it.isNotEmpty() && it != "ok" }) talk.add(ConsoleLine(l,
+            if (sent) ConsoleLine.Kind.Sent else if (l.startsWith("Error", true)) ConsoleLine.Kind.Error else ConsoleLine.Kind.Said, System.currentTimeMillis() / 1000.0))
+        while (talk.size > 300) talk.removeAt(0)
+    }
+    override fun send(gcode: String) {
+        note(gcode, sent = true)
+        val line = gcode.trim()
+        if (line.uppercase() in setOf("M112", "M999")) return last(line)
+        session { if (alone) http.get("/rr_gcode?gcode=" + http.enc(line)) else note(http.post("/machine/code", line)) }
+    }
+    /** A board on its own hands out what it has said since it was last asked. */
+    override fun console(): List<ConsoleLine> {
+        session { if (alone) note(http.get("/rr_reply", quick = true)) }
+        return synchronized(talk) { talk.toList() }
+    }
 
     override fun files(): List<RemoteFile> = list(ROOT, ::isGcode).sortedByDescending { it.modified }
 
@@ -238,6 +289,7 @@ class Duet(cfg: HostConfig) : Printer(cfg) {
     companion object {
         private const val ROOT = "0:/gcodes/"
         private const val MACROS = "0:/macros/"
+        private const val PAGE = "0:/sys/dwc-settings.json"
         private val PARTS = listOf("heat", "move", "job", "fans", "tools", "network", "state")
         private fun short(file: String) = file.removePrefix("0:").removePrefix("/").removePrefix("gcodes/")
         /** The board's clock, without a time zone (a Raspberry Pi adds one, which is left out: both mean the printer's own time). */

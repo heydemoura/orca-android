@@ -1,14 +1,18 @@
 package app.orcamobile.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,6 +21,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -53,14 +58,19 @@ import app.orcamobile.PrintWatch
 import app.orcamobile.Sheet
 import app.orcamobile.SpoolOffer
 import app.orcamobile.SpoolPlan
+import app.orcamobile.net.CameraTurn
 import app.orcamobile.net.Can
+import app.orcamobile.net.Eye
 import app.orcamobile.net.FilamentBox
+import app.orcamobile.net.Film
 import app.orcamobile.net.Heat
 import app.orcamobile.net.JobFile
 import app.orcamobile.net.Printer
 import app.orcamobile.net.PrinterStatus
+import app.orcamobile.net.Side
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -83,7 +93,8 @@ fun PrinterScreen(s: AppState) {
     var answer by remember(moon) { mutableStateOf<Result<PrinterStatus>?>(null) }
     var file by remember(moon) { mutableStateOf<JobFile?>(null) }
     var box by remember(moon) { mutableStateOf<FilamentBox?>(null) }
-    var camera by remember(moon) { mutableStateOf(false) }
+    var eyes by remember(moon) { mutableStateOf(emptyList<Eye>()) }
+    var eyesAsked by remember(moon) { mutableIntStateOf(0) }
     var boxAsked by remember(moon) { mutableIntStateOf(0) }
     // goes up when a command was given, so the page asks again at once instead of at its next turn
     var kick by remember(moon) { mutableIntStateOf(0) }
@@ -95,6 +106,10 @@ fun PrinterScreen(s: AppState) {
     var files by remember { mutableStateOf(false) }
     var macros by remember { mutableStateOf(false) }
     var past by remember { mutableStateOf(false) }
+    var console by remember { mutableStateOf(false) }
+    var shelf by remember(moon) { mutableStateOf<Shelf?>(null) }
+    var shelfAsked by remember(moon) { mutableIntStateOf(0) }
+    var choosing by remember { mutableStateOf(false) }
     val context = LocalContext.current
     // whether the end of a print is told with a notification (see PrintWatch)
     var told by remember { mutableStateOf(PrintWatch.wanted(context)) }
@@ -134,12 +149,25 @@ fun PrinterScreen(s: AppState) {
     LaunchedEffect(watched, told) { if (told && watched.isNotEmpty()) PrintWatch.begin(context.applicationContext, s.host, watched) }
     LaunchedEffect(moon, ready, boxAsked) {
         if (!ready) return@LaunchedEffect
-        box = withContext(Dispatchers.IO) { runCatching { moon.filaments() }.getOrNull() }
+        while (true) {
+            val now = withContext(Dispatchers.IO) { runCatching { moon.filaments() }.getOrNull() }
+            // one that says what is in the nozzle is asked again and again: that changes
+            if (now != null || box?.feeding == null) box = now
+            if (box?.feeding == null) break
+            delay(2500)
+        }
+    }
+    // Spoolman doesn't need the printer to be ready either; what is left on the spool is asked again when a print begins or ends
+    LaunchedEffect(moon, st != null, watched, shelfAsked) {
+        if (st != null) withContext(Dispatchers.IO) { runCatching { Shelf.of(moon) } }.onSuccess { shelf = it }
     }
     // the camera doesn't need the printer to be ready: it is there to look at one that has stopped, too
     val answered = st != null
-    LaunchedEffect(moon, answered) {
-        if (answered) camera = withContext(Dispatchers.IO) { moon.hasCamera() }
+    LaunchedEffect(moon, answered, eyesAsked) {
+        if (answered) withContext(Dispatchers.IO) { runCatching { moon.cameras() } }.onSuccess { new ->
+            // those that are as they were stay the same ones: their picture goes on
+            if (new.map { it.id } != eyes.map { it.id }) eyes = new
+        }
     }
     fun command(word: String, run: () -> Unit) {
         pending = word
@@ -151,7 +179,16 @@ fun PrinterScreen(s: AppState) {
         }
     }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.statusBars)) {
+    /** A macro can take many minutes: the rest of the page stays usable meanwhile, and only its failing is told. */
+    fun letRun(name: String, run: () -> Unit) {
+        s.toast = "$name was sent to the printer"
+        scope.launch {
+            withContext(Dispatchers.IO) { runCatching(run) }.exceptionOrNull()?.let { s.toast = it.message ?: "The printer didn't take that" }
+            kick++
+        }
+    }
+
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.statusBars).clearOfSides()) {
         Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { s.closeDevice() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Column(Modifier.weight(1f)) {
@@ -160,10 +197,7 @@ fun PrinterScreen(s: AppState) {
             }
             IconButton(onClick = { s.sheet = Sheet.Connection }) { Icon(Icons.Outlined.Settings, "Connection settings") }
         }
-        Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).windowInsetsPadding(WindowInsets.navigationBars).padding(top = 4.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+        val job: @Composable () -> Unit = {
             Card {
                 when {
                     answer == null -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -190,20 +224,36 @@ fun PrinterScreen(s: AppState) {
                         told = told, onTell = { on -> tellMe(on) })
                 }
             }
+        }
+        val controls: @Composable () -> Unit = {
             if (st != null && st.ready) {
                 Temperatures(st, Can.Heat in moon.can) { heating = it }
-                if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
+                if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History && it != Can.Console } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
             }
             if (st != null) ListRow("Files on the printer", "Print one again, or make room", Icons.Outlined.Folder) { files = true }
-            if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Terminal) { macros = true }
+            if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Bolt) { macros = true }
+            if (st != null && Can.Console in moon.can) ListRow("Console", "Send G-code, read the answers", Icons.Outlined.Terminal) { console = true }
             if (st != null && Can.History in moon.can) ListRow("Print history", "How past prints ended", Icons.Outlined.History) { past = true }
-            if (camera) CameraCard(moon)
-            box?.let { SpoolsCard(s, it) { boxAsked++ } }
-            val ctx = LocalContext.current
-            ListRow("The printer's own web page", moon.webPage, Icons.AutoMirrored.Outlined.OpenInNew) {
-                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(moon.webPage))) }.onFailure { s.toast = "No app here opens web pages" }
-            }
         }
+        val around: @Composable () -> Unit = {
+            if (eyes.isNotEmpty()) CameraCard(eyes, moon.address) { eyesAsked++ }
+            box?.let { b -> SpoolsCard(s, b, if (st?.ready == true && !st.active && pending == null) ({ place, side -> command("feed") { if (place == null) moon.unloadFilament(side) else moon.loadFilament(place, side) }; boxAsked++ }) else null) { boxAsked++ } }
+            shelf?.let { ShelfCard(s, it, busy = pending != null, alone = box == null, onChoose = { choosing = true }) { shelfAsked++ } }
+        }
+        val page: @Composable () -> Unit = {
+            val ctx = LocalContext.current
+            moon.webPage?.let { page -> ListRow("The printer's own web page", page, Icons.AutoMirrored.Outlined.OpenInNew) {
+                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page))) }.onFailure { s.toast = "No app here opens web pages" }
+            } }
+        }
+        val space = Arrangement.spacedBy(12.dp)
+        val column = Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(top = 4.dp, bottom = 24.dp)
+        // on its side a phone shows the job and the camera at the left, what can be done at the right
+        if (sideways() && st != null) Row(Modifier.weight(1f).padding(horizontal = 16.dp), horizontalArrangement = space) {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).then(column), verticalArrangement = space) { job(); around() }
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).then(column), verticalArrangement = space) { controls(); page() }
+        }
+        else Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).then(column), verticalArrangement = space) { job(); controls(); around(); page() }
     }
     val target = heating
     if (target != null && st != null && st.ready) HeatDialog(target, st, moon, onClose = { heating = null }) { degrees ->
@@ -214,8 +264,13 @@ fun PrinterScreen(s: AppState) {
         files = false
         command("start") { moon.start(f.path); PrintWatch.begin(context.applicationContext, s.host, f.name) }
     }
-    if (macros) MacrosSheet(moon, printing = st?.active == true, onClose = { macros = false }) { m -> macros = false; command("macro") { moon.run(m) } }
+    if (macros) MacrosSheet(moon, printing = st?.active == true, onClose = { macros = false }) { m, values -> macros = false; letRun(m.name) { moon.run(m, values) } }
     if (past) HistorySheet(moon) { past = false }
+    if (console) ConsoleSheet(moon, printing = st?.active == true) { console = false; kick++ }
+    if (choosing) shelf?.let { sh -> ShelfSheet(sh, onClose = { choosing = false }) { id ->
+        choosing = false
+        if (id != sh.state.active) command("spool") { try { moon.useSpool(id) } finally { shelfAsked++ } }
+    } }
     if (confirmCancel) AlertDialog(
         onDismissRequest = { confirmCancel = false },
         icon = { Icon(Icons.Outlined.Cancel, null, tint = MaterialTheme.colorScheme.error) },
@@ -313,7 +368,7 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
                 )
                 if (st.printSeconds >= 60) add("Printing for ${span(st.printSeconds)}")
             }
-            "complete" -> add("Took ${span(st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds)}" + (layers?.let { " · $it layers" } ?: ""))
+            "complete" -> listOfNotNull((st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds).takeIf { it > 0 }?.let { "Took ${span(it)}" }, layers?.let { "$it layers" }).joinToString(" · ").let { if (it.isNotEmpty()) add(it) }
             "ended" -> add("The printer doesn't say whether it was finished or stopped.")
             "cancelled" -> if (st.printSeconds >= 60) add("Stopped after ${span(st.printSeconds)}")
         }
@@ -384,28 +439,72 @@ private fun HeatTile(label: String, heat: Heat, modifier: Modifier, onSet: (() -
 
 /** The camera, live where it can be (else a picture every second and a half), for as long as it is asked for and the page is on screen. */
 @Composable
-private fun CameraCard(moon: Printer) {
+private fun CameraCard(eyes: List<Eye>, printer: String, onAskAgain: () -> Unit) {
     var on by rememberSaveable { mutableStateOf(false) }
-    var frame by remember(moon) { mutableStateOf<ImageBitmap?>(null) }
-    var failed by remember(moon) { mutableStateOf(false) }
-    var live by remember(moon) { mutableStateOf(true) }
+    // the one looked at last on this printer, by its place among those of the same name
+    val kept = LocalContext.current.getSharedPreferences("cameras", Context.MODE_PRIVATE)
+    var chosen by remember(printer) { mutableStateOf(kept.getString(printer, null)) }
+    fun mark(i: Int) = eyes[i].name + "#" + eyes.take(i).count { it.name == eyes[i].name }
+    val at = eyes.indices.firstOrNull { mark(it) == chosen } ?: 0
+    Card {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Videocam, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(if (eyes.size > 1) "Cameras" else "Camera", style = MaterialTheme.typography.titleSmall)
+                if (eyes.size > 1 && !on) Text(eyes.indices.joinToString(" · ") { eyeName(eyes, it) }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            // how they are set up may have been changed since the page was opened
+            Switch(on, { on = it; if (it) onAskAgain() }, Modifier.semantics { contentDescription = "Show the camera" })
+        }
+        if (on) {
+            if (eyes.size > 1) FlowRow(Modifier.padding(top = 4.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (i in eyes.indices) FilterChip(i == at, { chosen = mark(i); kept.edit().putString(printer, mark(i)).apply() }, label = { Text(eyeName(eyes, i), maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            }
+            key(eyes[at]) { Picture(eyes[at], if (eyes.size > 1) eyeName(eyes, at) else "The printer's camera") }
+        }
+    }
+}
+
+private fun eyeName(eyes: List<Eye>, i: Int): String = eyes[i].name.trim().ifEmpty { if (eyes.size == 1) "Camera" else "Camera ${i + 1}" }
+
+/** What [eye] sees, for as long as this is on screen. [called]: what it is for those who can't see it. */
+@Composable
+private fun Picture(eye: Eye, called: String) {
+    var frame by remember(eye) { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember(eye) { mutableStateOf(false) }
+    var live by remember(eye) { mutableStateOf(true) }
+    var lastWide by remember(eye) { mutableFloatStateOf(16f / 9) }
     // pictures that didn't come in a row: after a few, the one on screen is old and is shown as such
-    var missed by remember(moon) { mutableIntStateOf(0) }
+    var missed by remember(eye) { mutableIntStateOf(0) }
     val owner = LocalLifecycleOwner.current
-    if (on) LaunchedEffect(moon) {
+    // video for a browser's engine: null until the printer was asked, and given up for plain pictures when it doesn't come
+    var film by remember(eye) { mutableStateOf<Film?>(null) }
+    var asked by remember(eye) { mutableStateOf(false) }
+    var news by remember(eye) { mutableStateOf<FilmNews?>(null) }
+    var seen by remember { mutableStateOf(true) }
+    LaunchedEffect(owner) {
+        owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { seen = true; try { awaitCancellation() } finally { seen = false } }
+    }
+    LaunchedEffect(eye) {
+        film = withContext(Dispatchers.IO) { runCatching { eye.film() }.getOrNull() }; asked = true
+    }
+    val plain = asked && (film == null || news == FilmNews.Failed)
+    if (plain) LaunchedEffect(eye) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
-                val picture = withContext(Dispatchers.IO) { moon.snapshot()?.let { decodeFrame(it) } }
+                val picture = withContext(Dispatchers.IO) { eye.snapshot()?.let { decodeFrame(it, eye.turn) } }
                 if (picture != null && live) {
                     frame = picture; failed = false; missed = 0
                     // moving pictures for as long as the camera sends them; one that only gives single ones is asked for those from then on
                     val job = coroutineContext[Job]
                     var last = 0L
                     val streamed = withContext(Dispatchers.IO) {
-                        moon.stream { bytes ->
+                        eye.stream { bytes ->
                             val now = System.currentTimeMillis()
                             // more than ten pictures a second only warm the phone
-                            if (now - last >= 100) decodeFrame(bytes)?.let { last = now; frame = it }
+                            if (now - last >= 100) decodeFrame(bytes, eye.turn)?.let { last = now; frame = it }
                             job?.isActive != false
                         }
                     }
@@ -417,38 +516,67 @@ private fun CameraCard(moon: Printer) {
             }
         }
     }
-    Card {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.Videocam, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(10.dp))
-            Text("Camera", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-            Switch(on, { on = it; if (!it) { frame = null; failed = false; missed = 0 } }, Modifier.semantics { contentDescription = "Show the camera" })
+    Column {
+        val picture = frame
+        val old = missed >= 3
+        val now = film
+        if (now != null && news != FilmNews.Failed) {
+            val wide = (news as? FilmNews.Playing)?.wide ?: lastWide
+            if (news is FilmNews.Playing) lastWide = wide
+            if (seen) FilmView(now, eye.turn, Modifier.padding(top = 10.dp).fillMaxWidth().aspectRatio(wide).clip(RoundedCornerShape(12.dp)).semantics { contentDescription = called }) { news = it }
+            if (news !is FilmNews.Playing) Text(if (news == null) "Waiting for the first picture" else "The camera stopped answering. Trying to reach it again.", Modifier.padding(top = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = if (news == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+            return@Column
         }
-        if (on) {
-            val picture = frame
-            val old = missed >= 3
-            if (picture != null) {
-                Image(picture, "The printer's camera", Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).alpha(if (old) 0.45f else 1f), contentScale = ContentScale.FillWidth)
-                if (old) Text("The camera stopped answering. This is the last picture it sent.", Modifier.padding(top = 8.dp),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            else Text(if (failed) "No picture came from the camera." else "Waiting for the first picture", Modifier.padding(top = 8.dp),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (picture != null) {
+            Image(picture, called, Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).alpha(if (old) 0.45f else 1f), contentScale = ContentScale.FillWidth)
+            if (old) Text("The camera stopped answering. This is the last picture it sent.", Modifier.padding(top = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
+        else Text(if (failed) "No picture came from the camera." else "Waiting for the first picture", Modifier.padding(top = 8.dp),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
-/** A camera frame no wider than a phone needs it. */
-private fun decodeFrame(bytes: ByteArray): ImageBitmap? = runCatching {
+/** A camera frame no wider than a phone needs it, turned the way the camera is mounted. */
+private fun decodeFrame(bytes: ByteArray, turn: CameraTurn): ImageBitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     var sample = 1
     while (bounds.outWidth / (sample * 2) >= 960) sample *= 2
-    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+    val b = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return null
+    if (turn.none) return b.asImageBitmap()
+    val m = Matrix().apply { postRotate(turn.degrees.toFloat()); postScale(if (turn.mirrored) -1f else 1f, if (turn.upsideDown) -1f else 1f) }
+    Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true).asImageBitmap()
 }.getOrNull()
 
 @Composable
-private fun SpoolsCard(s: AppState, box: FilamentBox, onAskAgain: () -> Unit) {
+private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?, Int?) -> Unit)?, onAskAgain: () -> Unit) {
+    val feeding = box.feeding
+    val mayFeed = feeding != null && !feeding.busy && onFeed != null
+    // the place that was tapped; -1: what came from the holder
+    var asked by remember { mutableStateOf<Int?>(null) }
+    asked?.let { place ->
+        val held = if (place < 0) feeding?.held?.firstOrNull { it.other } else feeding?.holding(place)
+        val out = held != null
+        val either = !out && feeding?.two == true && box.side(place) == Side.EITHER
+        val into = if (out) held else if (either) null else feeding?.of(box.side(place))
+        val it = if (place < 0) "what is in the nozzle" else "${box.label(place)} · ${box.at(place)?.material.orEmpty()}"
+        AlertDialog(
+            onDismissRequest = { asked = null },
+            title = { Text(if (out) "Unload $it?" else "Load $it?") },
+            text = {
+                Text("The printer does this now: stay near it. ${if (feeding?.two == true && into != null) into.nozzle.replaceFirstChar { it.uppercase() } else "The nozzle"} heats up, " + (if (out) "and the filament is cut and pulled back." else
+                    (into?.place?.let { "${box.label(it)} is cut and pulled back, " } ?: if (into?.other == true) "the filament from the holder has to be pulled out, " else if (either) "what is in it is cut and pulled back, " else "") + "and ${box.label(place)} is fed in.") + " It takes a minute or two." +
+                    if (either) " This box can feed both nozzles: choose one." else "")
+            },
+            confirmButton = {
+                if (either) Row { for (side in listOf(Side.LEFT, Side.RIGHT)) TextButton(enabled = mayFeed, onClick = { asked = null; onFeed?.invoke(place, side) }) { Text(if (side == Side.LEFT) "Left" else "Right") } }
+                else TextButton(enabled = mayFeed, onClick = { asked = null; onFeed?.invoke(if (out) null else place, into?.side) }) { Text(if (out) "Unload" else "Load") }
+            },
+            dismissButton = { TextButton(onClick = { asked = null }) { Text("Cancel") } },
+        )
+    }
     Card {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -465,16 +593,36 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onAskAgain: () -> Unit) {
                 for (place in first until first + 4) {
                     if (place >= box.places) { Spacer(Modifier.weight(1f)); continue }
                     val spool = box.at(place)
-                    Surface(Modifier.weight(1f), shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest) {
+                    val inUse = feeding?.holding(place) != null
+                    val side = box.side(place)
+                    // the holder's place comes after the box's: what is on it is put in by hand
+                    val feeds = mayFeed && spool != null && (inUse || place in box.fed && (feeding?.two != true || side != null))
+                    Surface(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).then(if (feeds) Modifier.clickable(onClickLabel = if (inUse) "Unload it" else "Load it", role = Role.Button) { asked = place } else Modifier),
+                        shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest, border = if (inUse) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null) {
                         Column(Modifier.padding(horizontal = 4.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             SpoolDot(spool?.color, loaded = spool != null, size = 26.dp)
                             Text(box.label(place), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(spool?.material?.ifEmpty { "loaded" } ?: "empty", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (side != null) Text(if (side == Side.EITHER) "both nozzles" else Side.name(side), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
+        }
+        if (feeding != null) Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (feeding.busy) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)) }
+            Text(when {
+                feeding.busy -> "The printer is changing its filament."
+                feeding.two -> feeding.held.joinToString(" ") { h ->
+                    "${Side.name(h.side).replaceFirstChar { it.uppercase() }} nozzle: " + (if (h.place != null) box.label(h.place) else if (h.other) "from the holder" else "empty") + "."
+                } + if (mayFeed && box.spools.isNotEmpty()) " Tap a place to load or unload it." else ""
+                feeding.held[0].place != null -> "${box.label(feeding.held[0].place!!)} is in the nozzle." + if (mayFeed) " Tap it to unload it, or another to load that." else ""
+                feeding.held[0].other -> "The filament in the nozzle came from the holder."
+                else -> "Nothing is in the nozzle." + if (mayFeed && box.spools.isNotEmpty()) " Tap a place to load it." else ""
+            }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            // with two holders the printer isn't told which of them is meant: that is for its own screen
+            if (!feeding.two && feeding.held[0].other && mayFeed) TextButton(onClick = { asked = -1 }) { Text("Unload") }
         }
         if (box.spools.isNotEmpty()) {
             FilledTonalButton(onClick = { s.offerSpools(box) }, enabled = !s.spoolAsking, modifier = Modifier.padding(top = 12.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
@@ -505,10 +653,11 @@ fun SpoolsDialog(s: AppState, offer: SpoolOffer) {
     AlertDialog(
         onDismissRequest = { s.spoolOffer = null },
         icon = { Icon(Icons.Outlined.Sync, null) },
-        title = { Text("Use the printer's filaments?") },
+        title = { Text(if (box.kind == FilamentBox.SPOOLMAN) "Use this spool on the plate?" else "Use the printer's filaments?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("${box.kind}. Each place becomes the plate's filament of the same number, so a model prints from the spool it was given.")
+                if (box.kind == FilamentBox.SPOOLMAN) Text("The spool in use becomes the plate's first filament.")
+                else Text("${box.kind}. Each place becomes the plate's filament of the same number, so a model prints from the spool it was given.")
                 for (p in offer.plan) {
                     if (p.place > top && p.place >= s.slots.size) continue   // nothing there and no slot to speak of
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -520,12 +669,12 @@ fun SpoolsDialog(s: AppState, offer: SpoolOffer) {
                         }
                     }
                 }
-                if (s.slots.size > box.places) Text(
+                if (s.slots.size > box.places) Text(if (box.kind == FilamentBox.SPOOLMAN) "The plate's other filaments stay as they are." else
                     (if (s.slots.size == box.places + 1) "Filament ${s.slots.size} has" else "Filaments ${box.places + 1} to ${s.slots.size} have") + " no place in the printer and stay as they are.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         },
-        confirmButton = { Button(onClick = { s.spoolOffer = null; s.useSpools(offer) }) { Text("Use them") } },
+        confirmButton = { Button(onClick = { s.spoolOffer = null; s.useSpools(offer) }) { Text(if (box.kind == FilamentBox.SPOOLMAN) "Use it" else "Use them") } },
         dismissButton = { TextButton(onClick = { s.spoolOffer = null }) { Text("Cancel") } },
     )
 }

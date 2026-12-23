@@ -4,6 +4,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.Cancel
@@ -15,9 +18,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.orcamobile.net.Macro
+import app.orcamobile.net.MacroText
 import app.orcamobile.net.PastPrint
 import app.orcamobile.net.Printer
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +40,7 @@ private fun <T> AskedSheet(title: String, printer: Printer, ask: () -> List<T>, 
     var list by remember { mutableStateOf<Result<List<T>>?>(null) }
     var again by remember { mutableIntStateOf(0) }
     LaunchedEffect(again) { list = withContext(Dispatchers.IO) { runCatching(ask) } }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+    ModalBottomSheet(onDismissRequest = onClose, dragHandle = { SheetHandle() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxHeight(0.9f)) {
             val all = list?.getOrNull()
             SheetTitle(title, if (all == null) printer.address else count(all.size))
@@ -55,9 +61,18 @@ private fun <T> AskedSheet(title: String, printer: Printer, ask: () -> List<T>, 
 
 /** The macros of the printer's own configuration. One runs only after a second tap: what it does is known to the printer alone. */
 @Composable
-internal fun MacrosSheet(printer: Printer, printing: Boolean, onClose: () -> Unit, onRun: (Macro) -> Unit) {
+internal fun MacrosSheet(printer: Printer, printing: Boolean, onClose: () -> Unit, onRun: (Macro, Map<String, String>) -> Unit) {
     var q by remember { mutableStateOf("") }
     var chosen by remember { mutableStateOf<Macro?>(null) }
+    // what the chosen one takes, where that is asked for one at a time
+    var asking by remember { mutableStateOf(false) }
+    var unread by remember { mutableStateOf(false) }
+    LaunchedEffect(chosen?.path) {
+        val m = chosen; unread = false
+        if (m == null || !printer.explains) return@LaunchedEffect
+        asking = true
+        try { withContext(Dispatchers.IO) { runCatching { printer.explained(m) } }.onSuccess { if (chosen?.path == it.path) chosen = it }.onFailure { unread = true } } finally { asking = false }
+    }
     AskedSheet("Macros", printer, { printer.macros().orEmpty() }, { if (it == 1) "1 macro" else "$it macros" }, "The printer's configuration has no macros to run by hand.", onClose) { all ->
         if (all.size > 8) SearchField(q, { q = it }, "Search macros")
         LazyColumn(Modifier.weight(1f)) {
@@ -73,17 +88,32 @@ internal fun MacrosSheet(printer: Printer, printing: Boolean, onClose: () -> Uni
         }
     }
     chosen?.let { m ->
+        val given = remember(m.path) { mutableStateMapOf<String, String>() }
         AlertDialog(
             onDismissRequest = { chosen = null },
             icon = { Icon(Icons.Filled.PlayArrow, null) },
             title = { Text("Run ${m.name}?") },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     if (m.about.isNotEmpty()) Text(m.about, fontWeight = FontWeight.SemiBold)
-                    Text((if (printing) "A print is under way, and this may spoil it. " else "") + "The printer may heat up or move right away. The macro runs with its own default values.", Modifier.padding(top = if (m.about.isEmpty()) 0.dp else 10.dp))
+                    Text((if (printing) "A print is under way, and this may spoil it. " else "") + "The printer may heat up or move right away." +
+                        (if (m.values.isEmpty()) "" else " What is left empty is up to the macro."), Modifier.padding(top = if (m.about.isEmpty()) 0.dp else 10.dp))
+                    if (asking) Text("Reading which values it takes", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (unread) Text("The macro couldn't be read. If it takes values, it runs without them.", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    for (v in m.values) {
+                        val text = given[v.name].orEmpty(); val bad = !MacroText.takes(text)
+                        OutlinedTextField(text, { given[v.name] = it }, Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text(v.name) }, singleLine = true, isError = bad,
+                            supportingText = { Text(when {
+                                bad -> "The printer can't take # ; * \" or \\ here"
+                                !v.default.isNullOrEmpty() -> "Empty: ${v.default}"
+                                v.reckoned -> "Empty: the macro works it out"
+                                else -> "No default given"
+                            }) },
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, imeAction = ImeAction.Next))
+                    }
                 }
             },
-            confirmButton = { Button(onClick = { chosen = null; onRun(m) }) { Text("Run") } },
+            confirmButton = { Button(onClick = { chosen = null; onRun(m, m.values.associate { it.name to given[it.name].orEmpty() }) }, enabled = !asking && given.values.all { MacroText.takes(it) }) { Text("Run") } },
             dismissButton = { TextButton(onClick = { chosen = null }) { Text("Cancel") } },
         )
     }

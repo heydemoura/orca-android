@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
 /** What a kind of preset is called in a sentence. */
 fun presetKind(type: String) = when (type) { "printer" -> "printer"; "filament" -> "filament"; else -> "process" }
 
-private const val BAD_NAME_CHARS = "<>[]:/\\|?*\""
+internal const val BAD_NAME_CHARS = "<>[]:/\\|?*\""
 
 /** A name for a copy of [preset] that none of the user's presets has yet. A copy of a copy is the next copy, not "Copy - Copy". */
 private fun copyName(preset: String, taken: Collection<String>): String {
@@ -146,7 +146,7 @@ fun SavePresetDialog(s: AppState, type: String, onDone: () -> Unit) {
 
 /** Asks before a preset of the user's is deleted, saying what on the plate goes back to which preset. */
 @Composable
-fun DeletePresetDialog(s: AppState, type: String, name: String, onDone: () -> Unit) {
+fun DeletePresetDialog(s: AppState, type: String, name: String, scratch: Boolean = false, onDone: () -> Unit) {
     val users = when (type) {
         "filament" -> s.slots.withIndex().filter { it.value.preset == name }.map { "Filament ${it.index + 1}" }
         "print" -> if (s.processPreset == name) listOf("This plate") else emptyList()
@@ -157,6 +157,7 @@ fun DeletePresetDialog(s: AppState, type: String, name: String, onDone: () -> Un
         title = { Text("Delete $name?") },
         text = {
             Text("The preset is removed from this phone. " + when {
+                users.isEmpty() && type == "printer" && scratch -> "The filaments and processes made for it alone go with it. Nothing on the plate uses it."
                 users.isEmpty() -> "Nothing on the plate uses it."
                 type == "printer" && s.printerParent.isEmpty() -> "The filaments and processes made for it alone go with it. It is the printer in use: another one has to be chosen afterwards."
                 type == "printer" -> "It is the printer in use: the plate goes back to ${s.printerParent}."
@@ -169,11 +170,12 @@ fun DeletePresetDialog(s: AppState, type: String, name: String, onDone: () -> Un
     )
 }
 
-/** One preset in a list. Those of the user's own carry a menu to share or delete them. */
+/** One preset in a list. Those of the user's own carry a menu to share, rename or delete them. */
 @Composable
 fun PresetRow(s: AppState, type: String, name: String, icon: ImageVector, own: Boolean, selected: Boolean, onClick: () -> Unit) {
     var menu by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var renaming by remember { mutableStateOf(false) }
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     ListItem(
@@ -186,6 +188,7 @@ fun PresetRow(s: AppState, type: String, name: String, icon: ImageVector, own: B
                     IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More for $name") }
                     DropdownMenu(menu, onDismissRequest = { menu = false }) {
                         DropdownMenuItem(text = { Text("Share") }, leadingIcon = { Icon(Icons.Outlined.Share, null) }, onClick = { menu = false; scope.launch { sharePreset(ctx, s, type, name) } })
+                        DropdownMenuItem(text = { Text("Rename") }, leadingIcon = { Icon(Icons.Outlined.Edit, null) }, onClick = { menu = false; renaming = true })
                         DropdownMenuItem(text = { Text("Delete") }, leadingIcon = { Icon(Icons.Outlined.Delete, null) }, onClick = { menu = false; confirmDelete = true })
                     }
                 }
@@ -195,6 +198,7 @@ fun PresetRow(s: AppState, type: String, name: String, icon: ImageVector, own: B
         modifier = Modifier.clickable(onClick = onClick),
     )
     if (confirmDelete) DeletePresetDialog(s, type, name) { confirmDelete = false }
+    if (renaming) RenamePresetDialog(s, type, name) { renaming = false }
 }
 
 @Composable

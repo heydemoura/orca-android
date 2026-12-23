@@ -12,9 +12,34 @@ import java.io.File
 data class ProjectInfo(
     val id: String, val name: String, val created: Long, val modified: Long,
     val models: Int, val printer: String, val filaments: Int, val files: Set<String>, val plates: Int = 1,
+    /** The folder it is kept in, as a path (see [Folders]); blank: none. A folder is there as long as a project is in it, or in a folder in it. */
+    val folder: String = "",
 ) {
     /** "2 models", "5 models on 2 plates": for the lists. */
     val modelsText: String get() = ProjectStore.modelsText(models, plates)
+}
+
+/** Where projects are kept: "Kitchen/Hooks" is the folder Hooks in the folder Kitchen. A slash in a name itself is written "∕". */
+object Folders {
+    /** How deep they go: more isn't found again on a phone. */
+    const val DEEPEST = 6
+
+    fun name(path: String) = path.substringAfterLast('/')
+    fun parent(path: String) = path.substringBeforeLast('/', "")
+    fun join(parent: String, name: String) = if (parent.isEmpty()) name else if (name.isEmpty()) parent else "$parent/$name"
+    fun depth(path: String) = if (path.isEmpty()) 0 else path.count { it == '/' } + 1
+    /** Whether [path] is [folder] or in it, however deep. */
+    fun within(path: String, folder: String) = folder.isEmpty() || path == folder || path.startsWith("$folder/")
+    /** One name as it was typed. */
+    fun typed(name: String) = name.replace('/', '∕').trim().take(60).trim()
+    fun clean(path: String) = path.split('/').map { it.trim().take(60).trim() }.filter { it.isNotEmpty() }.take(DEEPEST).joinToString("/")
+    fun label(path: String) = path.replace("/", " › ")
+    /** Every folder that [paths] are in, those that only hold folders too; each is followed by what is in it. */
+    fun all(paths: Collection<String>): List<String> =
+        paths.flatMapTo(HashSet()) { p -> generateSequence(p) { parent(it) }.takeWhile { it.isNotEmpty() }.toList() }
+            .sortedBy { p -> p.split('/').joinToString("\u0001") { it.lowercase() + "\u0002" + it } }
+    /** Where a project's file says it is. Before 0.43 folders weren't in one another, and a slash was only a slash. */
+    fun saved(o: JSONObject): String = o.optString("folder").let { if (o.optInt("v", 1) < 2) typed(it) else clean(it) }
 }
 
 /**
@@ -35,7 +60,7 @@ class ProjectStore(private val dir: File) {
 
     private fun info(o: JSONObject) = ProjectInfo(
         o.getString("id"), o.getString("name"), o.optLong("created"), o.optLong("modified"), o.optInt("models"), o.optString("printer"),
-        o.optInt("filaments", 1), o.optJSONArray("files").strings().toSet(), o.optInt("plates", 1).coerceAtLeast(1))
+        o.optInt("filaments", 1), o.optJSONArray("files").strings().toSet(), o.optInt("plates", 1).coerceAtLeast(1), Folders.saved(o))
 
     /** What a project holds, by [KEYS]; null when it is gone or can't be read. */
     fun state(id: String): Map<String, String>? = runCatching {
@@ -45,11 +70,8 @@ class ProjectStore(private val dir: File) {
 
     /** Written beside the file it replaces and then put in its place, so a project is never left half written. */
     fun write(p: ProjectInfo, state: Map<String, String>) {
-        val o = JSONObject().put("v", 1).put("id", p.id).put("name", p.name).put("created", p.created).put("modified", p.modified)
-            .put("models", p.models).put("plates", p.plates).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
-            .put("state", JSONObject().apply { for (k in KEYS) state[k]?.let { put(k, it) } })
         val tmp = File(dir, "${p.id}.json.tmp")
-        tmp.writeText(o.toString())
+        tmp.writeText(text(p, state))
         if (!tmp.renameTo(file(p.id))) { tmp.copyTo(file(p.id), overwrite = true); tmp.delete() }
     }
 
@@ -67,6 +89,11 @@ class ProjectStore(private val dir: File) {
     fun delete(id: String) { file(id).delete(); picture(id).delete() }
 
     companion object {
+        /** A project as its file has it, on the phone and in a backup. */
+        fun text(p: ProjectInfo, state: Map<String, String>): String = JSONObject().put("v", 2).put("id", p.id).put("name", p.name).put("created", p.created).put("modified", p.modified)
+            .put("models", p.models).put("plates", p.plates).put("folder", p.folder).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
+            .put("state", JSONObject().apply { for (k in KEYS) state[k]?.let { put(k, it) } }).toString()
+
         /**
          * What makes a plate, as the app keeps it between runs: the printer and its edits, the process and its edits,
          * the plate type, the filaments with their colours and edits, the purge volumes typed in, the models and
@@ -85,7 +112,9 @@ class ProjectStore(private val dir: File) {
                 val paths = o.optJSONArray("paths").strings().ifEmpty { listOfNotNull(o.optString("path").takeIf { it.isNotEmpty() }) }
                 for (p in paths) out.add(File(p).name)
                 // the text and drawings on it have files of their own
-                o.optJSONArray("shapes")?.let { sh -> for (k in 0 until sh.length()) sh.optJSONObject(k)?.optString("file")?.takeIf { it.isNotEmpty() }?.let { out.add(File(it).name) } }
+                o.optJSONArray("shapes")?.let { sh -> for (k in 0 until sh.length()) sh.optJSONObject(k)?.let { one ->
+                    (listOf(one.optString("file")) + one.optJSONObject("skin")?.optJSONArray("paths").strings() + listOf(one, one.optJSONObject("skin")).flatMap { h -> h?.optJSONArray("inks").let { a -> (0 until (a?.length() ?: 0)).map { a!!.optJSONObject(it)?.optString("file").orEmpty() } } }).forEach { if (it.isNotEmpty()) out.add(File(it).name) }
+                } }
             }
             return out
         }
@@ -94,6 +123,23 @@ class ProjectStore(private val dir: File) {
         fun parkedPlates(plates: String?): List<String> {
             val list = runCatching { JSONObject(plates ?: return emptyList()).optJSONArray("list") }.getOrNull() ?: return emptyList()
             return (0 until list.length()).mapNotNull { i -> list.optJSONObject(i)?.optJSONArray("objects")?.toString() }
+        }
+
+        /** A saved state in which a preset of the user's bears its new name; null when it doesn't name that preset. */
+        fun renamedPreset(state: Map<String, String>, type: String, from: String, to: String): Map<String, String>? {
+            val out = HashMap(state)
+            when (type) {
+                "printer" -> if (state["printer"] == from) out["printer"] = to
+                "filament" -> {
+                    if (state["filament"] == from) out["filament"] = to
+                    val a = runCatching { JSONArray(state["slots"] ?: "[]") }.getOrNull()
+                    var found = false
+                    if (a != null) for (i in 0 until a.length()) a.optJSONObject(i)?.let { if (it.optString("preset") == from) { it.put("preset", to); found = true } }
+                    if (found) out["slots"] = a.toString()
+                }
+                else -> if (state["process"] == from) out["process"] = to
+            }
+            return out.takeIf { it != state }
         }
 
         /** How many plates a saved state has. */

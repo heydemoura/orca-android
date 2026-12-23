@@ -22,10 +22,12 @@
 
 #include <boost/algorithm/string/case_conv.hpp>
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/log/core.hpp>
 #include <boost/nowide/convert.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/log/expressions.hpp>
 #include <boost/log/trivial.hpp>
 #include <nlohmann/json.hpp>
@@ -61,6 +63,7 @@
 #include "libslic3r/Triangulation.hpp"
 #include "libslic3r/Emboss.hpp"
 #include "libslic3r/NSVGUtils.hpp"
+#include "libslic3r/Measure.hpp"
 
 using json = nlohmann::json;
 using namespace Slic3r;
@@ -218,7 +221,9 @@ json bed_of(const DynamicPrintConfig& cfg)
         for (const Vec2d& pt : area->values) bb.merge(pt);
     double h = cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.;
     if (!bb.defined) bb = BoundingBoxf(Vec2d(0, 0), Vec2d(220, 220));
-    return json{{"w", bb.size().x()}, {"d", bb.size().y()}, {"h", h}, {"x0", bb.min.x()}, {"y0", bb.min.y()}};
+    return json{{"w", bb.size().x()}, {"d", bb.size().y()}, {"h", h}, {"x0", bb.min.x()}, {"y0", bb.min.y()},
+                // a belt that carries the print away takes one longer than itself (PartPlate::belt_open_y)
+                {"endless", cfg.has("belt_printer") && cfg.opt_bool("belt_printer") && cfg.has("belt_printer_infinite_y") && cfg.opt_bool("belt_printer_infinite_y")}};
 }
 
 PresetCollection& collection(const std::string& type)
@@ -545,12 +550,21 @@ std::vector<std::string> split_lines(const std::string& s)
 
 // What a project file says about its plates: their names in order, and for each of the file's
 // objects the plate it stands on (-1 when the file doesn't say). Empty for a file without plates.
+// `own` is what each plate prints with in place of the project's settings, and `locked` whether its
+// layout is to be left alone.
 struct FilePlates {
     std::vector<std::string> names;
+    std::vector<json>        own;
+    std::vector<bool>        locked;
     std::vector<int>         of;
 };
 
 // Files already read during one request: a plate often holds several objects out of one file.
+// The settings a plate can have of its own, as the desktop's plate settings have them and the app offers.
+const char* const PLATE_KEYS[] = {"curr_bed_type", "print_sequence", "spiral_mode",
+                                  "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums",
+                                  "filament_map_mode", "filament_map"};
+
 struct FileCache {
     std::map<std::string, std::unique_ptr<Model>> models;
     std::map<std::string, FilePlates>             plates;
@@ -570,6 +584,11 @@ const Model& read_file(const std::string& path, FileCache& cache)
         std::map<size_t, int> plate_of_id;
         for (size_t k = 0; k < plates.size(); ++k) {
             info.names.push_back(plates[k]->plate_name);
+            json own = json::object();
+            for (const char* key : PLATE_KEYS)
+                if (plates[k]->config.has(key)) own[key] = plates[k]->config.opt_serialize(key);
+            info.own.push_back(own);
+            info.locked.push_back(plates[k]->locked);
             for (const auto& entry : plates[k]->obj_inst_map)
                 if (entry.second.second > 0) plate_of_id.emplace((size_t)entry.second.second, (int)k);
         }
@@ -700,6 +719,14 @@ struct FileFacts {
     Vec3d origin = Vec3d::Zero();   // where its centre sits in the file's own coordinates
     int   plate = -1;               // which of the file's plates it stands on, -1 = the file doesn't say
     std::vector<double> layers;   // layer heights drawn by hand: z, height, going up
+    // of each volume that isn't a printed part, in the order they have in the model: how the file turned and sized
+    // it (its linear part), and which of the model's objects it is in
+    std::vector<std::pair<Matrix3d, size_t>> extras;
+    std::vector<size_t> file_of;   // which of the model's files each of those objects is from
+    // how it stands in the assembly view, from the frame of the model's mesh; only what the file says of a single object
+    bool        assembled = false;
+    Transform3d stance = Transform3d::Identity();
+    bool        stance_as_placed = false;   // the same as it stands on its plate: nobody has put it together
 };
 
 // ---------------------------------------------------------------- settings of a model's own
@@ -783,7 +810,71 @@ const char* extra_kind(const ModelVolume& v)
     if (v.is_negative_volume())  return "negative";
     if (v.is_support_blocker())  return "blocker";
     if (v.is_support_enforcer()) return "enforcer";
-    return "seam";   // one of the shapes that say where the seam goes
+    // the shapes that say where the seam goes
+    switch (v.type()) {
+    case ModelVolumeType::PRECISE_SEAM_LEFT:     return "seam_left";
+    case ModelVolumeType::PRECISE_SEAM_RIGHT:    return "seam_right";
+    case ModelVolumeType::PRECISE_SEAM_ENFORCED: return "seam_in";
+    case ModelVolumeType::PRECISE_SEAM_BLOCKED:  return "seam_out";
+    case ModelVolumeType::PRECISE_SEAM_NEUTRAL:  return "seam_plain";
+    default:                                     return "seam";
+    }
+}
+
+// The other way round: what the app calls a shape, as Orca's kind of volume.
+ModelVolumeType volume_type(const std::string& kind)
+{
+    static const std::map<std::string, ModelVolumeType> types{
+        {"part", ModelVolumeType::MODEL_PART}, {"negative", ModelVolumeType::NEGATIVE_VOLUME},
+        {"blocker", ModelVolumeType::SUPPORT_BLOCKER}, {"enforcer", ModelVolumeType::SUPPORT_ENFORCER},
+        {"seam", ModelVolumeType::PRECISE_SEAM_CENTER}, {"seam_left", ModelVolumeType::PRECISE_SEAM_LEFT},
+        {"seam_right", ModelVolumeType::PRECISE_SEAM_RIGHT}, {"seam_in", ModelVolumeType::PRECISE_SEAM_ENFORCED},
+        {"seam_out", ModelVolumeType::PRECISE_SEAM_BLOCKED}, {"seam_plain", ModelVolumeType::PRECISE_SEAM_NEUTRAL}};
+    const auto it = types.find(kind);
+    return it == types.end() ? ModelVolumeType::PARAMETER_MODIFIER : it->second;
+}
+
+// The body between a floor and a ceiling that have as many corners each, listed counter-clockwise as seen from
+// above; a ceiling corner may sit on another one or on its floor corner, where the sides then close to an edge or a point.
+TriangleMesh made_prism(const std::vector<Vec2f>& floor, const std::vector<Vec3f>& ceiling)
+{
+    indexed_triangle_set its;
+    const int n = int(floor.size());
+    std::map<std::array<float, 3>, int> at;
+    auto put = [&](const Vec3f& p) { return at.try_emplace({p.x(), p.y(), p.z()}, int(at.size())).first->second; };
+    std::vector<int> lo, hi;
+    for (const Vec2f& p : floor)   lo.push_back(put(Vec3f(p.x(), p.y(), -0.5f)));
+    for (const Vec3f& p : ceiling) hi.push_back(put(p));
+    its.vertices.resize(at.size());
+    for (const auto& [p, i] : at) its.vertices[i] = Vec3f(p[0], p[1], p[2]);
+    auto face = [&](int a, int b, int c) { if (a != b && b != c && a != c) its.indices.emplace_back(a, b, c); };
+    for (int i = 1; i + 1 < n; ++i) { face(lo[0], lo[i + 1], lo[i]); face(hi[0], hi[i], hi[i + 1]); }
+    for (int i = 0; i < n; ++i) { const int j = (i + 1) % n; face(lo[i], lo[j], hi[j]); face(lo[i], hi[j], hi[i]); }
+    return TriangleMesh(std::move(its));
+}
+
+// The form of a shape made in the app, one unit across and centred on its middle. The app draws the same forms
+// (MadeShape in Mesh.kt): keep the two in step.
+TriangleMesh made_form(const std::string& form)
+{
+    TriangleMesh mesh;
+    if (form == "cylinder")    { mesh = make_cylinder(0.5, 1., 2. * PI / 120.); mesh.translate(0.f, 0.f, -0.5f); return mesh; }
+    if (form == "cone")        { mesh = make_cone(0.5, 1., 2. * PI / 120.);     mesh.translate(0.f, 0.f, -0.5f); return mesh; }
+    if (form == "sphere")        return make_sphere(0.5, 2. * PI / 72.);
+    if (form == "hexagon") {   // one unit across its flats, which look along X
+        std::vector<Vec2f> lo; std::vector<Vec3f> hi;
+        for (int i = 0; i < 6; ++i) {
+            const double a = PI / 6. + i * PI / 3., r = 0.5 / std::cos(PI / 6.);
+            lo.emplace_back(float(r * std::cos(a)), float(r * std::sin(a)));
+            hi.emplace_back(lo.back().x(), lo.back().y(), 0.5f);
+        }
+        return made_prism(lo, hi);
+    }
+    if (form == "wedge")         // full height along its left side, nothing along its right
+        return made_prism({{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.5f, 0.5f}, {-0.5f, 0.5f}},
+                          {{-0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, -0.5f}, {-0.5f, 0.5f, 0.5f}});
+    mesh = make_cube(1., 1., 1.); mesh.translate(-0.5f, -0.5f, -0.5f);
+    return mesh;
 }
 
 // One ModelObject in `model` from objects read from files, centred on the origin. Every volume of
@@ -800,8 +891,9 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
 {
     ModelObject* mo = model.add_object();
     bool printable = false;
-    size_t extra = 0;
+    size_t extra = 0, object = 0;
     for (const ModelObject* src : sources) {
+        const size_t from = object++;
         if (mo->name.empty()) mo->name = src->name;
         int object_filament = 0;
         if (const ConfigOption* e = src->config.option("extruder")) object_filament = e->getInt();
@@ -824,6 +916,7 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
                 }
             }
             const Transform3d t = it * v->get_matrix();
+            if (facts && !v->is_model_part()) facts->extras.emplace_back(t.linear(), from);
             const bool mirrored = t.linear().determinant() < 0;
             TriangleMesh m = v->mesh();
             m.transform(t, mirrored);
@@ -855,7 +948,19 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
     }
     if (mo->name.empty()) mo->name = fallback_name;
     mo->add_instance();
-    if (facts) facts->origin = mo->raw_mesh_bounding_box().center();
+    if (facts) {
+        facts->origin = mo->raw_mesh_bounding_box().center();
+        ModelInstance* first = sources.size() == 1 && !sources[0]->instances.empty() ? sources[0]->instances.front() : nullptr;
+        if (first && first->is_assemble_initialized()) {
+            const Transform3d it = first->get_matrix(), as = first->get_assemble_transformation().get_matrix();
+            const Transform3d t = as * it.inverse();
+            if (t.matrix().allFinite() && std::abs(t.linear().determinant()) > 1e-9) {
+                facts->assembled = true;
+                facts->stance_as_placed = (as.matrix() - it.matrix()).cwiseAbs().maxCoeff() < 1e-3;
+                facts->stance = t * Eigen::Translation3d(facts->origin);
+            }
+        }
+    }
     mo->center_around_origin(false);
     return mo;
 }
@@ -872,7 +977,10 @@ ModelObject* load_merged(Model& model, const std::vector<std::string>& files, in
     for (size_t f = 0; f < paths.size(); ++f) {
         int index = 0;
         for (const ModelObject* src : read_file(paths[f], cache).objects)
-            if (f > 0 || pick < 0 || index++ == pick) sources.push_back(src);
+            if (f > 0 || pick < 0 || index++ == pick) {
+                sources.push_back(src);
+                if (facts) facts->file_of.push_back(f);
+            }
     }
     if (sources.empty()) throw Slic3r::RuntimeError("No objects in " + (paths.empty() ? std::string("the file") : paths.front()));
     if (facts && pick >= 0) {
@@ -910,15 +1018,42 @@ std::vector<std::string> file_colours(const std::string& path)
 }
 
 // A shape made in the app, as one more volume of `mo`:
-// {kind, form, m[9], at[3], use, name?, config?:{}, file?}. `form` is a "box", a "cylinder" standing on its
-// own Z or a "sphere", one unit across and centred on its middle; `m` (row-major 3×3) takes that
+// {kind, form, m[9], at[3], use, name?, config?:{}, file?}. `form` is a "box", a "cylinder", a "cone" or
+// a "hexagon" standing on its own Z, a "wedge" or a "sphere" (see made_form), one unit across and centred on its middle; `m` (row-major 3×3) takes that
 // into the frame of the model's mesh (the one merge_objects leaves the model in) and `at` is where
 // its middle goes there. So it turns and resizes with the model, like a volume of the model's file.
 // `kind` says what it is to the model in the words of extra_kind: a "modifier" (with `config`, its
-// settings), a "negative" part, a support "blocker" or "enforcer". The form "art" is the mesh in `file`
-// (see artMesh), and the kind "part" is printed like a part of the model, with `config` as its settings.
-void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
+// settings), a "negative" part, a support "blocker" or "enforcer", or one of the seam shapes. The forms "art" (see
+// artMesh) and "mesh" (brought in from a file) are the mesh in `file`, and the kind "part" is printed like a part of the model, with `config` as its settings.
+// A raised drawing in its colours has `inks`:[{file, config?:{}}…], a solid of each colour in the frame of `file` and what
+// it prints with on top of `config`: each becomes a volume of its own.
+void add_made_shape(ModelObject& mo, const json& given, size_t filaments)
 {
+    json sh = given;
+    if (sh.is_object() && sh.value("kind", std::string()) == "part" && sh.contains("inks") && sh["inks"].is_array() && !sh["inks"].empty()) {
+        const json inks = sh["inks"];
+        sh.erase("inks");
+        // one that follows the surface has each colour bent as well, all in the frame of the bent whole
+        json bent = json::array();
+        if (sh.contains("skin") && sh["skin"].is_object() && sh["skin"].contains("inks") && sh["skin"]["inks"].is_array()) bent = sh["skin"]["inks"];
+        if (bent.size() == inks.size()) { sh["m"] = sh["skin"]["m"]; sh["at"] = sh["skin"]["at"]; }
+        sh.erase("skin");
+        size_t n = 0;
+        for (const json& ink : inks) {
+            json one = sh;
+            one["file"] = (bent.size() == inks.size() ? bent[n] : ink).at("file");
+            one["name"] = sh.value("name", std::string()) + " " + std::to_string(++n);
+            if (!one.contains("config") || !one["config"].is_object()) one["config"] = json::object();
+            if (ink.contains("config")) one["config"].update(ink["config"]);
+            add_made_shape(mo, one, filaments);
+        }
+        return;
+    }
+    // text that follows the surface (see wrapArt): its bent mesh instead of the flat one
+    if (sh.is_object() && sh.contains("skin") && sh["skin"].is_object()) {
+        sh["m"] = sh["skin"]["m"]; sh["at"] = sh["skin"]["at"];
+        if (sh["skin"].contains("paths") && !sh["skin"]["paths"].empty()) sh["file"] = sh["skin"]["paths"][0];
+    }
     if (!sh.is_object() || !sh.value("use", true)) return;
     if (!sh.contains("m") || !sh["m"].is_array() || sh["m"].size() != 9 || !sh.contains("at") || !sh["at"].is_array() || sh["at"].size() != 3) return;
     Transform3d t = Transform3d::Identity();
@@ -935,24 +1070,37 @@ void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
     if (!t.matrix().allFinite() || !(std::abs(det) > 1e-9)) return;
     const std::string form = sh.value("form", std::string("box")), kind = sh.value("kind", std::string("modifier"));
     TriangleMesh mesh;
-    if (form == "cylinder")    { mesh = make_cylinder(0.5, 1., 2. * PI / 120.); mesh.translate(0.f, 0.f, -0.5f); }
-    else if (form == "sphere")   mesh = make_sphere(0.5, 2. * PI / 72.);
-    else if (form == "art") {
+    if (form == "art" || form == "mesh") {
         const std::string file = sh.value("file", std::string());
         if (!mesh.ReadSTLFile(file.c_str()) || mesh.empty()) throw Slic3r::RuntimeError("Couldn't read " + sh.value("name", std::string("a text or drawing")));
     }
-    else                       { mesh = make_cube(1., 1., 1.); mesh.translate(-0.5f, -0.5f, -0.5f); }
-    mesh.transform(t, det < 0.);
-    const ModelVolumeType type = kind == "part" ? ModelVolumeType::MODEL_PART : kind == "negative" ? ModelVolumeType::NEGATIVE_VOLUME : kind == "blocker" ? ModelVolumeType::SUPPORT_BLOCKER
-                               : kind == "enforcer" ? ModelVolumeType::SUPPORT_ENFORCER : ModelVolumeType::PARAMETER_MODIFIER;
-    ModelVolume* v = mo.add_volume(std::move(mesh), type);
+    else mesh = made_form(form);
+    // Its size goes into the mesh and its turn into the volume, as the desktop keeps a volume: opened from a 3MF it
+    // still has axes of its own. One that is askew (its model was stretched after it was turned) is put down as it is.
+    Matrix3d turn = t.linear();
+    Vec3d size = turn.colwise().norm().transpose();
+    if (det < 0.) size.x() = -size.x();
+    for (int c = 0; c < 3; ++c) turn.col(c) /= size(c);
+    const bool square = (turn.transpose() * turn).isApprox(Matrix3d::Identity(), 1e-5);
+    if (square) {
+        Transform3d scale = Transform3d::Identity();
+        scale.linear() = size.asDiagonal();
+        mesh.transform(scale, det < 0.);
+    } else mesh.transform(t, det < 0.);
+    ModelVolume* v = mo.add_volume(std::move(mesh), volume_type(kind));
+    if (square) {   // add_volume puts the mesh about its middle and keeps where that was
+        Transform3d put = Transform3d::Identity();
+        put.linear() = turn;
+        put.translation() = t.translation() + turn * v->get_offset();
+        v->set_transformation(Geometry::Transformation(put));
+    }
     v->name = sh.value("name", std::string());
     if ((v->is_modifier() || v->is_model_part()) && sh.contains("config")) set_own_settings(v->config, sh["config"], ssModifier, filaments);
 }
 
 // One plate object from its request entry:
 // {path | paths[], object?, name, x, y, xf[9], filament, parts?:[slot…], paint?:[slot…],
-//  config?:{}, partConfig?:[{}…], extras?:[{use, config?:{}}…], shapes?:[{…}…], ranges?:[{from, to, config?:{}}…]}.
+//  stance?:{m[9], t[3]} (where it goes in the assembly view, from the frame of its mesh), config?:{}, partConfig?:[{}…], extras?:[{use, config?:{}}…], shapes?:[{…}…], ranges?:[{from, to, config?:{}}…]}.
 // `object` picks one model out of a file that holds several (see load_merged).
 // The instance is translate(x, y) · xf, then dropped onto the bed: the same transform the viewer shows.
 // `filament` is the slot of the model (1-based); `parts` gives its printable parts their own, in file
@@ -963,8 +1111,9 @@ void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
 // each of its other volumes (modifiers, negative parts, support blockers and enforcers, seam shapes,
 // in file order) whether it is used and, for a modifier, gives its settings; `ranges` are its height
 // ranges, in mm up from the plate, with theirs. A request without `extras` takes those volumes along
-// except the modifiers: what plates saved before the app knew of them got. `shapes` are the ones made
-// in the app (see add_made_shape); they come after the files'. `layer_height` is what a height range
+// except the modifiers: what plates saved before the app knew of them got. An empty `extras` leaves all
+// of them out: the app has made them shapes of its own, which are among `shapes` with those made in it
+// (see add_made_shape). `layer_height` is what a height range
 // that doesn't say prints with.
 ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, FileCache& cache, double layer_height = 0.2)
 {
@@ -974,6 +1123,7 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
     const json& extras = list("extras");
     ExtraChoice choice;
     choice.take = [&](size_t k, const ModelVolume& v) {
+        if (chosen && extras.empty()) return false;
         if (!chosen || k >= extras.size() || !extras[k].is_object()) return !v.is_modifier();
         return extras[k].value("use", false);
     };
@@ -984,9 +1134,20 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
     t.translation() = Vec3d(o.value("x", 0.0), o.value("y", 0.0), 0.0);
     mo->instances.front()->set_transformation(Geometry::Transformation(t));
     mo->ensure_on_bed();
+    // where it goes in the assembly view: nothing that is printed, but a project saved from here has it
+    if (o.contains("stance") && o["stance"].is_object()) {
+        const json& st = o["stance"];
+        Transform3d as = Transform3d::Identity();
+        if (st.contains("m") && st["m"].is_array() && st["m"].size() == 9 && st.contains("t") && st["t"].is_array() && st["t"].size() == 3) {
+            for (int i = 0; i < 9; ++i) as.linear()(i / 3, i % 3) = st["m"][i].get<double>();
+            for (int i = 0; i < 3; ++i) as.translation()(i) = st["t"][i].get<double>();
+            if (as.matrix().allFinite() && std::abs(as.linear().determinant()) > 1e-9) mo->instances.front()->set_assemble_from_transform(as);
+        }
+    }
 
     const int n = (int)filaments;
     const json& parts = list("parts");
+    const json& names = list("names");   // what the app calls them: its own files say nothing
     const json& paint = list("paint");
     const json& part_config = list("partConfig");
     EnforcerBlockerStateMap states;
@@ -1007,6 +1168,7 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
             continue;
         }
         const int slot = part < parts.size() ? parts[part].get<int>() : 0;
+        if (part < names.size() && names[part].is_string() && !names[part].get<std::string>().empty()) v->name = names[part].get<std::string>();
         if (part < part_config.size()) set_own_settings(v->config, part_config[part], ssPart, filaments);
         ++part;
         if (slot >= 1) v->config.set_key_value("extruder", new ConfigOptionInt(std::min(slot, n)));
@@ -1145,16 +1307,84 @@ public:
     // limit, which the desktop sets to 0.05 mm whenever the brush changes size. A phone draws and
     // slices the result too, and a finger is nowhere near that exact, so the limit here is coarser.
     // Telling the selector it has already seen this brush size keeps it from going back to its own.
-    void brush_detail(float radius_sqr)
+    // `radius_sqr` is the cursor's own, `finest` the limit in mm, `unit` how long a millimetre of the
+    // plate is where the selector measures (see plate_unit).
+    void detail(float radius_sqr, float finest, float unit)
     {
         m_old_cursor_radius_sqr = radius_sqr;
-        set_edge_limit(std::clamp(std::sqrt(radius_sqr) / 8.f, 0.1f, 0.25f));
+        set_edge_limit(finest * unit);
+    }
+
+    // Orca's gap fill: areas of one colour smaller than `max_area` mm2 take the colour of what is around
+    // them, here the neighbour they share the longest border with. An area whose neighbours are all as
+    // small as itself waits for the next round. Says how many areas changed.
+    int fill_gaps(const Transform3f& trafo, double max_area)
+    {
+        int filled = 0;
+        for (int round = 0; round < 8; ++round) {
+            const auto [neighbors, propagated] = precompute_all_neighbors();
+            struct Patch { std::vector<int> facets; double area = 0.; std::map<int, double> border; };
+            std::vector<Patch> patches;
+            std::vector<int>   patch_of(m_triangles.size(), -1);
+            for (size_t start = 0; start < m_triangles.size(); ++start) {
+                if (patch_of[start] >= 0 || !m_triangles[start].valid() || m_triangles[start].is_split()) continue;
+                const int id = int(patches.size());
+                patches.emplace_back();
+                Patch& patch = patches.back();
+                const EnforcerBlockerType state = m_triangles[start].get_state();
+                patch_of[start] = id;
+                patch.facets.push_back(int(start));
+                for (size_t at = 0; at < patch.facets.size(); ++at) {
+                    const int f = patch.facets[at];
+                    const std::array<int, 3> v = m_triangles[f].verts_idxs;
+                    const Vec3f p[3] = {trafo * m_vertices[v[0]].v, trafo * m_vertices[v[1]].v, trafo * m_vertices[v[2]].v};
+                    patch.area += 0.5 * double((p[1] - p[0]).cross(p[2] - p[0]).norm());
+                    for (int side = 0; side < 3; ++side) {
+                        std::vector<int> touching;
+                        append_touching_subtriangles(neighbors[f](side), v[(side + 1) % 3], v[side], touching);
+                        // a neighbour that is cut less finely lies along more than this side
+                        if (touching.empty() && propagated[f](side) >= 0 && !m_triangles[propagated[f](side)].is_split())
+                            touching.push_back(propagated[f](side));
+                        const double shared = double((p[(side + 1) % 3] - p[side]).norm()) / double(std::max<size_t>(1, touching.size()));
+                        for (int other : touching) {
+                            if (m_triangles[other].get_state() != state) patch.border[other] += shared;
+                            else if (patch_of[other] < 0) { patch_of[other] = id; patch.facets.push_back(other); }
+                        }
+                    }
+                }
+            }
+            std::vector<std::pair<int, EnforcerBlockerType>> change;
+            for (size_t i = 0; i < patches.size(); ++i) {
+                if (patches[i].area >= max_area) continue;
+                std::map<int, double> by_state;
+                for (const auto& [facet, length] : patches[i].border)
+                    if (patches[patch_of[facet]].area >= max_area) by_state[int(m_triangles[facet].get_state())] += length;
+                if (by_state.empty()) continue;
+                const auto most = std::max_element(by_state.begin(), by_state.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+                change.emplace_back(int(i), EnforcerBlockerType(most->first));
+            }
+            if (change.empty()) break;
+            for (const auto& [i, state] : change) for (int f : patches[i].facets) m_triangles[f].set_state(state);
+            filled += int(change.size());
+        }
+        // nothing is selected, so this only joins again what no longer needs to be split
+        if (filled > 0) { seed_fill_unselect_all_triangles(); seed_fill_apply_on_triangles(EnforcerBlockerType::NONE); }
+        return filled;
     }
 };
+
+// Orca measures and cuts triangles in the part's own coordinates, unless it is stretched unevenly: then
+// on the plate. How long one millimetre of the plate is there.
+float plate_unit(const Transform3d& trafo)
+{
+    const Vec3d sf = Geometry::Transformation(trafo).get_scaling_factor();
+    return is_approx(sf(0), sf(1)) && is_approx(sf(1), sf(2)) ? float(1. / sf(0)) : 1.f;
+}
 
 // The brush radius the way a cursor keeps it (TriangleSelector::Cursor's constructor).
 float cursor_radius_sqr(const Transform3d& trafo, float radius_world)
 {
+    // written the way the cursor does it: the selector compares the two for being the same number
     const Vec3d sf = Geometry::Transformation(trafo).get_scaling_factor();
     if (is_approx(sf(0), sf(1)) && is_approx(sf(1), sf(2))) return float(Slic3r::sqr(radius_world / sf(0)));
     return Slic3r::sqr(radius_world);
@@ -1170,6 +1400,7 @@ struct PaintPart {
     std::unique_ptr<PaintSelector> selector;                            // of the kind being painted
     int                            slot = 1;                            // the filament it prints with where no colour is painted
     bool                           touched = false;                     // by the stroke in progress
+    TriangleSelector::ClippingPlane clip;                               // the model is looked into: what is beyond this is cut away
 };
 
 // A point of the surface under the finger, in the coordinates of the part it is on.
@@ -1195,6 +1426,7 @@ struct PaintSession {
     int                    steps = 0;       // strokes in effect; 0 = the model is as it was opened
     PaintHit               last, ahead;     // of the stroke in progress: the last point painted, and one too close to it to paint yet
     bool                   has_ahead = false;
+    bool                   flat = false;    // the brush is a disc seen from the finger, not a ball
 };
 
 std::mutex                    g_paint_mutex;
@@ -1244,6 +1476,7 @@ void paint_show(PaintSession& s, int kind)
 PaintHit paint_cast(const PaintSession& s, const Vec3d& origin, const Vec3d& towards)
 {
     PaintHit best;
+    bool     inside = false;    // the ray meets the model from within: at the cut it is solid there
     if (towards.squaredNorm() < 1e-18) return best;
     const Vec3d dir = towards.normalized();
     double nearest = std::numeric_limits<double>::max();
@@ -1252,27 +1485,38 @@ PaintHit paint_cast(const PaintSession& s, const Vec3d& origin, const Vec3d& tow
         const Vec3d o = p.to_part * origin, d = (p.to_part.linear() * dir).normalized();
         const indexed_triangle_set& its = p.volume->mesh().its;
         igl::Hit<float> hit;
-        if (!AABBTreeIndirect::intersect_ray_first_hit(its.vertices, its.indices, p.tree, o, d, hit)) continue;
+        if (!p.clip.is_active()) {
+            if (!AABBTreeIndirect::intersect_ray_first_hit(its.vertices, its.indices, p.tree, o, d, hit)) continue;
+        } else {
+            std::vector<igl::Hit<float>> hits;
+            AABBTreeIndirect::intersect_ray_all_hits(its.vertices, its.indices, p.tree, o, d, hits);
+            const auto first = std::find_if(hits.begin(), hits.end(), [&](const igl::Hit<float>& h) {
+                return h.t >= 0.f && !p.clip.is_mesh_point_clipped((o + d * double(h.t)).cast<float>()); });
+            if (first == hits.end()) continue;
+            hit = *first;
+        }
         const Vec3d at = o + d * double(hit.t);
         // how far along the ray, measured where all the parts share one frame
         const double along = (p.place.cast<double>() * at - origin).dot(dir);
         if (along >= nearest) continue;
         nearest = along;
         best.part = int(i); best.facet = hit.id; best.at = at.cast<float>(); best.eye = o.cast<float>();
+        inside = p.clip.is_active() && its_face_normal(its, its.indices[hit.id]).cast<double>().dot(d) > 0.;
     }
-    return best;
+    return inside ? PaintHit() : best;
 }
 
 // One mark of the brush: a ball at `to`, or the sausage from `from` to `to` when both are on one part.
+// The flat brush is the same seen from the finger: a disc that goes straight through.
 void paint_mark(PaintSession& s, const PaintHit& from, const PaintHit& to, EnforcerBlockerType state, float radius)
 {
     PaintPart& p = s.parts[to.part];
-    const TriangleSelector::ClippingPlane no_clip;
+    const auto shape = s.flat ? TriangleSelector::CursorType::CIRCLE : TriangleSelector::CursorType::SPHERE;
     const bool joined = from.part == to.part && (from.at - to.at).squaredNorm() > 1e-10f;
     std::unique_ptr<TriangleSelector::Cursor> cursor = joined
-        ? TriangleSelector::DoublePointCursor::cursor_factory(from.at, to.at, to.eye, radius, TriangleSelector::CursorType::SPHERE, p.trafo, no_clip)
-        : TriangleSelector::SinglePointCursor::cursor_factory(to.at, to.eye, radius, TriangleSelector::CursorType::SPHERE, p.trafo, no_clip);
-    p.selector->brush_detail(cursor_radius_sqr(p.trafo, radius));
+        ? TriangleSelector::DoublePointCursor::cursor_factory(from.at, to.at, to.eye, radius, shape, p.trafo, p.clip)
+        : TriangleSelector::SinglePointCursor::cursor_factory(to.at, to.eye, radius, shape, p.trafo, p.clip);
+    p.selector->detail(cursor_radius_sqr(p.trafo, radius), std::clamp(radius / 8.f, 0.1f, 0.25f), plate_unit(p.trafo));
     p.selector->select_patch(joined ? from.facet : to.facet, std::move(cursor), state, p.turn, true);
     p.touched = true;
 }
@@ -1319,10 +1563,9 @@ void paint_fill(PaintSession& s, const std::vector<float>& rays, int tool, Enfor
         const PaintHit hit = paint_cast(s, Vec3d(rays[i], rays[i + 1], rays[i + 2]), Vec3d(rays[i + 3], rays[i + 4], rays[i + 5]));
         if (hit.part < 0) continue;
         PaintPart& p = s.parts[hit.part];
-        const TriangleSelector::ClippingPlane no_clip;
         // 90 degrees and up: no edge stops the fill
-        if (tool == ptBucketFill) p.selector->bucket_fill_select_triangles(hit.at, hit.facet, no_clip, angle >= 89.5f ? -1.f : angle, true, true);
-        else p.selector->seed_fill_select_triangles(hit.at, hit.facet, p.turn, no_clip, std::min(angle, 90.f), 0.f, Vec3f::UnitZ(), true);
+        if (tool == ptBucketFill) p.selector->bucket_fill_select_triangles(hit.at, hit.facet, p.clip, angle >= 89.5f ? -1.f : angle, true, true);
+        else p.selector->seed_fill_select_triangles(hit.at, hit.facet, p.turn, p.clip, std::min(angle, 90.f), 0.f, Vec3f::UnitZ(), true);
         p.selector->seed_fill_apply_on_triangles(state);
         p.touched = true;
         return;
@@ -1346,6 +1589,23 @@ void paint_overhangs(PaintSession& s, EnforcerBlockerType state, float angle)
             p.selector->set_facet(int(i), state);
             p.touched = true;
         }
+    }
+}
+
+// Everything between two heights above the plate, all the way round and on every part.
+void paint_height(PaintSession& s, EnforcerBlockerType state, float from, float to)
+{
+    if (to < from) std::swap(from, to);
+    // a phone draws and slices every triangle along the two edges: big models get them a little coarser
+    double around = 0.;
+    for (const PaintPart& p : s.parts) around = std::max(around, p.volume->mesh().transformed_bounding_box(p.trafo).size().norm());
+    const float finest = std::clamp(float(around) / 1000.f, 0.1f, 0.25f);
+    for (PaintPart& p : s.parts) {
+        const BoundingBoxf3 box = p.volume->mesh().transformed_bounding_box(p.trafo);
+        if (box.max.z() < from || box.min.z() > to) continue;
+        p.selector->detail(cursor_radius_sqr(p.trafo, 1.f), finest, plate_unit(p.trafo));
+        p.selector->select_patch(0, TriangleSelector::SinglePointCursor::cursor_factory(from, Vec3f(0.f, 0.f, 1.f), to - from, p.trafo, p.clip), state, p.turn, true);
+        p.touched = true;
     }
 }
 
@@ -1507,23 +1767,78 @@ std::vector<PresetFile> scan_presets(const std::string& path)
     return found;
 }
 
+// One of the user's presets as it is on disk.
+struct OwnFile {
+    PresetFile preset;
+    fs::path   path;
+    json       data;
+};
+
 // The user's presets of one type as they are on disk, whatever vendor is loaded.
-std::vector<PresetFile> own_preset_files(const std::string& type)
+std::vector<OwnFile> own_files(const std::string& type)
 {
-    std::vector<PresetFile> found;
+    std::vector<OwnFile> found;
     boost::system::error_code ec;
     for (const fs::path& dir : {user_dir() / type_dir(type), user_dir() / type_dir(type) / "base"}) {
         if (!fs::is_directory(dir, ec)) continue;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             if (it->path().extension() != ".json") continue;
             std::ifstream in(it->path().string(), std::ios::binary);
-            PresetFile p = read_preset_json(json::parse(in, nullptr, false), it->path().filename().string());
-            if (p.name.empty()) p.name = it->path().stem().string();
-            p.type = type;
-            found.push_back(std::move(p));
+            OwnFile f;
+            f.path   = it->path();
+            f.data   = json::parse(in, nullptr, false);
+            f.preset = read_preset_json(f.data, f.path.filename().string());
+            if (f.preset.name.empty()) f.preset.name = f.path.stem().string();
+            f.preset.type = type;
+            found.push_back(std::move(f));
         }
     }
     return found;
+}
+
+std::vector<PresetFile> own_preset_files(const std::string& type)
+{
+    std::vector<PresetFile> found;
+    for (OwnFile& f : own_files(type)) found.push_back(std::move(f.preset));
+    return found;
+}
+
+// Written beside the file and then put in its place, so a preset is never left half written.
+void write_own_file(const fs::path& path, const json& data)
+{
+    const fs::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream o(tmp.string(), std::ios::binary | std::ios::trunc);
+        o << data.dump(4) << "\n";
+        o.close();
+        if (!o) { boost::system::error_code ec; fs::remove(tmp, ec); throw std::runtime_error("The preset couldn't be written. Is the phone's storage full?"); }
+    }
+    fs::rename(tmp, path);
+}
+
+fs::path info_file(fs::path preset) { return preset.replace_extension(".info"); }
+
+// Puts `to` in the place of `from` in a value of a preset file: a name, or a list of names.
+bool rename_in(json& data, const char* key, const std::string& from, const std::string& to)
+{
+    if (!data.is_object() || !data.contains(key)) return false;
+    json& v = data[key];
+    bool changed = false;
+    if (v.is_string() && v.get<std::string>() == from) { v = to; changed = true; }
+    if (v.is_array())
+        for (json& x : v)
+            if (x.is_string() && x.get<std::string>() == from) { x = to; changed = true; }
+    return changed;
+}
+
+// What a preset file says about itself, as opposed to the settings it holds.
+bool is_preset_label(const std::string& key)
+{
+    static const std::set<std::string> labels = {"name", "from", "type", "version", "inherits", "is_custom_defined", "instantiation", "setting_id", "base_id", "user_id",
+        "updated_time", "filament_id", "print_settings_id", "filament_settings_id", "printer_settings_id", "compatible_printers", "compatible_prints",
+        "compatible_printers_condition", "compatible_prints_condition", "print_extruder_id", "print_extruder_variant", "filament_extruder_variant",
+        "printer_extruder_id", "printer_extruder_variant"};
+    return labels.count(key) != 0;
 }
 
 // The vendor a preset of the user's hangs from: up through what it is built on, across the user's
@@ -2186,6 +2501,137 @@ FN(userPrinters)(JNIEnv* env, jobject)
     return out(env, a);
 }
 
+// All of the user's presets, whatever printer is chosen: [{type, name, parent, vendor, known, printers, settings, changed}].
+// `known` is false when what it is built on isn't there, so that it can't be used; `printers` are those it was made for,
+// when it names them; `settings` is how many it holds; `changed` when its file was last written (seconds).
+FN(ownPresets)(JNIEnv* env, jobject)
+{
+    json a = json::array();
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        for (const char* type : {"printer", "filament", "print"}) {
+            const std::vector<OwnFile> files = own_files(type);
+            std::vector<PresetFile> all;
+            for (const OwnFile& f : files) all.push_back(f.preset);
+            for (const OwnFile& f : files) {
+                const std::string vendor = vendor_of(f.preset, all);
+                json printers = json::array();
+                int settings = 0;
+                if (f.data.is_object()) {
+                    if (auto it = f.data.find("compatible_printers"); it != f.data.end() && it->is_array())
+                        for (const json& x : *it) if (x.is_string()) printers.push_back(x);
+                    for (auto it = f.data.begin(); it != f.data.end(); ++it) settings += !is_preset_label(it.key());
+                }
+                boost::system::error_code ec;
+                const std::time_t changed = fs::last_write_time(f.path, ec);
+                a.push_back({{"type", type}, {"name", f.preset.name}, {"parent", f.preset.inherits}, {"vendor", vendor == "?" ? "" : vendor}, {"known", vendor != "?"},
+                             {"printers", printers}, {"settings", settings}, {"changed", ec ? 0 : (long long)changed}});
+            }
+        }
+    } catch (const std::exception& e) { LOGE("ownPresets: %s", e.what()); }
+    return out(env, a);
+}
+
+// The settings one of the user's presets holds, as its file has them: {ok, settings:{key: value}}. A setting with a
+// value for each extruder or variant has them all in one text when they differ.
+FN(ownPreset)(JNIEnv* env, jobject, jstring jtype, jstring jname)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const std::string name = jstr(env, jname);
+        for (const OwnFile& f : own_files(jstr(env, jtype))) {
+            if (f.preset.name != name || !f.data.is_object()) continue;
+            json settings = json::object();
+            for (auto it = f.data.begin(); it != f.data.end(); ++it) {
+                if (is_preset_label(it.key())) continue;
+                std::vector<std::string> values;
+                if (it->is_string()) values.push_back(it->get<std::string>());
+                else if (it->is_array()) { for (const json& x : *it) values.push_back(x.is_string() ? x.get<std::string>() : x.dump()); }
+                else values.push_back(it->dump());
+                if (std::adjacent_find(values.begin(), values.end(), std::not_equal_to<>()) == values.end() && values.size() > 1) values.resize(1);
+                settings[it.key()] = boost::algorithm::join(values, ", ");
+            }
+            return out(env, json{{"ok", true}, {"settings", settings}});
+        }
+        return out(env, err("That preset is gone already."));
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// Why one of the user's presets can't be called `name`, or nothing when it can.
+std::string bad_preset_name(const std::string& name)
+{
+    if (name.empty()) return "Give the preset a name.";
+    if (name.size() > 120) return "That name is too long.";
+    if (name.find_first_of("<>[]:/\\|?*\"") != std::string::npos) return "A name can't have any of these in it: < > [ ] : / \\ | ? * \"";
+    return {};
+}
+
+// Gives one of the user's presets another name, whatever printer is chosen. The desktop has no such thing (there it is
+// saved under the new name and the old one deleted), so it is done on the files: the preset's own, and those of the
+// user's presets that name it, be it as what they are built on or as the printer, process or filament they go with.
+// The presets are read again afterwards; the app selects its printer anew. Returns {ok, name, also}: `also` is how many
+// other presets were brought along.
+FN(renamePreset)(JNIEnv* env, jobject, jstring jtype, jstring jname, jstring jto)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const std::string type = jstr(env, jtype), name = jstr(env, jname);
+        std::string to = jstr(env, jto);
+        boost::algorithm::trim(to);
+        if (const std::string bad = bad_preset_name(to); !bad.empty()) return out(env, err(bad));
+        if (to == name) return out(env, json{{"ok", true}, {"name", to}, {"also", 0}});
+        if (vendor_index(type).count(to)) return out(env, err("\"" + to + "\" is one of Orca's own presets. Choose another name."));
+        std::vector<OwnFile> files = own_files(type);
+        OwnFile* mine = nullptr;
+        for (OwnFile& f : files) {
+            if (f.preset.name == to) return out(env, err("You have a preset with this name."));
+            if (f.preset.name == name) mine = &f;
+        }
+        if (!mine || !mine->data.is_object()) return out(env, err("That preset is gone already."));
+        const fs::path target = mine->path.parent_path() / (to + ".json");
+        if (fs::exists(target)) return out(env, err("You have a preset with this name."));
+
+        mine->data["name"] = to;
+        const char* id = type == "printer" ? "printer_settings_id" : type == "filament" ? "filament_settings_id" : "print_settings_id";
+        if (type == "filament") {
+            json& ids = mine->data[id];
+            if (ids.is_array() && !ids.empty()) ids[0] = to; else ids = json::array({to});
+        } else mine->data[id] = to;
+        // the new file is there before the old one goes: were the app closed in between, there would be two, not none
+        write_own_file(target, mine->data);
+        boost::system::error_code ec;
+        if (fs::exists(info_file(mine->path), ec)) fs::rename(info_file(mine->path), info_file(target), ec);
+        fs::remove(mine->path, ec);
+
+        int also = 0;
+        for (const char* other : {"printer", "filament", "print"})
+            for (OwnFile& f : own_files(other)) {
+                bool changed = type == other && f.preset.name != to && rename_in(f.data, "inherits", name, to);
+                if (type == "printer" && std::string(other) != "printer") changed |= rename_in(f.data, "compatible_printers", name, to);
+                if (type == "print") {
+                    if (std::string(other) == "filament") changed |= rename_in(f.data, "compatible_prints", name, to);
+                    if (std::string(other) == "printer") changed |= rename_in(f.data, "default_print_profile", name, to);
+                }
+                if (type == "filament" && std::string(other) == "printer") changed |= rename_in(f.data, "default_filament_profile", name, to);
+                if (!changed) continue;
+                write_own_file(f.path, f.data);
+                ++also;
+            }
+
+        // what is loaded still has the old name; one set of profiles is let go before the next is read, they are big
+        drop_browse();
+        const std::string vendor = g_vendor;
+        g_bundle.reset();
+        g_vendor.clear();
+        if (!vendor.empty()) ensure_vendor(vendor);
+        return out(env, json{{"ok", true}, {"name", to}, {"also", also}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
 // Saves a preset with the user's edits as one of their own: {type, base, name, overrides:{}}.
 // With `name` = `base` (a preset of the user's) the edits go into that preset; any other name makes
 // a new one built on what `base` is built on, or replaces the user's preset of that name.
@@ -2199,10 +2645,7 @@ FN(savePreset)(JNIEnv* env, jobject, jstring jreq)
         const std::string type = req.at("type"), base = req.at("base");
         std::string name = req.at("name");
         boost::algorithm::trim(name);
-        if (name.empty()) return out(env, err("Give the preset a name."));
-        if (name.size() > 120) return out(env, err("That name is too long."));
-        if (name.find_first_of("<>[]:/\\|?*\"") != std::string::npos)
-            return out(env, err("A name can't have any of these in it: < > [ ] : / \\ | ? * \""));
+        if (const std::string bad = bad_preset_name(name); !bad.empty()) return out(env, err(bad));
         PresetCollection& c = collection(type);
         if (const Preset* taken = c.find_preset(name, false, true); taken && !taken->can_overwrite())
             return out(env, err("\"" + name + "\" is one of Orca's own presets. Choose another name."));
@@ -2246,10 +2689,22 @@ FN(deletePreset)(JNIEnv* env, jobject, jstring jtype, jstring jname)
         std::lock_guard<std::mutex> lk(g_mutex);
         drop_browse();   // the user's presets are about to change: a brand loaded for the picker would be out of date
         if (!g_bundle) return out(env, err("Pick a printer first"));
-        const std::string name = jstr(env, jname);
-        PresetCollection& c = collection(jstr(env, jtype));
+        const std::string type = jstr(env, jtype), name = jstr(env, jname);
+        PresetCollection& c = collection(type);
         const Preset* p = c.find_preset(name, false, true);
-        if (!p || p->name != name) return out(env, err("That preset is gone already."));
+        if (!p || p->name != name) {
+            // made for a brand that isn't the one loaded, or built on something that is gone: its files are all there is
+            const std::vector<OwnFile> files = own_files(type);
+            const auto mine = std::find_if(files.begin(), files.end(), [&](const OwnFile& f) { return f.preset.name == name; });
+            if (mine == files.end()) return out(env, err("That preset is gone already."));
+            for (const OwnFile& f : files)
+                if (f.preset.name != name && f.preset.inherits == name)
+                    return out(env, err("\"" + f.preset.name + "\" is built on this preset. Delete that one first."));
+            boost::system::error_code ec;
+            fs::remove(info_file(mine->path), ec);
+            if (!fs::remove(mine->path, ec)) return out(env, err("The preset couldn't be deleted."));
+            return out(env, json{{"ok", true}, {"parent", mine->preset.inherits}, {"also", 0}});
+        }
         if (!is_own(*p)) return out(env, err("Orca's own presets can't be deleted."));
         const std::string parent = p->inherits();
         for (const Preset& q : c)
@@ -2278,12 +2733,13 @@ FN(exportPreset)(JNIEnv* env, jobject, jstring jtype, jstring jname, jstring jou
 {
     try {
         std::lock_guard<std::mutex> lk(g_mutex);
-        if (!g_bundle) return out(env, err("Pick a printer first"));
         const std::string name = jstr(env, jname);
-        const Preset* p = collection(jstr(env, jtype)).find_preset(name, false, true);
-        if (!p || p->name != name || !is_own(*p)) return out(env, err("Only presets of your own can be shared."));
-        fs::copy_file(p->file, jstr(env, jout), fs::copy_options::overwrite_existing);
-        return out(env, json{{"ok", true}});
+        for (const OwnFile& f : own_files(jstr(env, jtype))) {
+            if (f.preset.name != name) continue;
+            fs::copy_file(f.path, jstr(env, jout), fs::copy_options::overwrite_existing);
+            return out(env, json{{"ok", true}});
+        }
+        return out(env, err("Only presets of your own can be shared."));
     } catch (const std::exception& e) {
         return out(env, err(e.what()));
     }
@@ -2620,7 +3076,13 @@ struct Calibration {
     std::function<void(Model&, const DynamicPrintConfig&, const DynamicPrintConfig* one)> build;
     // The pattern test draws its lines itself; it keeps a reference to `params`.
     std::unique_ptr<CalibPressureAdvancePattern> pattern;
+    // a pattern for every speed at every acceleration: what each is printed with, in the order they stand on the plate
+    struct Batch { double speed, accel, flow; };
+    std::vector<Batch> batch;
+    // a batch with more patterns than the plate takes: `per_plate` to a print, of which this is number `part` from 0
+    size_t part = 0, parts = 1, per_plate = 0;
     std::vector<std::string> notes;   // what the user should know about the test as it was made
+    double tall = 0.;   // how tall it is standing upright, where it isn't printed so
 };
 
 // A setting the way a request's overrides are written. Takes the option over.
@@ -2708,17 +3170,148 @@ void check_fits(const DynamicPrintConfig& cfg, const Vec3d& size)
 {
     const BoundingBoxf bed = plate_of(cfg);
     const double height = cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.;
-    if (size.x() <= bed.size().x() + EPSILON && size.y() <= bed.size().y() + EPSILON && size.z() <= height + EPSILON) return;
+    const bool endless = cfg.has("belt_printer") && cfg.opt_bool("belt_printer") && cfg.has("belt_printer_infinite_y") && cfg.opt_bool("belt_printer_infinite_y");
+    if (size.x() <= bed.size().x() + EPSILON && (endless || size.y() <= bed.size().y() + EPSILON) && size.z() <= height + EPSILON) return;
     char text[200];
     snprintf(text, sizeof text, "This test is %.0f × %.0f × %.0f mm, and the printer's plate takes %.0f × %.0f × %.0f mm. A shorter range makes a smaller test.",
              size.x(), size.y(), size.z(), bed.size().x(), bed.size().y(), height);
     throw Slic3r::RuntimeError(text);
 }
 
+// Room for `count` pieces of w × h on the plate, in rows read from the back left: `per_row` to a row where
+// that fits, so that a row is one acceleration, or else as many as do. The whole stands in the middle.
+// Fewer than `count` come back where the plate has no room for them all: whole rows of `per_row`, if one fits.
+std::vector<Vec2d> grid_on_plate(const DynamicPrintConfig& cfg, double w, double h, size_t count, size_t per_row)
+{
+    const BoundingBoxf bed = plate_of(cfg);
+    Polygon outline, keep_off;
+    if (const auto* o = cfg.option<ConfigOptionPoints>("printable_area")) for (const Vec2d& pt : o->values) outline.append(scaled<coord_t>(pt));
+    if (const auto* o = cfg.option<ConfigOptionPoints>("bed_exclude_area")) for (const Vec2d& pt : o->values) keep_off.append(scaled<coord_t>(pt));
+    // on the plate with all four corners, which is what a round one asks for, and clear of what the printer keeps for itself
+    auto free = [&](const Vec2d& at) {
+        for (int k = 0; k < 4; ++k) {
+            const Vec2d corner = at + Vec2d((k & 1 ? .5 : -.5) * w, (k & 2 ? .5 : -.5) * h);
+            if (outline.size() > 2 && !outline.contains(scaled<coord_t>(corner)) && (outline.point_projection(scaled<coord_t>(corner)) - scaled<coord_t>(corner)).cast<double>().norm() > scaled<double>(0.01)) return false;
+        }
+        if (keep_off.size() < 3) return true;
+        const auto off = unscaled(get_extents(keep_off));
+        return !(at.x() - w / 2 < off.max.x() && at.x() + w / 2 > off.min.x() && at.y() - h / 2 < off.max.y() && at.y() + h / 2 > off.min.y());
+    };
+    const size_t most_cols = size_t(std::max(0., std::floor((bed.size().x() + EPSILON) / w))), most_rows = size_t(std::max(0., std::floor((bed.size().y() + EPSILON) / h)));
+    size_t room = 0;
+    auto lay = [&](size_t cols, size_t n) {
+        std::vector<Vec2d> at;
+        const size_t rows = (n + cols - 1) / cols;
+        if (cols > most_cols || rows > most_rows) return at;
+        for (size_t i = 0; i < n; ++i) {
+            const Vec2d p(bed.center().x() + (double(i % cols) - (cols - 1) / 2.) * w, bed.center().y() + ((rows - 1) / 2. - double(i / cols)) * h);
+            if (!free(p)) return std::vector<Vec2d>();
+            at.push_back(p);
+        }
+        return at;
+    };
+    std::vector<size_t> tries{per_row};
+    for (size_t cols = most_cols; cols > 0; --cols) if (cols != per_row) tries.push_back(cols);
+    auto best = [&](size_t n) {
+        for (size_t cols : tries) if (auto at = lay(cols, n); !at.empty()) return at;
+        return std::vector<Vec2d>();
+    };
+    if (auto at = best(count); !at.empty()) return at;
+    for (size_t cols = 1; cols <= most_cols; ++cols) for (size_t n = std::min(count, cols * most_rows); n > room; --n) if (!lay(cols, n).empty()) room = n;
+    if (room > per_row) room -= room % per_row;
+    for (; room > 0; --room) if (auto at = best(room); !at.empty()) return at;
+    return {};
+}
+
+// ORCA-Belt, belt_calib_rotation_params(): the turn that stands a model upright in the tilted layers of a belt
+// printer. False for every other printer, and for a belt whose layers aren't tilted.
+bool belt_turn(const DynamicPrintConfig& cfg, double& angle, Vec3d& axis)
+{
+    if (!cfg.has("belt_printer") || !cfg.opt_bool("belt_printer")) return false;
+    const auto* about = cfg.option<ConfigOptionEnum<BeltRotationAxis>>("belt_slice_rotation");
+    const auto* tilt = cfg.option<ConfigOptionFloat>("belt_slice_rotation_angle");
+    if (!about || !tilt) return false;
+    if (about->value == BeltRotationAxis::X) axis = Vec3d::UnitX();
+    else if (about->value == BeltRotationAxis::Y) axis = Vec3d::UnitY();
+    else return false;
+    angle = -Geometry::deg2rad(tilt->value);
+    return std::abs(angle) > EPSILON;
+}
+
+// Where the first piece of a test begins on a belt, its wedge included: a little after the start, as the desktop's
+// row of temperature blocks, and past the line the printer purges there. A test in the middle of a long belt would have the printer run half of it empty first.
+constexpr double BELT_START = 25.;
+
+// ORCA-Belt, Plater::_calib_apply_belt_mode(). The tests are read by height, and their models are drawn for level
+// layers. Turned back by the belt's tilt a model stands upright in the slicer, so that every band of it keeps its
+// meaning; on the belt it leans, and a wedge of support fills what is open under its base.
+void lean_on_belt(Model& model, const DynamicPrintConfig& cfg)
+{
+    double angle = 0.;
+    Vec3d axis = Vec3d::UnitX();
+    if (!belt_turn(cfg, angle, axis)) return;
+    const Matrix3d turn = Eigen::AngleAxisd(angle, axis).toRotationMatrix();
+    const double wedge = std::abs(std::tan(angle));
+    double ahead = 0.; // how far the longest wedge reaches ahead of its model
+    std::vector<ModelObject*> sorted;
+    for (ModelObject* mo : model.objects) {
+        // Tree supports in the one style that reaches down to the belt, and only under the base: what a test has of
+        // overhangs is there to be printed without. The desktop leaves it at manual supports, which in this version of
+        // Orca put nothing there: they look for a base in the lowest layer, and on a belt that one is empty.
+        const BoundingBoxf3 upright = mo->raw_mesh_bounding_box();
+        const Vec3d footprint = upright.size();
+        TriangleMesh base = make_cube(footprint.x(), footprint.y(), std::min(1., footprint.z()));
+        base.translate(upright.min.cast<float>());
+        if (axis.x() > 0.) ahead = std::max(ahead, footprint.y() * std::abs(std::sin(angle)) * wedge);
+        mo->add_volume(std::move(base), ModelVolumeType::SUPPORT_ENFORCER)->name = "base";
+        // the engine refuses a brim around a spiral on a belt, and the wedge is what holds the model there
+        if (cfg.opt_bool("spiral_mode")) mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btNoBrim));
+        mo->config.set_key_value("enable_support", new ConfigOptionBool(true));
+        mo->config.set_key_value("support_type", new ConfigOptionEnum<SupportType>(stTree));
+        mo->config.set_key_value("support_style", new ConfigOptionEnum<SupportMaterialStyle>(smsTreeHybrid));
+        mo->config.set_key_value("support_on_build_plate_only", new ConfigOptionBool(false));
+        mo->config.set_key_value("support_base_pattern", new ConfigOptionEnum<SupportMaterialPattern>(smpRectilinear));
+        mo->instances.front()->rotate(turn);
+        mo->invalidate_bounding_box();
+        mo->ensure_on_bed();
+        sorted.push_back(mo);
+    }
+    // A wedge reaches ahead of its model by about the model's own length: the rows of a test move apart for it.
+    std::sort(sorted.begin(), sorted.end(), [](const ModelObject* a, const ModelObject* b) { return a->instances.front()->get_offset(Y) < b->instances.front()->get_offset(Y); });
+    std::vector<std::vector<ModelObject*>> rows;
+    double row_y = 0.;
+    for (ModelObject* mo : sorted) {
+        const double y = mo->instances.front()->get_offset(Y);
+        if (rows.empty() || y - row_y > 1.) rows.emplace_back();
+        rows.back().push_back(mo);
+        row_y = y;
+    }
+    double cursor = BELT_START + ahead;
+    BoundingBoxf3 all;
+    for (const std::vector<ModelObject*>& row : rows) {
+        double from = std::numeric_limits<double>::max(), to = std::numeric_limits<double>::lowest();
+        for (ModelObject* mo : row) {
+            const BoundingBoxf3 bb = mo->instance_bounding_box(0);
+            from = std::min(from, bb.min.y()); to = std::max(to, bb.max.y());
+        }
+        for (ModelObject* mo : row) {
+            ModelInstance* one = mo->instances.front();
+            one->set_offset(Y, one->get_offset(Y) + cursor - from);
+            mo->invalidate_bounding_box();
+            all.merge(mo->instance_bounding_box(0));
+        }
+        cursor += (to - from) * (1. + wedge) + 5.;
+    }
+    check_fits(cfg, all.size());
+}
+
 // Reads a test out of `req["calib"]` and writes the settings it needs into the request's overrides.
-// {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa, slot (from 1),
-//  start, end, step, resize? (temp, vfa: sized for the nozzle), linear?, pass? 1|2, monotonic? (flow),
-//  numbers? (pa_line)}
+// {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa | shaper_freq |
+//  shaper_damp | cornering, slot (from 1), start, end, step, resize? (temp, vfa: sized for the nozzle),
+//  linear?, pass? 1|2, monotonic? (flow), numbers? (pa_line),
+//  speeds?, accels? [mm/s…], [mm/s²…] (pa_pattern: one for each pair), part? (which plate of them, from 0),
+//  model? 0 ringing tower | 1 fast tower | 2 SCV-V2 (cornering), shaper?, freqX, freqY (shaper tests),
+//  freqEndX, freqEndY (shaper_freq, whose damping is `start`)}
 std::unique_ptr<Calibration> plan_calibration(json& req)
 {
     const json c = req.at("calib");
@@ -2726,8 +3319,12 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
     // the settings as the user has them: what the tests work their own out from
     const Setup base = build_config(req);
     const DynamicPrintConfig& cfg = base.config;
-    if (cfg.has("belt_printer") && cfg.opt_bool("belt_printer"))
-        throw Slic3r::RuntimeError("The calibration tests aren't adapted to belt printers in this app yet.");
+    double belt_angle = 0.;
+    Vec3d belt_axis = Vec3d::UnitX();
+    const bool leans = belt_turn(cfg, belt_angle, belt_axis);
+    // Plater::calib_pa keeps these two from belts until they are proven there
+    if (leans && (test == "pa_line" || test == "pa_pattern"))
+        throw Slic3r::RuntimeError("On a belt printer pressure advance is found with the tower: Orca doesn't draw its lines and patterns on a belt yet.");
 
     auto calib = std::make_unique<Calibration>();
     Calibration* self = calib.get();
@@ -2794,8 +3391,38 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
         filament("nozzle_temperature_initial_layer", new ConfigOptionInt((int)start));
         filament("nozzle_temperature", new ConfigOptionInt((int)start));
         print("enable_wrapping_detection", new ConfigOptionBool(false));
-        if (resize) print("initial_layer_print_height", new ConfigOptionFloat(nozzle / 2));
-        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+        if (resize || leans) print("initial_layer_print_height", new ConfigOptionFloat(nozzle / 2));
+        if (leans) calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            // Plater::_calib_temp_belt_sectioned: a tall tower makes no sense on a belt. Every temperature gets a block of
+            // its own, far enough apart for each to be finished before the next begins. Orca reads a block's
+            // temperature from its name.
+            const double block = 10., k = nozzle / 0.4, cot = 1. / std::max(0.1, std::tan(std::abs(belt_angle)));
+            double cursor = BELT_START;
+            BoundingBoxf3 all;
+            for (long temp = lround(start); temp >= lround(end); temp -= 5) {
+                ModelObject* mo = add_calib_models(model, "temperature_tower/temperature_tower.drc", true).front();
+                const double from = double(lround((500 - temp) / 5.)) * block;
+                keep_part(*mo, from + block - EPSILON, true);
+                if (from > 0.) keep_part(*mo, from + EPSILON, false);
+                if (std::abs(k - 1.) > EPSILON) mo->scale(k, k, k);
+                mo->name = "temp_" + std::to_string(temp);
+                mo->config.set_key_value("extruder", new ConfigOptionInt(slot));
+                mo->config.set_key_value("layer_height", new ConfigOptionFloat(nozzle / 2));
+                mo->config.set_key_value("alternate_extra_wall", new ConfigOptionBool(false));
+                mo->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
+                mo->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
+                mo->config.set_key_value("precise_z_height", new ConfigOptionBool(false));
+                place_calib(*mo, middle);
+                const Vec3d size = mo->instance_bounding_box(0).size();
+                ModelInstance* one = mo->instances.front();
+                one->set_offset(Y, one->get_offset(Y) + cursor - mo->instance_bounding_box(0).min.y());
+                mo->invalidate_bounding_box();
+                all.merge(mo->instance_bounding_box(0));
+                cursor += size.y() + size.z() * cot + 5.;
+            }
+            check_fits(now, all.size());
+        };
+        else calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
             ModelObject* mo = add_calib_models(model, "temperature_tower/temperature_tower.drc", true).front();
             mo->name = "temperature_tower";   // printers list a print's objects by name
             // the model is a block of 10 mm for every 5 °C from 500 °C down: what is hotter than the
@@ -2960,6 +3587,18 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             double accel = cfg.get_abs_value_at("outer_wall_acceleration", ni);
             if (accel == 0.) accel = cfg.get_abs_value_at("inner_wall_acceleration", ni);
             if (accel == 0.) accel = cfg.get_abs_value_at("default_acceleration", ni);
+            // several speeds and accelerations: a pattern for each pair of them
+            auto list = [&](const char* key) {
+                std::vector<double> v;
+                if (c.contains(key) && c[key].is_array()) for (const auto& x : c[key]) if (x.is_number()) v.push_back(x.get<double>());
+                for (double x : v) if (!(x >= 1.)) throw range_error("speeds and accelerations of 1 or more.");
+                return v;
+            };
+            std::vector<double> speeds = list("speeds"), accels = list("accels");
+            if (speeds.size() * accels.size() > 100) throw range_error("fewer speeds and accelerations.");
+            const size_t part = size_t(std::max(0, c.value("part", 0)));
+            // the highest one decides, as each pattern is drawn with its own (Plater::_calib_pa_pattern)
+            if (!accels.empty()) accel = *std::max_element(accels.begin(), accels.end());
             print("outer_wall_acceleration", new ConfigOptionFloat(accel));
             print("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
             if (has_junction_deviation(cfg)) print("default_junction_deviation", new ConfigOptionFloat(0.));
@@ -2977,8 +3616,9 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             print(suggested.brim_pair.first.c_str(), new ConfigOptionEnum<BrimType>(suggested.brim_pair.second));
             print("enable_wrapping_detection", new ConfigOptionBool(false));
             // as fast as the walls go, 100 mm/s at least, and no faster than the filament melts
-            const double speed = CalibPressureAdvance::find_optimal_PA_speed(cfg, nozzle * 1.125, cfg.opt_float("layer_height"), (int)ni, (int)fi);
-            print("outer_wall_speed", new ConfigOptionFloat(speed));
+            if (speeds.empty()) speeds = {CalibPressureAdvance::find_optimal_PA_speed(cfg, nozzle * 1.125, cfg.opt_float("layer_height"), (int)ni, (int)fi)};
+            if (accels.empty()) accels = {accel};
+            print("outer_wall_speed", new ConfigOptionFloat(speeds.front()));
             calib->one_filament = true;
             calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig* one) {
                 // The pattern is drawn by a writer of its own beside a small block that is sliced the
@@ -2992,13 +3632,52 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
                 handle->config.set_key_value("extruder", new ConfigOptionInt(slot));
                 self->pattern = std::make_unique<CalibPressureAdvancePattern>(self->params, *one, bbl, *handle, Vec3d::Zero());
                 CalibPressureAdvancePattern& pattern = *self->pattern;
-                check_fits(now, Vec3d(pattern.print_size_x() + 4., pattern.print_size_y() + 4., pattern.max_layer_z()));
+                const Vec3d cell(pattern.print_size_x() + 4., pattern.print_size_y() + 4., pattern.max_layer_z());
+                const size_t every = speeds.size() * accels.size();
+                if (every == 1) check_fits(now, cell);
+                std::vector<Vec2d> places = every == 1 ? std::vector<Vec2d>{middle} : grid_on_plate(now, cell.x(), cell.y(), every, speeds.size());
+                if (places.empty()) {
+                    check_fits(now, cell);
+                    throw Slic3r::RuntimeError("The plate has no room for a pattern of this size. Fewer values in the range make it smaller.");
+                }
+                self->per_plate = places.size();
+                self->parts = (every + self->per_plate - 1) / self->per_plate;
+                self->part = std::min(part, self->parts - 1);
+                const size_t first = self->part * self->per_plate, count = std::min(self->per_plate, every - first);
+                if (count < places.size()) places = grid_on_plate(now, cell.x(), cell.y(), count, speeds.size());
+                if (places.size() < count) throw Slic3r::RuntimeError("The plate has no room for the last patterns of this batch. Fewer speeds or accelerations make it fit.");
+                if (self->parts > 1) {
+                    char text[200];
+                    snprintf(text, sizeof text, "This is plate %d of %d of the batch, with patterns %d to %d of %d. The others are sliced from the page of the test.",
+                             int(self->part + 1), int(self->parts), int(first + 1), int(first + count), int(every));
+                    self->notes.push_back(text);
+                }
                 handle->clear_volumes();
                 handle->add_volume(make_cube(pattern.handle_xy_size(), pattern.handle_xy_size(), pattern.max_layer_z()));
                 const Vec3d off = pattern.handle_pos_offset();
-                place_calib(*handle, Vec2d(middle.x() + off.x(), middle.y() + off.y()));
+                for (size_t i = 1; i < count; ++i) model.add_object(*handle);
+                CustomGCode::Info all;
+                for (size_t i = 0; i < count; ++i) {
+                    ModelObject& mo = *model.objects[i];
+                    const double speed = speeds[(first + i) % speeds.size()], hard = accels[(first + i) / speeds.size()];
+                    if (every > 1) {
+                        mo.name = "pa_pattern_" + std::to_string(int(speed)) + "_" + std::to_string(int(hard));
+                        mo.config.set_key_value("outer_wall_speed", new ConfigOptionFloatsNullable(1, speed));
+                        mo.config.set_key_value("outer_wall_acceleration", new ConfigOptionFloatsNullable(1, hard));
+                    }
+                    place_calib(mo, Vec2d(places[i].x() + off.x(), places[i].y() + off.y()));
+                    CustomGCode::Info own = pattern.generate_custom_gcodes(*one, bbl, mo, Vec3d::Zero());
+                    // the whole batch is told, so that one table comes of all its plates: the plastic goes with the speed
+                    if (i == 0) for (size_t k = 0; k < every; ++k) {
+                        const double fast = speeds[k % speeds.size()];
+                        self->batch.push_back({fast, accels[k / speeds.size()], pattern.flow_val() * fast / speed});
+                    }
+                    // layer by layer, one pattern after the other (Plater::_calib_pa_pattern_gen_gcode)
+                    if (i == 0) all = std::move(own);
+                    else for (size_t l = 0; l < all.gcodes.size() && l < own.gcodes.size(); ++l) all.gcodes[l].extra += own.gcodes[l].extra;
+                }
                 model.curr_plate_index = 0;
-                model.plates_custom_gcodes[0] = pattern.generate_custom_gcodes(*one, bbl, *handle, Vec3d::Zero());
+                model.plates_custom_gcodes[0] = std::move(all);
             };
         }
     } else if (test == "retraction") {
@@ -3116,9 +3795,275 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             mo->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
             finish(*mo, now, middle);
         };
+    } else if (test == "shaper_freq" || test == "shaper_damp" || test == "cornering") {
+        // Plater::calib_input_shaping_freq, calib_input_shaping_damp and Calib_Cornering. All three print a
+        // tower as one spiral, as fast and as hard as the printer goes, so that its corners ring.
+        const bool cornering = test == "cornering", damping = test == "shaper_damp";
+        const auto* flavor_opt = cfg.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor");
+        const GCodeFlavor flavor = flavor_opt ? flavor_opt->value : gcfMarlinLegacy;
+        const bool jd = has_junction_deviation(cfg);
+        auto frequencies = [](double from, double to) { return from >= 0. && to <= 500. && from < to; };
+        if (cornering) {
+            if (p.start < 0. || !(p.end > p.start) || p.end > (jd ? 0.3 : 100.))
+                throw range_error(jd ? "a first value of 0 or more, and a last one above it, up to 0.3 mm." : "a first value of 0 or more, and a last one above it, up to 100 mm/s.");
+            p.mode = CalibMode::Calib_Cornering;
+        } else {
+            if (flavor != gcfKlipper && flavor != gcfRepRapFirmware && flavor != gcfMarlinFirmware)
+                throw Slic3r::RuntimeError("Input shaping can only be tested on printers with Klipper, RepRapFirmware or Marlin 2 (2.1.2 or later).");
+            p.shaper_type = c.value("shaper", std::string("Default"));
+            p.freqStartX = c.value("freqX", 0.);
+            p.freqStartY = c.value("freqY", 0.);
+            if (damping) {
+                if (p.start < 0. || p.end > 1. || !(p.end > p.start)) throw range_error("damping from 0 to 1, the first below the last.");
+                if (!(p.freqStartX > 0. && p.freqStartX <= 500. && p.freqStartY > 0. && p.freqStartY <= 500.)) throw range_error("a frequency above 0, up to 500 Hz, for each axis.");
+                p.mode = CalibMode::Calib_Input_shaping_damp;
+            } else {
+                p.freqEndX = c.value("freqEndX", 0.);
+                p.freqEndY = c.value("freqEndY", 0.);
+                // the one damping ratio of the whole tower; 0 leaves the printer's own
+                if (p.start < 0. || p.start >= 1.) throw range_error("a damping ratio from 0 to below 1.");
+                if (!frequencies(p.freqStartX, p.freqEndX) || !frequencies(p.freqStartY, p.freqEndY)) throw range_error("frequencies from 0 to 500 Hz, the first below the last.");
+                p.mode = CalibMode::Calib_Input_shaping_freq;
+            }
+        }
+        p.test_model = std::clamp(c.value("model", 0), 0, cornering ? 2 : 1);
+
+        // a limit the printer's profile keeps, for every nozzle and mode it keeps it for
+        auto limit = [&](const char* key, auto&& value) {
+            const auto* o = cfg.option<ConfigOptionFloats>(key);
+            auto* set = o && !o->values.empty() ? new ConfigOptionFloats(*o) : new ConfigOptionFloats{0.};
+            for (double& v : set->values) v = value(v);
+            printer(key, set);
+        };
+        auto corners = [&](double v) { return cornering ? p.end : std::max(v, jd ? 0.25 : flavor == gcfKlipper ? 5. : 10.); };
+        if (jd) {
+            limit("machine_max_junction_deviation", corners);
+            print("default_junction_deviation", new ConfigOptionFloat(0.));
+        } else {
+            limit("machine_max_jerk_x", corners);
+            limit("machine_max_jerk_y", corners);
+            print("default_jerk", new ConfigOptionFloat(0.));
+        }
+        // a filament that sets no pressure advance would print with whatever the printer was left at
+        const auto* pa_on = cfg.option<ConfigOptionBools>("enable_pressure_advance");
+        if (pa_on && !pa_on->values.empty() && !pa_on->get_at(fi)) {
+            filament("enable_pressure_advance", new ConfigOptionBool(true));
+            filament("pressure_advance", new ConfigOptionFloat(0.));
+            filament("adaptive_pressure_advance", new ConfigOptionBool(false));
+        }
+        // the shaper is the test's to set; corners are read without one
+        printer("input_shaping_emit", new ConfigOptionBool(cornering));
+        if (cornering) printer("input_shaping_type", new ConfigOptionEnum<InputShaperType>(InputShaperType::Disable));
+        filament("slow_down_layer_time", new ConfigOptionFloat(0.));
+        filament("slow_down_min_speed", new ConfigOptionFloat(0.));
+        filament("slow_down_for_layer_cooling", new ConfigOptionBool(false));
+        if (cornering) filament("filament_max_volumetric_speed", new ConfigOptionFloat(std::max(max_flow, 200.)));
+        else {
+            // every change of acceleration then tells Klipper to brake as hard as it speeds up
+            print("accel_to_decel_enable", new ConfigOptionBool(true));
+            print("accel_to_decel_factor", new ConfigOptionPercent(100));
+        }
+        // the desktop's 0.2 mm, which is no layer for the finest nozzles
+        if (test == "shaper_freq") print("layer_height", new ConfigOptionFloat(std::min(0.2, nozzle / 2.)));
+        print("enable_overhang_speed", new ConfigOptionBool(false));
+        print("timelapse_type", new ConfigOptionEnum<TimelapseType>(tlTraditional));
+        print("wall_loops", new ConfigOptionInt(1));
+        print("alternate_extra_wall", new ConfigOptionBool(false));
+        print("top_shell_layers", new ConfigOptionInt(0));
+        print("bottom_shell_layers", new ConfigOptionInt(1));
+        print("sparse_infill_density", new ConfigOptionPercent(0));
+        print("detect_thin_wall", new ConfigOptionBool(false));
+        print("spiral_mode", new ConfigOptionBool(true));
+        print("spiral_mode_smooth", new ConfigOptionBool(false));
+        print("enable_wrapping_detection", new ConfigOptionBool(false));
+        print("bottom_surface_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
+        print("precise_z_height", new ConfigOptionBool(false));
+        const double fastest = std::min(at("machine_max_speed_x", 0), at("machine_max_speed_y", 0)), hardest = at("machine_max_acceleration_extruding", 0);
+        if (fastest > 0.) print("outer_wall_speed", new ConfigOptionFloat(fastest));
+        if (hardest > 0.) {
+            print("default_acceleration", new ConfigOptionFloat(hardest));
+            print("outer_wall_acceleration", new ConfigOptionFloat(hardest));
+        }
+        const char* file = p.test_model == 0 ? "input_shaping/ringing_tower.drc" : p.test_model == 1 ? "input_shaping/fast_tower_test.drc" : "cornering/SCV-V2.drc";
+        const bool turned = p.test_model == 0;
+        const char* name = cornering ? "cornering_test" : damping ? "input_shaping_damping" : "input_shaping_frequency";
+        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            ModelObject* mo = add_calib_models(model, file, true).front();
+            mo->name = name;
+            // its sloped side towards the belt, which leaves less to hold up
+            if (leans && turned) mo->rotate(M_PI, Vec3d::UnitZ());
+            mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterOnly));
+            mo->config.set_key_value("brim_width", new ConfigOptionFloat(3.));
+            mo->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
+            finish(*mo, now, middle);
+        };
     } else
         throw Slic3r::RuntimeError("This app doesn't know the calibration test \"" + test + "\"");
+    if (leans) {
+        // a skirt would be drawn in the first tilted layer, most of which is above the belt
+        print("skirt_loops", new ConfigOptionInt(0));
+        // the blocks of the temperature test lie on the belt as they are
+        if (test != "temp")
+            calib->build = [self, level = std::move(calib->build)](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig* one) {
+                level(model, now, one);
+                for (const ModelObject* mo : model.objects) self->tall = std::max(self->tall, mo->instance_bounding_box(0).max.z());
+                lean_on_belt(model, now);
+            };
+    }
     return calib;
+}
+
+// ---------------------------------------------------------------- a sliced plate for a Bambu Lab printer
+// Bambu's own code for a filament ("GFL99"), which its printers and spools go by; Orca gives them
+// other codes and keeps a table of which is which. A filament that isn't in it goes by its own.
+std::string bambu_filament_code(const std::string& id)
+{
+    static std::map<std::string, std::string> table;
+    static bool read = false;
+    if (!read) {
+        read = true;
+        try {
+            boost::nowide::ifstream file(resources_dir() + "/printers/bambu_filament_ids.json");
+            const json doc = json::parse(file);
+            for (const auto& [orca, row] : doc.at("filaments").items()) table[orca] = row.at("bambu_id").get<std::string>();
+        } catch (const std::exception& e) { LOGE("Bambu's filament codes: %s", e.what()); }
+    }
+    auto it = table.find(id);
+    return it == table.end() ? id : it->second;
+}
+
+// Where the first layer of everything on the plate lies, as the desktop tells such a printer.
+PlateBBoxData first_layer_places(const Print& print, const GCodeProcessorResult& gres)
+{
+    PlateBBoxData out;
+    out.is_seq_print     = print.config().print_sequence.value == PrintSequence::ByObject;
+    out.first_extruder   = print.get_tool_ordering().first_extruder();
+    out.bed_type         = bed_type_to_gcode_string(print.config().curr_bed_type.value);
+    out.first_layer_time = gres.initial_layer_time;
+    out.nozzle_diameter  = float(print.config().nozzle_diameter.get_at(out.first_extruder));
+    BoundingBoxf all;
+    BBoxData one;
+    for (const PrintObject* obj : print.objects()) {
+        const auto bb = unscaled(const_cast<PrintObject*>(obj)->get_first_layer_bbox(one.area, one.layer_height, one.name));
+        all.merge(bb);
+        one.area *= SCALING_FACTOR * SCALING_FACTOR;
+        one.id   = obj->id().id;
+        one.bbox = {bb.min.x(), bb.min.y(), bb.max.x(), bb.max.y()};
+        out.bbox_objs.push_back(one);
+    }
+    if (print.has_wipe_tower())
+        if (const auto corners = print.first_layer_wipe_tower_corners(); corners.size() > 2) {
+            const auto bb = unscaled(BoundingBox(corners[0], corners[2]));
+            all.merge(bb);
+            one.name = "wipe_tower"; one.id = 1000;
+            one.bbox = {bb.min.x(), bb.min.y(), bb.max.x(), bb.max.y()};
+            out.bbox_objs.push_back(one);
+        }
+    out.bbox_all = {all.min.x(), all.min.y(), all.max.x(), all.max.y()};
+    return out;
+}
+
+struct UnreachableError : public Slic3r::RuntimeError { using Slic3r::RuntimeError::RuntimeError; };
+
+// Of several nozzles each has a part of the plate, or a height, that it can't get to. What was given to one that can't
+// print it only shows in the finished G-code, and the desktop doesn't let that be printed or saved either. Empty when
+// every nozzle gets everywhere it has to.
+std::string out_of_reach(const Model& model, const GCodeProcessorResult& gres, bool bbl)
+{
+    std::string text;
+    auto say = [&](const std::map<int, std::vector<std::pair<int, int>>>& infos, const char* where) {
+        for (const auto& [nozzle, found] : infos)
+            for (const auto& [filament, label] : found) {
+                std::string what = "the prime tower";
+                for (const ModelObject* o : model.objects)
+                    for (const ModelInstance* i : o->instances)
+                        if ((int)i->get_labeled_id() == label) what = "\"" + o->name + "\"";
+                const std::string name = !bbl ? "nozzle " + std::to_string(nozzle + 1) : nozzle == 0 ? "the left nozzle" : "the right nozzle";
+                const std::string line = "Filament " + std::to_string(filament + 1) + " prints with " + name + ", which " + where + " " + what + ".";
+                if (text.find(line) == std::string::npos) text += (text.empty() ? "" : "\n") + line;
+            }
+    };
+    if (gres.gcode_check_result.error_code & 1) say(gres.gcode_check_result.print_area_error_infos, "can't reach all of");
+    if (gres.gcode_check_result.error_code & 2) say(gres.gcode_check_result.print_height_error_infos, "can't go as high as");
+    return text;
+}
+
+// Bambu Lab printers take a sliced plate as a package (".gcode.3mf") that says beside the G-code
+// what is in it: the filaments, the objects, the time, the pictures. All of that is known only while
+// the plate is sliced, so it is written then, with an empty G-code: the app puts the real one in, and
+// its checksum, when the plate is sent or shared, and a plate that never is costs nothing.
+void write_package(const std::string& path, Model& model, const Print& print, GCodeProcessorResult& gres, const Setup& setup)
+{
+    struct Scratch {
+        Model& model; std::string stub;
+        ~Scratch() {
+            boost::system::error_code ec;
+            fs::remove(stub, ec);
+            try { model.remove_backup_path_if_exist(); } catch (...) {}
+        }
+    } scratch{model, path + ".stub"};
+    model.set_backup_path(path + ".work");
+    { std::ofstream stub(scratch.stub); stub << ";\n"; }
+
+    DynamicPrintConfig config = setup.for_print;
+    for (const char* key : {"print_host", "print_host_webui", "printhost_apikey", "printhost_cafile", "printhost_user", "printhost_password", "printhost_port"})
+        config.erase(key);
+
+    PlateData plate;
+    plate.plate_index = 0;
+    for (size_t o = 0; o < model.objects.size(); ++o)
+        for (size_t i = 0; i < model.objects[o]->instances.size(); ++i) plate.objects_and_instances.emplace_back(int(o), int(i));
+    plate.gcode_file       = scratch.stub;
+    plate.is_sliced_valid  = true;
+    plate.gcode_prediction = std::to_string(int(gres.print_statistics.modes[size_t(PrintEstimatedStatistics::ETimeMode::Normal)].time));
+    char grams[32];
+    snprintf(grams, sizeof grams, "%.2f", print.print_statistics().total_weight);
+    plate.gcode_weight            = grams;
+    plate.first_layer_time        = std::to_string(gres.initial_layer_time);
+    plate.toolpath_outside        = gres.toolpath_outside;
+    plate.timelapse_warning_code  = gres.timelapse_warning_code;
+    plate.is_label_object_enabled = gres.label_object_enabled;
+    plate.is_support_used         = print.is_support_used();
+    plate.limit_filament_maps     = gres.limit_filament_maps;
+    plate.layer_filaments         = gres.layer_filaments;
+    plate.filament_change_sequence = gres.filament_change_sequence;
+    plate.nozzle_change_sequence  = gres.nozzle_change_sequence;
+    plate.optimal_assignment      = gres.optimal_assignment;
+    plate.filament_maps           = print.get_filament_maps();
+    const std::string model_name  = text_of(config, "printer_model");
+    for (const auto& vendor : g_bundle->vendors)
+        for (const auto& m : vendor.second.models)
+            if (m.name == model_name) plate.printer_model_id = m.model_id;
+    if (const auto* o = config.option<ConfigOptionFloats>("nozzle_diameter")) plate.nozzle_diameters = o->serialize();
+
+    PlateBBoxData places = first_layer_places(print, gres);
+    const std::vector<std::string> ids = texts_of(config, "filament_ids"), colours = texts_of(config, "filament_colour");
+    plate.parse_filament_info(&gres);
+    for (FilamentInfo& f : plate.slice_filaments_info) {
+        std::string shown;
+        f.type        = config.get_filament_type(shown, f.id);
+        f.filament_id = size_t(f.id) < ids.size() ? bambu_filament_code(ids[f.id]) : std::string();
+        f.color       = size_t(f.id) < colours.size() ? colours[f.id] : std::string("#FFFFFF");
+        places.filament_ids.push_back(f.id);
+        places.filament_colors.push_back(f.color);
+    }
+
+    std::vector<Rgba> paints;
+    for (const std::string& c : colours) paints.push_back(parse_colour(c));
+    ThumbnailData picture = draw_picture(picture_meshes(model, paints), 512, 512);
+    if (picture.is_valid()) plate.plate_thumbnail = picture;
+
+    StoreParams params;
+    params.path   = path.c_str();
+    params.model  = &model;
+    params.config = &config;
+    params.plate_data_list.push_back(&plate);
+    params.export_plate_idx = 0;
+    params.thumbnail_data.push_back(&picture);
+    params.no_light_thumbnail_data.push_back(&picture);
+    params.id_bboxes.push_back(&places);
+    params.strategy = SaveStrategy::Silence | SaveStrategy::SkipModel | SaveStrategy::WithGcode | SaveStrategy::SkipAuxiliary | SaveStrategy::Zip64;
+    if (!store_bbs_3mf(params) || !fs::exists(path)) throw Slic3r::RuntimeError("the package couldn't be written");
 }
 
 // What Print::validate() refused, with enough to let the app offer the way out.
@@ -3133,7 +4078,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
     std::lock_guard<std::mutex> lk(g_mutex);
     JniProgress progress{env->NewGlobalRef(listener), nullptr};
     progress.method = env->GetMethodID(env->GetObjectClass(listener), "onProgress", "(ILjava/lang/String;)V");
-    json result;
+    json result, tower_box;
     try {
         json req = json::parse(jstr(env, jreq));
         // A calibration test in place of the plate: its settings go into the request first.
@@ -3158,6 +4103,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
         if (calib) {
             calib->build(model, config, one ? &one->config : nullptr);
             for (const ModelObject* mo : model.objects) calib_height = std::max(calib_height, mo->instance_bounding_box(0).max.z());
+            if (calib->tall > 0.) calib_height = calib->tall;
         } else {
             FileCache files;
             for (auto& o : req["objects"]) add_plate_object(model, o, n, files, config.opt_float("layer_height"));
@@ -3196,7 +4142,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
         if (print.empty()) throw Slic3r::RuntimeError("Nothing to slice: is the model inside the build plate?");
 
         GCodeProcessorResult gres;
-        std::string path;
+        std::string path, package;
         try {
             print.process();
             progress(90, "Generating G-code");
@@ -3212,6 +4158,11 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
                 return list;
             };
             path = print.export_gcode(req["output"].get<std::string>(), &gres, pictures);
+            // Without its package a plate can still be saved and shared as G-code: failing at it is no reason to lose the slice.
+            if (req.contains("package") && is_bbl(config)) try {
+                package = req["package"].get<std::string>();
+                write_package(package, model, print, gres, setup);
+            } catch (const std::exception& e) { LOGE("package: %s", e.what()); package.clear(); }
         } catch (const SlicingErrors& e) {
             // Its own text is just "Errors": what went wrong is said per object, and models that
             // share a name and a fault say it once.
@@ -3221,13 +4172,37 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
             while (std::getline(lines, line))
                 if (!line.empty() && said.insert(line).second) detail += (detail.empty() ? "" : "\n") + line;
             throw Slic3r::RuntimeError(detail.empty() ? std::string("The plate can't be sliced with these settings") : detail);
+        } catch (const SlicingError& e) {
+            // The prime tower was planned by an estimate, and what was built reaches past the edge of the plate. How far
+            // it goes on each side of its position is known now, so the app can put it where it fits.
+            const auto& mesh = print.wipe_tower_data().wipe_tower_mesh_data;
+            if (mesh && std::string(e.what()).find("Prime tower is partially outside") != std::string::npos) {
+                Polygon foot = mesh->bottom;
+                foot.rotate(Geometry::deg2rad(print.config().wipe_tower_rotation_angle.value));
+                const BoundingBox bb = get_extents(foot);
+                tower_box = {unscaled(bb.min.x()), unscaled(bb.min.y()), unscaled(bb.max.x()), unscaled(bb.max.y())};
+            }
+            throw;
         }
         g_print = nullptr;
+        const std::string reach = out_of_reach(model, gres, is_bbl(config));
+        if (!reach.empty()) throw UnreachableError(reach);
 
         const PrintStatistics& ps = print.print_statistics();
         json w = json::array();
         if (calib) for (const std::string& note : calib->notes) w.push_back(note);
         for (auto& x : warnings) w.push_back(x.string);
+        // the desktop finds these in the finished G-code, too, and says them over the preview
+        if (gres.gcode_check_result.error_code & (1 << 2)) w.push_back("Some of this print is outside the build plate.");
+        if (gres.gcode_check_result.error_code & (1 << 3)) w.push_back("Some of this print is higher than the printer can print.");
+        // no bed temperature means so only where the plate can be chosen: elsewhere it can be a bed that isn't heated
+        if (is_bbl(config) || (config.has("support_multi_bed_types") && config.opt_bool("support_multi_bed_types")))
+            for (int f : gres.filament_printable_reuslt.conflict_filament)
+                w.push_back("Filament " + std::to_string(f + 1) + " can't be printed directly on the " + gres.filament_printable_reuslt.plate_name + ".");
+        // whether the seam shapes did what they are for comes out while the G-code is written, in the desktop's words for them
+        for (const auto& x : print.step_state_with_warnings(psGCodeExport).warnings)
+            if (x.current && x.message_id == (int)PrintStateBase::SlicingPreciseSeamWarning)
+                w.push_back(boost::replace_all_copy(boost::replace_all_copy(x.message, "Precise Seam", "Seam shapes"), "modifier", "shape"));
         char grams[32];
         snprintf(grams, sizeof grams, "%.2f", ps.total_weight);
 
@@ -3244,6 +4219,11 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
                              {"tower", vol(est.wipe_tower_volumes_per_extruder)}, {"flush", vol(est.flush_per_filament)},
                              {"support", vol(est.support_volumes_per_extruder)}});
         }
+        // which nozzle printed it, on a printer that shares its filaments out among several
+        if (print.is_BBL_printer() && setup.nozzles > 1) {
+            const std::vector<int> map = print.get_filament_maps();
+            for (size_t i = 0; i < n && i < map.size(); ++i) usage[i]["nozzle"] = map[i];
+        }
         json tower = nullptr;
         if (print.has_wipe_tower()) {
             const WipeTowerData& wt = print.wipe_tower_data();
@@ -3255,10 +4235,21 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
                       {"filamentMm", ps.total_used_filament}, {"warnings", w}, {"filaments", usage}, {"tower", tower},
                       {"toolChanges", ps.total_toolchanges}};
         if (calib) result["calibHeight"] = calib_height;
+        if (calib && calib->batch.size() > 1) {
+            result["part"] = calib->part; result["parts"] = calib->parts; result["perPlate"] = calib->per_plate;
+            result["patterns"] = json::array();
+            for (const auto& b : calib->batch) result["patterns"].push_back({{"speed", b.speed}, {"accel", b.accel}, {"flow", b.flow}});
+        }
+        if (!package.empty()) result["package"] = package;
         progress(100, "Done");
     } catch (const CanceledException&) {
         g_print = nullptr;
         result = err("Slicing cancelled");
+    } catch (const UnreachableError& e) {
+        g_print = nullptr;
+        LOGE("slice: refused: %s", e.what());
+        result = err(e.what());
+        result["kind"] = "reach";
     } catch (const ValidationError& e) {
         g_print = nullptr;
         LOGE("slice: refused: %s", e.what());
@@ -3269,6 +4260,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
         g_print = nullptr;
         LOGE("slice: %s", e.what());
         result = err(e.what());
+        if (!tower_box.is_null()) { result["kind"] = "tower"; result["box"] = tower_box; }
     }
     env->DeleteGlobalRef(progress.listener);
     // The print and its G-code records are gone by here. The allocator would keep their pages for a
@@ -3302,13 +4294,44 @@ FN(calibInfo)(JNIEnv* env, jobject, jstring jreq)
         double retraction = real("retraction_length", ni);
         if (const auto* o = cfg.option<ConfigOptionFloatsNullable>("filament_retraction_length"); o && fi < o->values.size() && !o->is_nil(fi)) retraction = o->values[fi];
         const BoundingBoxf bed = plate_of(cfg);
+        bool adaptive = false;
+        if (const auto* o = cfg.option<ConfigOptionBools>("adaptive_pressure_advance"); o && !o->values.empty()) adaptive = o->get_at(fi);
+        // what a batch of pressure advance patterns starts from: the speeds and accelerations the process prints
+        // with, and the plastic a pattern's line takes per mm/s
+        const double nozzle  = real("nozzle_diameter", ni) > 0. ? real("nozzle_diameter", ni) : 0.4;
+        const double pa_flow = Flow(float(nozzle * 1.125), float(cfg.opt_float("layer_height")), float(nozzle)).mm3_per_mm() * (real("filament_flow_ratio", fi) > 0. ? real("filament_flow_ratio", fi) : 1.);
+        auto each = [&](std::initializer_list<const char*> keys) {
+            json v = json::array();
+            for (const char* key : keys) if (cfg.has(key)) v.push_back(cfg.get_abs_value_at(key, ni));
+            return v;
+        };
+        const json speeds = each({"outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed"});
+        const json accels = each({"outer_wall_acceleration", "inner_wall_acceleration", "default_acceleration"});
+        // how the printer moves: what the input shaping and cornering tests are about
+        auto said = [&](const char* key) { return cfg.has(key) ? cfg.opt_serialize(key) : std::string(); };
+        auto one  = [&](const char* key) { return cfg.has(key) ? cfg.opt_float(key) : 0.; };
+        auto flag = [&](const char* key) { return cfg.has(key) && cfg.opt_bool(key); };
+        const auto* jerks = cfg.option<ConfigOptionFloats>("machine_max_jerk_x");
+        const auto* jds   = cfg.option<ConfigOptionFloats>("machine_max_junction_deviation");
+        const json motion{{"flavor", said("gcode_flavor")}, {"bbl", is_bbl(cfg)}, {"jd", has_junction_deviation(cfg)},
+                          {"maxJerk", std::min(real("machine_max_jerk_x", 0), real("machine_max_jerk_y", 0))}, {"maxJd", real("machine_max_junction_deviation", 0)},
+                          // how many values the profile keeps for a limit: an edit has to have as many
+                          {"jerks", jerks ? jerks->values.size() : 1}, {"jds", jds ? jds->values.size() : 1},
+                          {"jerk", cfg.has("default_jerk") ? cfg.get_abs_value_at("default_jerk", ni) : 0.}, {"emitLimits", flag("emit_machine_limits_to_gcode")},
+                          {"speed", std::min(real("machine_max_speed_x", 0), real("machine_max_speed_y", 0))}, {"accel", real("machine_max_acceleration_extruding", 0)},
+                          {"shaperOn", flag("input_shaping_emit")}, {"shaper", said("input_shaping_type")},
+                          {"freqX", one("input_shaping_freq_x")}, {"freqY", one("input_shaping_freq_y")},
+                          {"dampX", one("input_shaping_damp_x")}, {"dampY", one("input_shaping_damp_y")},
+                          // as an edit is written, so that a line can be added to it
+                          {"startGcode", said("machine_start_gcode")}};
         return out(env, json{{"ok", true}, {"nozzle", real("nozzle_diameter", ni)}, {"layer", cfg.opt_float("layer_height")},
                              {"belt", cfg.has("belt_printer") && cfg.opt_bool("belt_printer")}, {"bowden", bowden},
                              {"bedW", bed.size().x()}, {"bedD", bed.size().y()}, {"bedH", cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.},
                              {"type", type}, {"temp", whole("nozzle_temperature", fi)},
                              {"tempLow", whole("nozzle_temperature_range_low", fi)}, {"tempHigh", whole("nozzle_temperature_range_high", fi)},
                              {"flow", real("filament_flow_ratio", fi)}, {"maxFlow", real("filament_max_volumetric_speed", fi)},
-                             {"pa", real("pressure_advance", fi)}, {"paOn", pa_on}, {"retraction", retraction}});
+                             {"pa", real("pressure_advance", fi)}, {"paOn", pa_on}, {"retraction", retraction},
+                             {"adaptive", adaptive}, {"paFlow", pa_flow}, {"speeds", speeds}, {"accels", accels}, {"motion", motion}});
     } catch (const std::exception& e) {
         LOGE("calibInfo: %s", e.what());
         return out(env, err(e.what()));
@@ -3499,8 +4522,9 @@ void note_slot_edits(DynamicPrintConfig& project, const json& req, size_t n)
 // have of their own, each plate with its name and picture, and every setting in use with the edits
 // made on the presets. The desktop opens it as a project; any other slicer reads the models out of it.
 // Request: the settings of a slice request plus {output, title?} and either `objects` (and `tower`),
-// one plate, or plates:[{name?, objects:[…], tower?:{x,y}}], which the desktop finds laid out in its
-// grid. Answer: {ok, path, objects, plates}.
+// one plate, or plates:[{name?, objects:[…], tower?:{x,y}, config?:{}, locked?}], which the desktop
+// finds laid out in its grid; `config` is what a plate prints with in place of the project's settings
+// (PLATE_KEYS). Answer: {ok, path, objects, plates}.
 FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
 {
     json result;
@@ -3586,6 +4610,13 @@ FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
         for (int k = 0; k < count; ++k) {
             data[k].plate_index = k;
             data[k].plate_name = plates[k].value("name", std::string());
+            data[k].locked = plates[k].value("locked", false);
+            if (plates[k].contains("config") && plates[k]["config"].is_object())
+                for (const char* key : PLATE_KEYS)
+                    if (plates[k]["config"].contains(key) && plates[k]["config"][key].is_string()) {
+                        ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::EnableSilent);
+                        data[k].config.set_deserialize(key, plates[k]["config"][key].get<std::string>(), ctx);
+                    }
             for (size_t i = span[k].first; i < span[k].second && i < model.objects.size(); ++i) data[k].objects_and_instances.emplace_back(int(i), 0);
             if (span[k].second > span[k].first)
                 pictures[k] = draw_picture(picture_meshes(model, colours, span[k].first, span[k].second), 512, 512);   // the desktop's size
@@ -4061,18 +5092,27 @@ static CutParts cut_parts(const ModelObject* mo, const Matrix3d& m, float z)
 // ---------------------------------------------------------------- dovetail
 //
 // A tongue along the whole cut face of the piece below, wider at its top than at the face, and a slot for it in the other
-// one: they slide together from the side. Each piece is the part with one long solid taken off, by CGAL's exact booleans.
+// one: they slide together from the side. There can be several side by side, and they can narrow along their way: then the
+// pieces wedge tight at the end of it. Each piece is the part with one long solid taken off, by CGAL's exact booleans.
 
 struct Dovetail {
     static constexpr double FLAPS = PI / 3;   // the desktop's own first value
     double width = 10, depth = 5, gap = 0.15, shift = 0;   // width at the face; shift of its middle from that of the face
     bool across = false;                                   // runs along u instead of v
+    int count = 1;                                         // side by side, `pitch` from middle to middle
+    double pitch = 0;
+    double narrow = 0;                                     // how much either side comes in for each mm of the way; < 0: goes out
     Vec2d mid = Vec2d::Zero();                             // of the cut face
 
-    double tongue(double h) const { return width / 2 + h / std::tan(FLAPS); }        // half as wide, h from the face
-    double slot(double h) const { return tongue(h) + gap / std::sin(FLAPS); }
+    // half as wide, h from the face and at t (u or v) of the way; the width asked for is the one half way
+    double tongue(double h, double t) const { return width / 2 + h / std::tan(FLAPS) - narrow * (t - (across ? mid.x() : mid.y())); }
+    // the wall leans two ways, and the gap is square to it
+    double room() const { const double flap = 1 / std::tan(FLAPS); return gap * std::sqrt(1 + flap * flap + narrow * narrow); }
+    double slot(double h, double t) const { return tongue(h, t) + room(); }
+    double tongue(double h) const { return tongue(h, across ? mid.x() : mid.y()); }
+    double slot(double h) const { return tongue(h) + room(); }
     double slot_depth() const { return depth + gap; }
-    Vec2d centre() const { return mid + (across ? Vec2d(0, shift) : Vec2d(shift, 0)); }
+    Vec2d centre(int k) const { const double off = shift + (k - (count - 1) / 2.) * pitch; return mid + (across ? Vec2d(0, off) : Vec2d(off, 0)); }
 };
 
 static bool is_dovetail(const json& req)
@@ -4092,11 +5132,15 @@ static Dovetail read_dovetail(const json& j, const CutParts& m)
     BoundingBox bb;
     for (auto* side : {&m.below, &m.above}) for (const ExPolygons& e : *side) if (!e.empty()) bb.merge(get_extents(e));
     if (bb.defined) d.mid = unscaled(bb.center());
+    d.count = std::clamp(j.value("count", 1), 1, 12);
+    const Vec2d face = bb.defined ? Vec2d(unscaled(bb.size())) : Vec2d(0, 0);
+    d.pitch = (d.across ? face.y() : face.x()) / d.count;
+    d.narrow = std::tan(Geometry::deg2rad(std::clamp(j.value("narrow", 0.), -30., 30.)));
     return d;
 }
 
-// Whether the tongue and the walls of its slot have material to be made of, along most of the way.
-static bool dovetail_fits(const CutParts& m, const Dovetail& d)
+// Whether each tongue and the walls of its slot have material to be made of, along most of the way.
+static std::vector<bool> dovetail_fits(const CutParts& m, const Dovetail& d)
 {
     const double top = d.slot_depth();
     const std::vector<double> hs{0.01, top / 2, top - 0.01, top + JOINT_WALL};
@@ -4113,51 +5157,90 @@ static bool dovetail_fits(const CutParts& m, const Dovetail& d)
     for (ExPolygons& e : at) { e = union_ex(e); if (!e.empty()) bb.merge(get_extents(e)); }
     under = union_ex(under);
     if (!under.empty()) bb.merge(get_extents(under));
-    if (!bb.defined) return false;
-    const Vec2d lo = unscaled(bb.min) - Vec2d(1, 1), hi = unscaled(bb.max) + Vec2d(1, 1), c = d.centre();
-    // how much of the way there is material from w1 to w2 beside the middle of it, in mm
-    auto length = [&](const ExPolygons& area, double w1, double w2) {
-        const Vec2d a = d.across ? Vec2d(lo.x(), c.y() + w1) : Vec2d(c.x() + w1, lo.y());
-        const Vec2d b = d.across ? Vec2d(hi.x(), c.y() + w2) : Vec2d(c.x() + w2, hi.y());
-        const ExPolygon band(Polygon({Point::new_scale(a.x(), a.y()), Point::new_scale(b.x(), a.y()), Point::new_scale(b.x(), b.y()), Point::new_scale(a.x(), b.y())}));
+    std::vector<bool> fits(d.count, false);
+    if (!bb.defined) return fits;
+    const Vec2d lo = unscaled(bb.min) - Vec2d(1, 1), hi = unscaled(bb.max) + Vec2d(1, 1);
+    const double from = d.across ? lo.x() : lo.y(), to = d.across ? hi.x() : hi.y();
+    // the narrow end is still something, and there is a wall between two slots at the wide one
+    if (std::min(d.tongue(0, from), d.tongue(0, to)) < 0.5) return fits;
+    if (d.count > 1 && d.pitch < 2 * std::max(d.slot(top, from), d.slot(top, to)) + JOINT_WALL) return fits;
+    using Edge = std::function<double(double)>;   // how far beside the middle, by the place along the way
+    // how much of the way there is material between two such edges, in mm
+    auto length = [&](const ExPolygons& area, const Vec2d& c, const Edge& w1, const Edge& w2) {
+        auto at = [&](double t, const Edge& w) { return d.across ? Point::new_scale(t, c.y() + w(t)) : Point::new_scale(c.x() + w(t), t); };
+        Polygon outline({at(from, w1), at(from, w2), at(to, w2), at(to, w1)});
+        outline.make_counter_clockwise();
+        const ExPolygon band(outline);
         double sum = 0;
         for (const ExPolygon& e : intersection_ex(area, ExPolygons{band})) sum += e.area();
-        return sum * SCALING_FACTOR * SCALING_FACTOR / (w2 - w1);
+        const double half_way = (from + to) / 2;
+        return sum * SCALING_FACTOR * SCALING_FACTOR / (w2(half_way) - w1(half_way));
     };
-    const double run = length(at[0], -d.slot(0), d.slot(0)), most = 0.6 * run;
-    if (run < 2 || length(under, -d.tongue(0), d.tongue(0)) < most) return false;
-    for (size_t i = 0; i < 3; ++i) {
-        const double w = d.slot(hs[i]);
-        if (length(at[i], -w - 1.2, -w) < most || length(at[i], w, w + 1.2) < most) return false;
+    // the side of a tongue or slot at height h, `more` mm further out
+    auto side = [&](bool slot, double h, int sign, double more) -> Edge {
+        return [&d, slot, h, sign, more](double t) { return sign * ((slot ? d.slot(h, t) : d.tongue(h, t)) + more); }; };
+    for (int k = 0; k < d.count; ++k) {
+        const Vec2d c = d.centre(k);
+        const double run = length(at[0], c, side(true, 0, -1, 0), side(true, 0, 1, 0)), most = 0.6 * run;
+        bool ok = run >= 2 && length(under, c, side(false, 0, -1, 0), side(false, 0, 1, 0)) >= most;
+        for (size_t i = 0; i < 3 && ok; ++i)
+            ok = length(at[i], c, side(true, hs[i], -1, 1.2), side(true, hs[i], -1, 0)) >= most && length(at[i], c, side(true, hs[i], 1, 0), side(true, hs[i], 1, 1.2)) >= most;
+        fits[k] = ok && length(at[3], c, side(true, top, -1, 0), side(true, top, 1, 0)) >= most;
     }
-    return length(at[3], -d.slot(top), d.slot(top)) >= most;
+    return fits;
 }
 
-// What the piece below (or above) has to lose: everything past the cut face but the tongue, or everything before it and the slot.
+// What the piece below (or above) has to lose: everything past the cut face but the tongues, or everything before it and the slots.
 static indexed_triangle_set dovetail_cutter(const Dovetail& d, const BoundingBoxf3& bb, float z, bool below)
 {
-    const double l = bb.size().norm() + std::abs(d.shift) + d.slot(d.slot_depth()) + 10;
-    using Triangles = std::vector<Vec3i32>;
-    const double w0 = below ? d.tongue(0) : d.slot(0), h = below ? d.depth : d.slot_depth(), w1 = below ? d.tongue(h) : d.slot(h);
-    const std::vector<Vec2d> profile = below ? std::vector<Vec2d>{{-l, 0}, {-w0, 0}, {-w1, h}, {w1, h}, {w0, 0}, {l, 0}, {l, l}, {-l, l}}
-                                             : std::vector<Vec2d>{{-l, -l}, {l, -l}, {l, 0}, {w0, 0}, {w1, h}, {-w1, h}, {-w0, 0}, {-l, 0}};
-    const Triangles cap = below ? Triangles{{0, 1, 2}, {0, 2, 7}, {2, 3, 7}, {3, 6, 7}, {3, 5, 6}, {3, 4, 5}}
-                                : Triangles{{0, 1, 2}, {0, 2, 3}, {0, 3, 6}, {0, 6, 7}, {3, 4, 5}, {3, 5, 6}};
-    const Vec2d c = d.centre();
+    const double l = bb.size().norm() + std::abs(d.shift) + d.count * (d.pitch + d.slot(d.slot_depth())) + 10;
+    const double h = below ? d.depth : d.slot_depth();
+    // Seen from the end: a row of points at the face and one where the tongues stop, from left to right, the corner of the
+    // big block at either end of both, and the block's far corners. The two ends of the cutter have the same points, moved.
+    const int teeth = d.count, row = 2 * teeth + 2, n = 2 * row + 2;
+    const double ends[2] = {(d.across ? bb.min.x() : bb.min.y()) - 1, (d.across ? bb.max.x() : bb.max.y()) + 1};
     indexed_triangle_set its;
-    for (double t : {-l, l})
-        for (const Vec2d& p : profile)
-            its.vertices.push_back((d.across ? Vec3d(c.x() + t, c.y() + p.x(), z + p.y()) : Vec3d(c.x() + p.x(), c.y() + t, z + p.y())).cast<float>());
-    const int n = int(profile.size());
-    for (const Vec3i32& t : cap) {
-        its.indices.emplace_back(t[0], t[2], t[1]);
-        its.indices.emplace_back(t[0] + n, t[1] + n, t[2] + n);
+    for (double t : ends) {
+        auto put = [&](double u, double up) {
+            const Vec2d c = d.centre(0);
+            its.vertices.push_back((d.across ? Vec3d(t, c.y() + u, z + up) : Vec3d(c.x() + u, t, z + up)).cast<float>());
+        };
+        for (double up : {0., h}) {
+            put(-l, up);
+            for (int k = 0; k < teeth; ++k) {
+                const double w = below ? d.tongue(up, t) : d.slot(up, t);
+                put(k * d.pitch - w, up);
+                put(k * d.pitch + w, up);
+            }
+            put(l, up);
+        }
+        put(-l, below ? l : -l);
+        put(l, below ? l : -l);
     }
-    for (int i = 0; i < n; ++i) {
-        const int k = (i + 1) % n;
-        its.indices.emplace_back(i, k, k + n);
-        its.indices.emplace_back(i, k + n, i + n);
+    std::vector<Vec3i32> cap;
+    auto quad = [&](int k) { cap.emplace_back(k, k + 1, row + k + 1); cap.emplace_back(k, row + k + 1, row + k); };   // between the rows
+    if (below) {
+        for (int k = 0; k + 1 < row; k += 2) quad(k);              // beside and between the tongues
+        for (int k = 0; k + 1 < row; ++k) cap.emplace_back(row + k, row + k + 1, 2 * row);
+        cap.emplace_back(2 * row - 1, 2 * row + 1, 2 * row);
+    } else {
+        for (int k = 1; k + 1 < row; k += 2) quad(k);              // the slots
+        for (int k = 0; k + 1 < row; ++k) cap.emplace_back(2 * row, k + 1, k);
+        cap.emplace_back(2 * row, 2 * row + 1, row - 1);
     }
+    // the walls stand on the edges only one triangle of the cap has
+    std::set<std::pair<int, int>> edges;
+    for (const Vec3i32& c : cap) {
+        its.indices.emplace_back(c[0], c[2], c[1]);
+        its.indices.emplace_back(c[0] + n, c[1] + n, c[2] + n);
+        for (int k = 0; k < 3; ++k) edges.emplace(c[k], c[(k + 1) % 3]);
+    }
+    for (const auto& [a, b] : edges) {
+        if (edges.count({b, a})) continue;
+        its.indices.emplace_back(a, b, b + n);
+        its.indices.emplace_back(a, b + n, a + n);
+    }
+    its_compactify_vertices(its);
     if (its_volume(its) < 0) its_flip_triangles(its);
     return its;
 }
@@ -4183,7 +5266,7 @@ static bool dovetail_cut(const indexed_triangle_set& part, const Dovetail& d, fl
     const double left = (lower.indices.empty() ? 0. : its_volume(lower)) + (upper.indices.empty() ? 0. : its_volume(upper));
     // what is lost is the gap, no more
     const double h = d.slot_depth();
-    const double room = ((d.slot(0) + d.slot(h)) * h - (d.tongue(0) + d.tongue(d.depth)) * d.depth) * bb.size().norm();
+    const double room = d.count * ((d.slot(0) + d.slot(h)) * h - (d.tongue(0) + d.tongue(d.depth)) * d.depth) * bb.size().norm();
     if (left > volume * 1.001 + 0.01 || left < volume * 0.999 - room - 0.01) {
         LOGE("dovetail: %.3f mm3 came out as %.3f", volume, left);
         return false;
@@ -4196,8 +5279,8 @@ static bool dovetail_cut(const indexed_triangle_set& part, const Dovetail& d, fl
 // u, v are the two axes after the cut axis (cut across Z: x, y; across X: y, z; across Y: z, x), or the first two rows of
 // `frame`, from the model centre.
 // Answer: {points:[[u,v]…], fits:[bool…], face:[[u,v,u,v…]…]}: the places suggested for `count` of them, or whether
-// each of `points` will do, and the outline of the cut face. A dovetail is {type:"dovetail", size (its width at the face), depth,
-// gap, shift, across}: one point, its middle.
+// each of `points` will do, and the outline of the cut face. Dovetails are {type:"dovetail", size (their width at the face, half
+// way along), depth, gap, shift, across, count, narrow (degrees either side comes in along the way)}: a point for the middle of each.
 FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
 {
     try {
@@ -4230,8 +5313,8 @@ FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
             fits.push_back(ok);
         }
         if (dovetail) {
-            points.push_back({tail.centre().x(), tail.centre().y()});
-            fits.push_back(dovetail_fits(last, tail));
+            for (int k = 0; k < tail.count; ++k) points.push_back({tail.centre(k).x(), tail.centre(k).y()});
+            fits = dovetail_fits(last, tail);
         }
         ExPolygons all;
         for (const auto& e : last.above) append(all, e);
@@ -4248,13 +5331,151 @@ FN(cutJoints)(JNIEnv* env, jobject, jstring jreq)
     }
 }
 
+// ---------------------------------------------------------------- paint on the pieces of a model
+// What is painted is kept by triangle, and the pieces have triangles of their own. Those the cut didn't touch take the paint of
+// the one they were exactly as it is; on the others Orca's own remap (what the desktop does after a cut) paints what lay there.
+// Cut faces and connectors stay unpainted, being new.
+
+// The code of a triangle that is all one state, and whether a code is one of those (its last letter is where it begins).
+static std::string one_state(int state)
+{
+    static const char* digit = "0123456789ABCDEF";
+    if (state < 3) return std::string(1, digit[state << 2]);
+    if (state < 18) return std::string(1, digit[state - 3]) + "C";
+    return std::string(1, digit[std::min(state - 18, 15)]) + "FC";
+}
+static bool in_one_state(const std::string& code) { return code.empty() || code.back() == '0' || code.back() == '4' || code.back() == '8' || code.back() == 'C'; }
+
+// `source`: the parts of the painted model, in the frame the pieces were made in, triangle by triangle those of `painted`.
+// `place` is what took each part there from its own frame.
+// `files`: the pieces' files, piece k out of part from[k], its box in the frame of its file box[k]; `back` takes the frame of `source` to
+// that of the files. Writes one paint file for all of them together to `path`; false when none of them has any paint.
+static bool paint_pieces(const std::vector<indexed_triangle_set>& source, const std::vector<const ModelVolume*>& painted, const std::vector<Transform3d>& place, const std::vector<std::string>& files,
+                         const std::vector<int>& from, const std::vector<BoundingBoxf3>& box, const Matrix3d& back, const std::string& path)
+{
+    bool any = false;
+    for (const ModelVolume* v : painted) for (int kind = 0; kind < pkCount; ++kind) any |= !annotation(*v, kind).empty();
+    if (!any || files.empty()) return false;
+    Model model;
+    FileCache cache;
+    ModelObject* mo = load_merged(model, files, -1, cache);
+    std::vector<ModelVolume*> pieces;
+    for (ModelVolume* v : mo->volumes) if (v->is_model_part()) pieces.push_back(v);
+    if (pieces.size() != files.size() || from.size() != files.size() || box.size() != files.size()) return false;
+    any = false;
+    for (size_t k = 0; k < pieces.size(); ++k) {
+        ModelVolume& piece = *pieces[k];
+        const indexed_triangle_set& whole = source.at(from[k]);
+        const ModelVolume& paint = *painted.at(from[k]);
+        // mirrored, the corners of a triangle go round the other way, and the way it is divided can't be told that way round
+        const bool mirrored = place.at(from[k]).linear().determinant() < 0;
+        std::vector<int> kinds;
+        for (int kind = 0; kind < pkCount; ++kind) if (!annotation(paint, kind).empty()) kinds.push_back(kind);
+        if (kinds.empty()) continue;
+        // the piece where it was in the whole: reading a file may have moved it
+        indexed_triangle_set its = piece.mesh().its;
+        its_transform(its, piece.get_matrix());
+        const Vec3d moved = box[k].center() - TriangleMesh(its).bounding_box().center();
+        its_transform(its, Transform3d(Eigen::Translation3d(moved)));
+        Transform3d turn = Transform3d::Identity();
+        turn.linear() = back.transpose();
+        its_transform(its, turn);
+
+        const BoundingBoxf3 bb = TriangleMesh(whole).bounding_box();
+        const float eps = std::max(2e-4f, float(bb.size().norm()) * 2e-6f);
+        const auto tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(whole.vertices, whole.indices);
+        std::vector<int> same(its.indices.size(), -1);   // the triangle of the whole this one is, corner by corner
+        std::vector<char> kept(whole.indices.size(), 0);
+        for (size_t f = 0; f < its.indices.size(); ++f) {
+            const Vec3f a = its.vertices[its.indices[f][0]], b = its.vertices[its.indices[f][1]], c = its.vertices[its.indices[f][2]];
+            Eigen::AlignedBox3f at;
+            at.extend(a);
+            at.min() -= Vec3f::Constant(eps); at.max() += Vec3f::Constant(eps);
+            AABBTreeIndirect::traverse(tree, AABBTreeIndirect::intersecting(at), [&](const auto& node) {
+                const size_t i = node.idx;
+                if (i >= whole.indices.size()) return true;
+                const Vec3i32& t = whole.indices[i];
+                if ((whole.vertices[t[0]] - a).cwiseAbs().maxCoeff() > eps || (whole.vertices[t[1]] - b).cwiseAbs().maxCoeff() > eps
+                    || (whole.vertices[t[2]] - c).cwiseAbs().maxCoeff() > eps) return true;
+                for (int kind : kinds)
+                    if (mirrored && !in_one_state(annotation(paint, kind).get_triangle_as_string(int(i)))) return false;
+                same[f] = int(i);
+                kept[i] = 1;
+                return false;
+            });
+        }
+        // what is left of the piece, and what is left to look for on it
+        indexed_triangle_set rest;
+        std::vector<int> rest_of;
+        rest.vertices = its.vertices;
+        for (size_t f = 0; f < same.size(); ++f) if (same[f] < 0) { rest.indices.push_back(its.indices[f]); rest_of.push_back(int(f)); }
+        its_compactify_vertices(rest);
+        for (int kind : kinds) {
+            const FacetsAnnotation& was = annotation(paint, kind);
+            FacetsAnnotation& now = annotation(piece, kind);
+            std::vector<std::string> code(its.indices.size());
+            for (size_t f = 0; f < same.size(); ++f) if (same[f] >= 0) code[f] = was.get_triangle_as_string(same[f]);
+            if (!rest.indices.empty()) {
+                indexed_triangle_set torn;
+                std::vector<std::string> torn_code;
+                if (mirrored) {
+                    // every painted bit of the surface as a triangle of its own, all of it one colour
+                    const std::vector<bool>& used = was.get_data().used_states;
+                    for (size_t state = 1; state < used.size(); ++state) {
+                        if (!used[state]) continue;
+                        indexed_triangle_set bits = was.get_facets(paint, EnforcerBlockerType(state));
+                        its_transform(bits, place[from[k]]);
+                        its_flip_triangles(bits);
+                        torn_code.insert(torn_code.end(), bits.indices.size(), one_state(int(state)));
+                        its_merge(torn, bits);
+                    }
+                } else {
+                    torn.vertices = whole.vertices;
+                    for (const auto& entry : was.get_data().triangles_to_split)
+                        if (!kept[entry.triangle_idx]) { torn.indices.push_back(whole.indices[entry.triangle_idx]); torn_code.push_back(was.get_triangle_as_string(entry.triangle_idx)); }
+                }
+                if (!torn.indices.empty()) {
+                    its_compactify_vertices(torn);
+                    now.set_data(TriangleSelector::TriangleSplittingData());
+                    for (size_t i = 0; i < torn_code.size(); ++i) now.set_triangle_from_string(int(i), torn_code[i]);
+                    const TriangleSelector::TriangleSplittingData data = now.get_data();
+                    now.set_data(TriangleSelector::remap_painting(torn, data, rest, Transform3d::Identity(), std::nullopt));
+                    for (const auto& entry : now.get_data().triangles_to_split) code[rest_of[entry.triangle_idx]] = now.get_triangle_as_string(entry.triangle_idx);
+                }
+            }
+            now.set_data(TriangleSelector::TriangleSplittingData());
+            for (size_t f = 0; f < code.size(); ++f) if (!code[f].empty()) { now.set_triangle_from_string(int(f), code[f]); any = true; }
+            now.shrink_to_fit();
+        }
+    }
+    if (any && !write_paint(*mo, path)) { boost::system::error_code ec; fs::remove(path, ec); return false; }
+    return any;
+}
+
+// The same, for a job that is worth finishing without the paint when that can't be carried over.
+static bool try_paint_pieces(const std::vector<indexed_triangle_set>& source, const std::vector<const ModelVolume*>& painted, const std::vector<Transform3d>& place, const std::vector<std::string>& files,
+                             const std::vector<int>& from, const std::vector<BoundingBoxf3>& box, const Matrix3d& back, const std::string& path)
+{
+    try {
+        return paint_pieces(source, painted, place, files, from, box, back, path);
+    } catch (const std::exception& e) {
+        LOGE("paint on the pieces: %s", e.what());
+        boost::system::error_code ec;
+        fs::remove(path, ec);
+        return false;
+    }
+}
+
 // Cut an object with a plane square to one axis, or in any other direction with `frame` (see cut_turn). `pos` is measured
 // along that axis or direction in the object's own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
 // own, so the two sides keep their parts (and with them their filaments); each piece is written as
-// an STL with the transform baked in, all in one frame. Colours painted on the model don't survive.
-// Request: {path | paths[], object?, xf[9], axis 0..2 | frame[9], pos, out:"<path prefix>", joints?: as for cutJoints, with points}
-// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), cx…sz}], dowel?, dowels?}:
-// the file of one dowel and how many of them the holes take.
+// an STL with the transform baked in, all in one frame. What is painted goes into a paint file for each side.
+// Raised text the cut goes through is cut with the model, by the plane alone: each of `texts` is {file, m[9], at[3]} as in a made
+// shape, with `frame`, the m of the text lying flat when `m` is that of text that follows the surface.
+// Request: {path | paths[], object?, xf[9], axis 0..2 | frame[9], pos, out:"<path prefix>", joints?: as for cutJoints, with points, texts?}
+// Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), paint?, cx…sz}], dowel?, dowels?}:
+// the file of one dowel and how many of them the holes take; and texts:[{a?, b?}], for each text what of it is on either side:
+// {path (one unit across, as artMesh writes it), m[9], at[3], sx, sy: its size}, in the frame the pieces are in.
 FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::vector<std::string> written;
@@ -4269,7 +5490,7 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         const float z = (float)req.at("pos").get<double>();
         const std::string prefix = req.at("out").get<std::string>();
 
-        struct Side { json paths = json::array(), from = json::array(); BoundingBoxf3 bb; size_t triangles = 0; };
+        struct Side { std::vector<std::string> paths; std::vector<int> from; std::vector<BoundingBoxf3> box; BoundingBoxf3 bb; size_t triangles = 0; };
         Side sides[2];
         auto emit = [&](indexed_triangle_set& its, int side, int part) {
             its_remove_degenerate_faces(its);
@@ -4285,6 +5506,7 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
             written.push_back(path);
             sides[side].paths.push_back(path);
             sides[side].from.push_back(part);
+            sides[side].box.push_back(bb);
             sides[side].bb.merge(bb);
             sides[side].triangles += piece.its.indices.size();
         };
@@ -4297,7 +5519,8 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
         if (dovetail) {
             whole.outline();
             tail = read_dovetail(req["joints"], whole);
-            if (!dovetail_fits(whole, tail)) return out(env, err("The dovetail doesn't fit where it was put"));
+            const std::vector<bool> fits = dovetail_fits(whole, tail);
+            if (std::find(fits.begin(), fits.end(), false) != fits.end()) return out(env, err("The dovetail doesn't fit where it was put"));
         } else if (req.contains("joints") && req["joints"].is_object()) {
             joints = read_joints(req["joints"]);
             whole.outline();
@@ -4334,14 +5557,72 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
             for (auto& path : written) fs::remove(path);
             return out(env, err("The cut doesn't go through the model"));
         }
+        std::vector<const ModelVolume*> painted;
+        std::vector<Transform3d> place;
+        for (const ModelVolume* v : mo->volumes) {
+            if (!v->is_model_part()) continue;
+            painted.push_back(v);
+            place.push_back(Transform3d(turn * xf) * v->get_matrix());
+        }
         json parts = json::array();
         for (int i = 0; i < 2; ++i) {
             const Vec3d c = sides[i].bb.center(), sz = sides[i].bb.size();
             parts.push_back({{"side", i == 0 ? "a" : "b"}, {"paths", sides[i].paths}, {"from", sides[i].from},
                              {"cx", c.x()}, {"cy", c.y()}, {"cz", c.z()}, {"sx", sz.x()}, {"sy", sz.y()}, {"sz", sz.z()},
                              {"triangles", sides[i].triangles}});
+            const std::string paint = prefix + (i == 0 ? "_a" : "_b") + ".orcapaint";
+            if (try_paint_pieces(whole.its, painted, place, sides[i].paths, sides[i].from, sides[i].box, back, paint)) {
+                written.push_back(paint);
+                parts.back()["paint"] = paint;
+            }
         }
         json answer = {{"ok", true}, {"parts", parts}};
+        if (req.contains("texts") && req["texts"].is_array()) {
+            json texts = json::array();
+            for (size_t k = 0; k < req["texts"].size(); ++k) {
+                const json& tx = req["texts"][k];
+                Matrix3d m, flat;
+                Vec3d at;
+                const json& lying = tx.contains("frame") ? tx["frame"] : tx.at("m");
+                for (int i = 0; i < 9; ++i) { m(i / 3, i % 3) = tx.at("m").at(i).get<double>(); flat(i / 3, i % 3) = lying.at(i).get<double>(); }
+                for (int i = 0; i < 3; ++i) at(i) = tx.at("at").at(i).get<double>();
+                TriangleMesh art;
+                if (!art.ReadSTLFile(tx.at("file").get<std::string>().c_str()) || art.empty()) throw Slic3r::RuntimeError("Couldn't read the text");
+                Transform3d place = Transform3d::Identity();
+                place.linear() = turn * xf * m;
+                place.translation() = turn * xf * at;
+                art.transform(place, place.linear().determinant() < 0.);
+                indexed_triangle_set half[2];
+                cut_mesh(art.its, z, &half[1], &half[0], true);
+                // along the text, up it and out of its face, as printed
+                Matrix3d axes = xf * flat;
+                for (int c = 0; c < 3; ++c) axes.col(c).normalize();
+                Transform3d view = Transform3d::Identity();
+                view.linear() = axes.inverse() * back;
+                json both = json::object();
+                for (int i = 0; i < 2; ++i) {
+                    its_remove_degenerate_faces(half[i]);
+                    its_compactify_vertices(half[i]);
+                    if (half[i].indices.empty()) continue;
+                    TriangleMesh piece(std::move(half[i]));
+                    piece.transform(view, view.linear().determinant() < 0.);
+                    const BoundingBoxf3 bb = piece.bounding_box();
+                    const Vec3d size = bb.size(), middle = bb.center();
+                    if (size.minCoeff() < 0.01) continue;
+                    for (Vec3f& p : piece.its.vertices) p = (p.cast<double>() - middle).cwiseQuotient(size).cast<float>();
+                    const std::string side = i == 0 ? "a" : "b", path = prefix + "_text" + std::to_string(k) + side + ".stl";
+                    if (!its_write_stl_binary(path.c_str(), "text", piece.its)) throw Slic3r::RuntimeError("Couldn't write " + path);
+                    written.push_back(path);
+                    const Matrix3d to = axes * size.asDiagonal();
+                    const Vec3d where = axes * middle;
+                    json jm = json::array();
+                    for (int n = 0; n < 9; ++n) jm.push_back(to(n / 3, n % 3));
+                    both[side] = {{"path", path}, {"m", jm}, {"at", {where.x(), where.y(), where.z()}}, {"sx", size.x()}, {"sy", size.y()}};
+                }
+                texts.push_back(both);
+            }
+            answer["texts"] = texts;
+        }
         if (joints.dowel && !joints.at.empty()) {
             const std::string path = prefix + "_dowel.stl";
             if (!its_write_stl_binary(path.c_str(), "dowel", make_dowel(joints))) throw Slic3r::RuntimeError("Couldn't write " + path);
@@ -4361,9 +5642,11 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 // or into the pieces of its surface that don't touch each other ("shells", the desktop's own its_split).
 // The pieces are written as STL files in the frame of the model as load_merged leaves it (no transform
 // baked in), so the app keeps the model's turn and size and works out from c where each piece stands.
-// Painting doesn't come along: it is stored by triangle of the whole.
-// Request: {path | paths[], object?, by:"parts"|"shells", out:"<path prefix>", most?: pieces allowed}
-// Answer: {pieces:[{path, from (which part of the model it came out of), c:[x,y,z], triangles}]}
+// What is painted goes into a paint file for each piece, or with `together` one for all of them as parts of a model.
+// With `moves` nothing comes apart: the model is written with its parts (by "parts", together) where they were moved to, each
+// {part, m[9], from[3], to[3]}: turned and sized by m about `from`, which comes to lie at `to`. The parts in `leave` are left out.
+// Request: {path | paths[], object?, by:"parts"|"shells", together?, out:"<path prefix>", most?: pieces allowed, moves?, leave?}
+// Answer: {pieces:[{path, from (which part of the model it came out of), c:[x,y,z], triangles, paint?}], paint?}
 FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::vector<std::string> written;
@@ -4375,9 +5658,14 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
         const bool shells = req.value("by", std::string("shells")) == "shells";
         const std::string prefix = req.at("out").get<std::string>();
         const size_t most = req.value("most", size_t(200));
+        const bool moving = req.contains("moves");
+        const std::vector<int> leave = req.value("leave", std::vector<int>());
 
         struct Piece { indexed_triangle_set its; int from; };
         std::vector<Piece> found;
+        std::vector<indexed_triangle_set> whole;
+        std::vector<const ModelVolume*> painted;
+        std::vector<Transform3d> place;
         int part = 0;
         for (const ModelVolume* v : mo->volumes) {
             if (!v->is_model_part()) continue;
@@ -4385,8 +5673,12 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
             const Transform3d t = v->get_matrix();
             mesh.transform(t, t.linear().determinant() < 0);
             std::vector<indexed_triangle_set> its;
-            if (shells) its = its_split(mesh.its);
+            if (std::find(leave.begin(), leave.end(), part) != leave.end()) {}
+            else if (shells) its = its_split(mesh.its);
             else its.push_back(mesh.its);
+            whole.push_back(mesh.its);
+            painted.push_back(v);
+            place.push_back(t);
             for (indexed_triangle_set& one : its) {
                 its_remove_degenerate_faces(one);
                 its_compactify_vertices(one);
@@ -4396,10 +5688,14 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
             }
             ++part;
         }
-        if (found.size() < 2) return out(env, json{{"ok", false}, {"kind", "whole"}, {"error", "This model is a single piece"}});
+        if (found.empty()) return out(env, err("Nothing would be left of this model"));
+        if (found.size() < 2 && !moving) return out(env, json{{"ok", false}, {"kind", "whole"}, {"error", "This model is a single piece"}});
         if (found.size() > most)
             return out(env, json{{"ok", false}, {"kind", "many"}, {"count", found.size()}, {"error", "This model comes apart into " + std::to_string(found.size()) + " pieces, too many to handle one by one"}});
 
+        const bool together = req.value("together", false);
+        std::vector<int> from;
+        std::vector<BoundingBoxf3> box;
         json pieces = json::array();
         for (size_t i = 0; i < found.size(); ++i) {
             const std::string name = "p" + std::to_string(i + 1), path = prefix + "_" + name + ".stl";
@@ -4407,8 +5703,32 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
             written.push_back(path);
             const auto c = bounding_box(found[i].its).center();
             pieces.push_back({{"path", path}, {"from", found[i].from}, {"c", {c.x(), c.y(), c.z()}}, {"triangles", found[i].its.indices.size()}});
+            from.push_back(found[i].from);
+            box.push_back(TriangleMesh(found[i].its).bounding_box());
         }
-        return out(env, json{{"ok", true}, {"pieces", pieces}});
+        json answer = {{"ok", true}};
+        const std::vector<std::string> made = written;
+        for (size_t i = 0; i < (together ? 1 : made.size()); ++i) {
+            const std::string paint = (together ? prefix : prefix + "_p" + std::to_string(i + 1)) + ".orcapaint";
+            if (!(together ? try_paint_pieces(whole, painted, place, made, from, box, Matrix3d::Identity(), paint)
+                           : try_paint_pieces(whole, painted, place, {made[i]}, {from[i]}, {box[i]}, Matrix3d::Identity(), paint))) continue;
+            written.push_back(paint);
+            (together ? answer : pieces[i])["paint"] = paint;
+        }
+        // the paint goes by the number of a triangle: it stays on a part that is moved after it was looked up
+        if (moving) for (const json& move : req["moves"]) for (size_t i = 0; i < found.size(); ++i) {
+            if (found[i].from != move.at("part").get<int>()) continue;
+            Matrix3d m; Vec3d a, b;
+            for (int k = 0; k < 9; ++k) m(k / 3, k % 3) = move.at("m").at(k).get<double>();
+            for (int k = 0; k < 3; ++k) { a(k) = move.at("from").at(k).get<double>(); b(k) = move.at("to").at(k).get<double>(); }
+            if (!m.allFinite() || !a.allFinite() || !b.allFinite() || m.determinant() < 1e-9) throw Slic3r::RuntimeError("A part can't be moved like that");
+            for (Vec3f& v : found[i].its.vertices) v = (m * (v.cast<double>() - a) + b).cast<float>();
+            if (!its_write_stl_binary(made[i].c_str(), ("p" + std::to_string(i + 1)).c_str(), found[i].its)) throw Slic3r::RuntimeError("Couldn't write " + made[i]);
+            const auto c = bounding_box(found[i].its).center();
+            pieces[i]["c"] = {c.x(), c.y(), c.z()};
+        }
+        answer["pieces"] = pieces;
+        return out(env, answer);
     } catch (const std::exception& e) {
         LOGE("splitMesh: %s", e.what());
         boost::system::error_code ec;
@@ -4417,32 +5737,127 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
     }
 }
 
+// A colour of a drawing and what is seen of it: what lies over it is left out, so that the colours fit together side by side.
+struct Ink { Rgba colour; ExPolygons seen; double area = 0; };
+
+std::string hex_colour(const Rgba& c)
+{
+    char text[8];
+    snprintf(text, sizeof text, "#%02X%02X%02X", c.r, c.g, c.b);
+    return text;
+}
+
+// The colours of a drawing, those at the bottom first. Colours that hardly differ are one, and of more than `most` the
+// ones most alike are put together. A gradient counts as the colour in its middle.
+std::vector<Ink> drawing_inks(const NSVGimage& image, ExPolygonsWithIds&& drawn, double least, size_t most)
+{
+    std::vector<const NSVGshape*> shapes;
+    for (const NSVGshape* s = image.shapes; s; s = s->next) shapes.push_back(s);
+    auto colour_of = [](const NSVGpaint& p, float opacity) {
+        auto rgba = [](unsigned v) { return Rgba{(unsigned char)(v & 255), (unsigned char)(v >> 8 & 255), (unsigned char)(v >> 16 & 255), (unsigned char)(v >> 24 & 255)}; };
+        Rgba c = rgba(p.type == NSVG_PAINT_COLOR ? p.color : 0xff000000u);
+        if (p.type != NSVG_PAINT_COLOR && p.gradient && p.gradient->nstops > 0) {
+            int sum[4] = {0, 0, 0, 0};
+            const int n = p.gradient->nstops;
+            for (int i = 0; i < n; ++i) { const Rgba s = rgba(p.gradient->stops[i].color); sum[0] += s.r; sum[1] += s.g; sum[2] += s.b; sum[3] += s.a; }
+            c = Rgba{(unsigned char)(sum[0] / n), (unsigned char)(sum[1] / n), (unsigned char)(sum[2] / n), (unsigned char)(sum[3] / n)};
+        }
+        if (opacity <= 0.f) c.a = 0;
+        return c;
+    };
+    auto apart = [](const Rgba& a, const Rgba& b) { const int r = a.r - b.r, g = a.g - b.g, l = a.b - b.b; return r * r + g * g + l * l; };
+
+    std::vector<Ink> inks;
+    std::vector<std::pair<size_t, ExPolygons>> runs;   // neighbours of one colour together: ink, outline
+    for (ExPolygonsWithId& s : drawn) {
+        const size_t n = s.id / 2;
+        if (n >= shapes.size() || s.expoly.empty()) continue;
+        const Rgba c = colour_of(s.id % 2 ? shapes[n]->stroke : shapes[n]->fill, shapes[n]->opacity);
+        if (c.a == 0) continue;   // nothing of it is seen
+        size_t k = 0;
+        while (k < inks.size() && apart(inks[k].colour, c) > 600) ++k;
+        if (k == inks.size()) inks.push_back({c, {}, 0});
+        if (runs.empty() || runs.back().first != k) runs.emplace_back(k, ExPolygons());
+        append(runs.back().second, std::move(s.expoly));
+    }
+    ExPolygons over;
+    for (auto run = runs.rbegin(); run != runs.rend(); ++run) {
+        const ExPolygons shape = union_ex(run->second);
+        append(inks[run->first].seen, over.empty() ? shape : diff_ex(shape, over));
+        append(over, shape);
+        over = union_ex(over);
+    }
+    auto tidy = [&](Ink& ink) {
+        ink.seen = union_ex(ink.seen);
+        // hairs left where two edges nearly meet
+        ink.seen.erase(std::remove_if(ink.seen.begin(), ink.seen.end(), [&](const ExPolygon& e) { return e.area() < least; }), ink.seen.end());
+        ink.area = 0;
+        for (const ExPolygon& e : ink.seen) ink.area += e.area();
+    };
+    for (Ink& ink : inks) tidy(ink);
+    inks.erase(std::remove_if(inks.begin(), inks.end(), [](const Ink& i) { return i.seen.empty(); }), inks.end());
+    while (inks.size() > std::max<size_t>(most, 1)) {
+        size_t a = 0, b = 1;
+        for (size_t i = 0; i < inks.size(); ++i)
+            for (size_t j = i + 1; j < inks.size(); ++j)
+                if (apart(inks[i].colour, inks[j].colour) < apart(inks[a].colour, inks[b].colour)) { a = i; b = j; }
+        if (inks[b].area > inks[a].area) inks[a].colour = inks[b].colour;
+        append(inks[a].seen, std::move(inks[b].seen));
+        inks.erase(inks.begin() + b);
+        tidy(inks[a]);
+    }
+    for (Ink& ink : inks) Emboss::heal_expolygons(ink.seen);
+    return inks;
+}
+
 // Text in a font, or the drawing of an SVG file, as a solid: the outlines are the desktop's own (its emboss tools), made
 // into a mesh of even thickness. It lies in x and y, to be read from above, centred on its middle; one unit across each
 // way (like the forms of add_made_shape, so that a transform gives it its size), or `size` mm when that is given.
-// Everything in a drawing is one outline: its colours don't matter, only what is filled or has a line round it.
+// Everything in a drawing is one outline: its colours don't matter, only what is filled or has a line round it. With
+// `inks` (the most colours there may be) each colour is a solid of its own as well, beside `out` ("….1.stl" and so on) and
+// in the same frame, so that together they are the whole; `leave` names colours ("#RRGGBB") that are left out of it all.
+// With `look` nothing is written: the answer only says which colours there are.
 // Request: {text, font:"<path>", gap?: room between letters in % of their height, align?: 0 left, 1 middle, 2 right,
-//  bold?: mm added all round, out} or {svg:"<path>", out}, either with size?:[x, y, z]
+//  bold?: mm added all round, out} or {svg:"<path>", out, inks?, leave?:["#RRGGBB"…], look?}, either with size?:[x, y, z]
 // Answer: {path, w, h, triangles, missing}: how wide and tall it is in mm (text 10 mm high; a drawing as its file says),
-// and the characters the font doesn't have.
+// and the characters the font doesn't have; with `inks` also inks:[{colour, share: of the drawing, path}…].
 FN(artMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::string path;
+    std::vector<std::string> more;
     try {
         json req = json::parse(jstr(env, jreq));
         ExPolygons shape;
+        std::vector<Ink> inks;
         double scale = 1;
         std::string missing;
         if (req.contains("svg")) {
             NSVGimage_ptr image = nsvgParseFromFile(req["svg"].get<std::string>());
             if (!image || !image->shapes) return out(env, err("There is nothing to draw in this file. Text in it has to be turned into paths first."));
-            Vec2f lo, hi;
+            // it only widens what it is given
+            Vec2f lo = Vec2f::Constant(std::numeric_limits<float>::max()), hi = -lo;
             bounds(*image, lo, hi);
             const double across = std::max<double>(std::max(hi.x() - lo.x(), hi.y() - lo.y()), 1e-3);
             // curves to 1/1500 of the drawing, whatever unit it was made in
             const double fine = across / 1500. / SCALING_FACTOR;
             NSVGLineParams params{fine * fine};
-            for (ExPolygonsWithId& s : create_shape_with_ids(*image, params)) append(shape, std::move(s.expoly));
+            ExPolygonsWithIds drawn = create_shape_with_ids(*image, params);
+            if (req.contains("inks")) {
+                const double hair = across / 700. / SCALING_FACTOR;
+                inks = drawing_inks(*image, std::move(drawn), hair * hair, req["inks"].get<size_t>());
+                double all = 0;
+                for (const Ink& i : inks) all += i.area;
+                if (req.value("look", false)) {
+                    json said = json::array();
+                    for (const Ink& i : inks) said.push_back({{"colour", hex_colour(i.colour)}, {"share", i.area / all}});
+                    return out(env, json{{"ok", true}, {"inks", said}});
+                }
+                std::set<std::string> leave;
+                if (req.contains("leave")) for (const json& c : req["leave"]) leave.insert(c.get<std::string>());
+                inks.erase(std::remove_if(inks.begin(), inks.end(), [&](const Ink& i) { return leave.count(hex_colour(i.colour)) > 0; }), inks.end());
+                for (const Ink& i : inks) append(shape, i.seen);
+            } else
+                for (ExPolygonsWithId& s : drawn) append(shape, std::move(s.expoly));
             shape = union_ex(shape);
             Emboss::heal_expolygons(shape);
             scale = SCALING_FACTOR;
@@ -4478,16 +5893,281 @@ FN(artMesh)(JNIEnv* env, jobject, jstring jreq)
         const Vec3f lo = box.min.cast<float>(), hi = box.max.cast<float>();
         Vec3f to(1.f, 1.f, 1.f);
         if (req.contains("size")) for (int i = 0; i < 3; ++i) to[i] = std::max(0.01f, req["size"].at(i).get<float>());
-        for (Vec3f& v : its.vertices) v = ((v - lo).cwiseQuotient(hi - lo) - Vec3f(0.5f, 0.5f, 0.5f)).cwiseProduct(to);
-        its_remove_degenerate_faces(its);
+        auto put = [&](indexed_triangle_set& one) {
+            for (Vec3f& v : one.vertices) v = ((v - lo).cwiseQuotient(hi - lo) - Vec3f(0.5f, 0.5f, 0.5f)).cwiseProduct(to);
+            its_remove_degenerate_faces(one);
+        };
+        put(its);
         if (its.indices.size() > 400000) return out(env, err("This drawing is too detailed for a phone"));
         path = req.at("out").get<std::string>();
         if (!its_write_stl_binary(path.c_str(), "art", its)) throw Slic3r::RuntimeError("Couldn't write " + path);
-        return out(env, json{{"ok", true}, {"path", path}, {"w", w}, {"h", h}, {"triangles", its.indices.size()}, {"missing", missing}});
+        json parts = json::array();
+        double all = 0;
+        for (const Ink& i : inks) all += i.area;
+        for (Ink& i : inks) {
+            for (ExPolygon& e : i.seen) e.translate(-bb.center());
+            indexed_triangle_set one = Emboss::polygons2model(i.seen, Emboss::ProjectZ(1.));
+            put(one);
+            if (one.indices.empty()) continue;
+            more.push_back(path.substr(0, path.rfind('.')) + "." + std::to_string(more.size() + 1) + ".stl");
+            if (!its_write_stl_binary(more.back().c_str(), "art", one)) throw Slic3r::RuntimeError("Couldn't write " + more.back());
+            parts.push_back({{"colour", hex_colour(i.colour)}, {"share", i.area / all}, {"path", more.back()}});
+        }
+        return out(env, json{{"ok", true}, {"path", path}, {"w", w}, {"h", h}, {"triangles", its.indices.size()}, {"missing", missing}, {"inks", parts}});
     } catch (const std::exception& e) {
         LOGE("artMesh: %s", e.what());
         boost::system::error_code ec;
+        for (const std::string& one : more) fs::remove(one, ec);
         if (!path.empty()) fs::remove(path, ec);
+        return out(env, err(e.what()));
+    }
+}
+
+// The mesh with every edge longer than `most` (as `length` measures it) halved until none is: both sides of an edge decide
+// alike and share its middle, so it stays closed.
+indexed_triangle_set finer(indexed_triangle_set its, const std::function<double(const Vec3f&, const Vec3f&)>& length, double most, size_t limit)
+{
+    for (int pass = 0; pass < 14; ++pass) {
+        std::map<std::pair<int, int>, int> middles;
+        std::vector<Vec3i32> next;
+        next.reserve(its.indices.size() * 2);
+        auto middle = [&](int a, int b) {
+            if (!(length(its.vertices[a], its.vertices[b]) > most)) return -1;
+            const auto key = std::minmax(a, b);
+            auto [at, fresh] = middles.try_emplace({key.first, key.second}, int(its.vertices.size()));
+            if (fresh) its.vertices.push_back((its.vertices[key.first] + its.vertices[key.second]) * 0.5f);
+            return at->second;
+        };
+        for (const Vec3i32 t : its.indices) {
+            const int m[3] = {middle(t[0], t[1]), middle(t[1], t[2]), middle(t[2], t[0])};
+            const int cut = (m[0] >= 0) + (m[1] >= 0) + (m[2] >= 0);
+            if (cut == 0) next.push_back(t);
+            else if (cut == 3) {
+                next.emplace_back(t[0], m[0], m[2]); next.emplace_back(m[0], t[1], m[1]);
+                next.emplace_back(m[2], m[1], t[2]); next.emplace_back(m[0], m[1], m[2]);
+            } else for (int k = 0; k < 3; ++k) {
+                const int a = t[k], b = t[(k + 1) % 3], c = t[(k + 2) % 3], ab = m[k], bc = m[(k + 1) % 3], ca = m[(k + 2) % 3];
+                if (cut == 1 && ab >= 0) { next.emplace_back(a, ab, c); next.emplace_back(ab, b, c); break; }
+                if (cut == 2 && ca < 0) { next.emplace_back(ab, b, bc); next.emplace_back(a, ab, bc); next.emplace_back(a, bc, c); break; }
+            }
+        }
+        const bool same = middles.empty();
+        its.indices = std::move(next);
+        if (same || its.indices.size() > limit) break;
+    }
+    return its;
+}
+
+// Lays text or a drawing (see artMesh) along the surface of a model instead of flat on one face of it. It goes along the line
+// round the model at the height of its middle, as the letters of the desktop's text do, but bends each letter with the
+// surface, and up and down follows that too, so it is equally deep or raised all over.
+// Request: {path | paths[], object?, xf[9], file, m[9], at[3] (as in a made shape, the text lying flat), lift: how far its middle
+//  is out of the surface in mm, out:"<path>", show?:"<path>", top?}: `show` is written with nothing further out than `top` mm.
+// Answer: {m[9], at[3]}: what puts the mesh in `out`, one unit across, into the frame of the model, and `seat` {m, at}: the text
+// lying flat where the surface was met. {kind:"long", way} when the way round the model is shorter than the text.
+FN(wrapArt)(JNIEnv* env, jobject, jstring jreq)
+{
+    std::vector<std::string> written;
+    try {
+        json req = json::parse(jstr(env, jreq));
+        Model model;
+        FileCache files;
+        ModelObject* mo = load_merged(model, sources_of(req), req.value("object", -1), files);
+        const Matrix3d xf = read_xf(req);
+        Matrix3d m;
+        Vec3d at;
+        for (int i = 0; i < 9; ++i) m(i / 3, i % 3) = req.at("m").at(i).get<double>();
+        for (int i = 0; i < 3; ++i) at(i) = req.at("at").at(i).get<double>();
+        const double lift = req.value("lift", 0.);
+        TriangleMesh art;
+        if (!art.ReadSTLFile(req.at("file").get<std::string>().c_str()) || art.empty()) throw Slic3r::RuntimeError("Couldn't read the text");
+
+        // as it is printed: which way the text runs, up it, out of the face, and its size each way
+        const Matrix3d real = xf * m;
+        const Vec3d size = real.colwise().norm().transpose(), middle = xf * at;
+        if (!(size.minCoeff() > 1e-6)) throw Slic3r::RuntimeError("This text is flat");
+        const Vec3d X = real.col(0) / size.x(), Y = real.col(1) / size.y(), N = real.col(2) / size.z();
+        // The line it follows is cut across the text's own up; level text on a leaning face (a tapered cup) goes round level.
+        Vec3d A = Y;
+        if (std::abs(X.z()) < 0.02 && std::abs(N.z()) < 0.9) A = Vec3d(0., 0., Y.z() < 0. ? -1. : 1.);
+        const Vec3d B = (N - N.dot(A) * A).normalized();
+        const double along = N.dot(B), up = N.dot(A);
+        // the model in the axes the text sees: along it, out towards the reader, and up
+        Matrix3d local;
+        local.row(0) = X.transpose(); local.row(1) = B.transpose(); local.row(2) = A.transpose();
+        const Matrix3d back = (local * xf).inverse();
+        indexed_triangle_set body;
+        for (const ModelVolume* v : mo->volumes) {
+            if (!v->is_model_part()) continue;
+            Transform3d t = Transform3d::Identity();
+            t.linear() = local * xf;
+            t.translation() = -(local * middle);
+            t = t * v->get_matrix();
+            indexed_triangle_set part = v->mesh().its;
+            for (Vec3f& p : part.vertices) p = (t * p.cast<double>()).cast<float>();
+            if (t.linear().determinant() < 0.) for (Vec3i32& f : part.indices) std::swap(f[1], f[2]);
+            its_merge(body, part);
+        }
+        if (body.indices.empty()) throw Slic3r::RuntimeError("This model has no surface to follow");
+        const auto tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(body.vertices, body.indices);
+        const auto box = bounding_box(body);
+        const double far = (box.max - box.min).cast<double>().norm() + middle.norm() + size.norm() + 10.;
+        std::vector<igl::Hit<float>> hits;
+        // how far the surface that looks outwards is from `p` along `dir`, the nearest of them if there are several
+        auto reach = [&](const Vec3d& p, const Vec3d& dir, double most, double& found) {
+            hits.clear();
+            const Vec3d from = p - dir * far;
+            AABBTreeIndirect::intersect_ray_all_hits(body.vertices, body.indices, tree, from, dir, hits);
+            bool any = false;
+            for (const auto& h : hits) {
+                const Vec3i32& f = body.indices[h.id];
+                const Vec3f& a = body.vertices[f[0]];
+                const Vec3d n = (body.vertices[f[1]] - a).cross(body.vertices[f[2]] - a).cast<double>().normalized();
+                const double t = double(h.t) - far;
+                if (!(n.dot(dir) > 0.05) || std::abs(t) > most || any && std::abs(t) >= std::abs(found)) continue;
+                found = t; any = true;
+            }
+            return any;
+        };
+        // where its middle meets the model, or the spot nearest to it where it hangs beside it
+        Vec3d start = Vec3d::Zero();
+        const Vec3d out_of = Vec3d(0., along, up);
+        double t = 0.;
+        if (reach(start, out_of, far, t)) start = out_of * t;
+        else {
+            size_t face = 0;
+            Vec3f near;
+            AABBTreeIndirect::squared_distance_to_indexed_triangle_set(body.vertices, body.indices, tree, Vec3f(0.f, 0.f, 0.f), face, near);
+            start = near.cast<double>();
+        }
+        // the line round the model at that height, the one that passes closest
+        Polygons lines;
+        for (double off : {0., 0.01, -0.01, 0.2, -0.2}) {
+            lines = slice_mesh(body, float(start.z() + off), MeshSlicingParams());
+            lines.erase(std::remove_if(lines.begin(), lines.end(), [](const Polygon& p) { return p.size() < 3; }), lines.end());
+            if (!lines.empty()) break;
+        }
+        const Vec2d here(start.x(), start.y());
+        std::vector<Vec2d> way;
+        double nearest = std::numeric_limits<double>::max(), begin = 0.;
+        for (const Polygon& p : lines) {
+            double walked = 0.;
+            bool mine = false;
+            for (size_t i = 0; i < p.size(); ++i) {
+                const Vec2d a = unscaled(p.points[i]), d = unscaled(p.points[(i + 1) % p.size()]) - a;
+                const double l = d.norm();
+                if (l < 1e-9) continue;
+                const double k = std::clamp((here - a).dot(d) / (l * l), 0., 1.), gap = (a + k * d - here).norm();
+                if (gap < nearest - 1e-7) { nearest = gap; begin = walked + k * l; mine = true; }
+                walked += l;
+            }
+            if (mine) { way.clear(); for (const Point& q : p.points) way.push_back(unscaled(q)); }
+        }
+        if (way.empty()) throw Slic3r::RuntimeError("There is no line round the model here for the text to follow");
+        way.erase(std::unique(way.begin(), way.end(), [](const Vec2d& a, const Vec2d& b) { return (a - b).norm() < 1e-9; }), way.end());
+        while (way.size() > 1 && (way.front() - way.back()).norm() < 1e-9) way.pop_back();
+        std::vector<double> walked{0.};
+        for (size_t i = 0; i < way.size(); ++i) walked.push_back(walked.back() + (way[(i + 1) % way.size()] - way[i]).norm());
+        const double round = walked.back();
+        if (size.x() > round) {
+            char text[200];
+            snprintf(text, sizeof text, "The text is %.0f mm long, and the way round the model is %.0f mm here. Make it smaller, or leave it flat.", size.x(), round);
+            return out(env, json{{"ok", false}, {"kind", "long"}, {"way", round}, {"error", text}});
+        }
+        auto on_way = [&](double s) {
+            s = std::fmod(s, round); if (s < 0.) s += round;
+            const size_t i = std::min(size_t(std::upper_bound(walked.begin(), walked.end(), s) - walked.begin()), way.size()) - 1;
+            const Vec2d &a = way[i], &b = way[(i + 1) % way.size()];
+            return Vec2d(a + (b - a) * ((s - walked[i]) / std::max(walked[i + 1] - walked[i], 1e-12)));
+        };
+        // Corners and facets are rounded off over a stretch either side: letters turn with the surface, not from one facet to the next.
+        const double soft = std::min(std::clamp(size.y() * 0.2, 0.5, 4.), round / 8.);
+        double sense = 1.;
+        // where the line is `s` mm along the text from its middle, and which way is out there
+        auto spot = [&](double s) {
+            const Vec2d run = (on_way(begin + sense * s + soft) - on_way(begin + sense * s - soft)) * sense;
+            const double l = run.norm();
+            const Vec2d dir = l > 1e-9 ? Vec2d(run / l) : Vec2d(1., 0.);
+            return std::make_pair(on_way(begin + sense * s), Vec2d(-dir.y(), dir.x()));
+        };
+        // out is where the reader is: the text runs the way round that has it on its left
+        if (spot(0.).second.y() < 0.) sense = -1.;
+
+        // the colours of a drawing, in the frame of the whole
+        std::vector<std::pair<indexed_triangle_set, std::string>> pieces;
+        if (req.contains("pieces")) for (const json& piece : req["pieces"]) {
+            TriangleMesh one;
+            if (!one.ReadSTLFile(piece.at("file").get<std::string>().c_str()) || one.empty()) throw Slic3r::RuntimeError("Couldn't read a colour of the drawing");
+            pieces.emplace_back(one.its, piece.at("out").get<std::string>());
+        }
+        indexed_triangle_set flat = art.its;
+        const auto unit = bounding_box(flat);
+        // fine enough for the bend not to show; coarser where that would be too much for a phone
+        double most = std::clamp(size.y() / 12., 0.35, 1.5);
+        indexed_triangle_set its;
+        auto apart = [&](const Vec3f& a, const Vec3f& b) { return Vec3d((b - a).cast<double>().cwiseProduct(size)).norm(); };
+        for (int k = 0; k < 6; ++k) {
+            its = finer(flat, apart, most, 260000);
+            if (its.indices.size() <= 260000 || k == 5) break;
+            most *= 1.6;
+        }
+        if (its.indices.size() > 600000) return out(env, err("This is too detailed to follow a surface on a phone"));
+        const double beyond = size.y() + 1.;
+        std::map<std::pair<float, float>, std::array<Vec3d, 2>> seen;   // front and back of a letter meet the surface at the same spot
+        auto surface = [&](const Vec3f& v) -> const std::array<Vec3d, 2>& {
+            auto [it, fresh] = seen.try_emplace({v.x(), v.y()});
+            if (fresh) {
+                const auto [p, n] = spot(v.x() * size.x());
+                const Vec3d dir(n.x(), n.y(), 0.);
+                const double y = v.y() * size.y() * along;
+                double gone = 0.;
+                // past the end of the model it goes on as the surface was where it ended
+                for (int k = 8; k >= 0; --k) if (reach(Vec3d(p.x(), p.y(), start.z() + y * k / 8.), dir, beyond, gone)) break;
+                it->second = {Vec3d(p.x(), p.y(), start.z() + y) + dir * gone, dir * along + Vec3d(0., 0., up)};
+            }
+            return it->second;
+        };
+        auto bent = [&](const indexed_triangle_set& its, double top) {
+            indexed_triangle_set r;
+            r.indices = its.indices;
+            r.vertices.reserve(its.vertices.size());
+            for (const Vec3f& v : its.vertices) {
+                const auto& s = surface(v);
+                const double z = std::min(top, lift + (double(v.z()) - (unit.min.z() + unit.max.z()) / 2.) * size.z());
+                r.vertices.push_back((back * (s[0] + s[1] * z + local * middle)).cast<float>());
+            }
+            if (m.determinant() < 0.) for (Vec3i32& f : r.indices) std::swap(f[1], f[2]);
+            return r;
+        };
+        indexed_triangle_set whole = bent(its, std::numeric_limits<double>::max());
+        const auto wide = bounding_box(whole);
+        const Vec3d mid = (wide.min.cast<double>() + wide.max.cast<double>()) * 0.5, span = (wide.max.cast<double>() - wide.min.cast<double>()).cwiseMax(Vec3d(1e-4, 1e-4, 1e-4));
+        auto put = [&](indexed_triangle_set mesh, const std::string& path) {
+            for (Vec3f& v : mesh.vertices) v = (v.cast<double>() - mid).cwiseQuotient(span).cast<float>();
+            its_remove_degenerate_faces(mesh);
+            written.push_back(path);
+            if (!its_write_stl_binary(path.c_str(), "art", mesh)) throw Slic3r::RuntimeError("Couldn't write " + path);
+        };
+        const size_t triangles = whole.indices.size();
+        put(std::move(whole), req.at("out").get<std::string>());
+        if (req.contains("show")) put(bent(its, req.value("top", 0.05)), req["show"].get<std::string>());
+        for (const auto& [mesh, path] : pieces) put(bent(finer(mesh, apart, most, 600000), std::numeric_limits<double>::max()), path);
+
+        // the same text lying flat where the line begins: what it is moved on from
+        const auto [p, n] = spot(0.);
+        const Vec3d run(n.y(), -n.x(), 0.), face = Vec3d(n.x(), n.y(), 0.) * along + Vec3d(0., 0., up);
+        const Vec3d rise = Vec3d(0., 0., along) - Vec3d(n.x(), n.y(), 0.) * up;
+        Matrix3d seat;
+        seat.col(0) = run * size.x(); seat.col(1) = rise * size.y(); seat.col(2) = face * size.z();
+        seat = back * seat;
+        const Vec3d seat_at = back * (Vec3d(p.x(), p.y(), start.z()) + face * lift + local * middle);
+        auto nine = [](const Matrix3d& a) { json j = json::array(); for (int i = 0; i < 9; ++i) j.push_back(a(i / 3, i % 3)); return j; };
+        return out(env, json{{"ok", true}, {"triangles", triangles}, {"m", nine(Matrix3d(span.asDiagonal()))}, {"at", {mid.x(), mid.y(), mid.z()}},
+                             {"seat", {{"m", nine(seat)}, {"at", {seat_at.x(), seat_at.y(), seat_at.z()}}}}});
+    } catch (const std::exception& e) {
+        LOGE("wrapArt: %s", e.what());
+        boost::system::error_code ec;
+        for (auto& path : written) fs::remove(path, ec);
         return out(env, err(e.what()));
     }
 }
@@ -4558,13 +6238,14 @@ FN(importStep)(JNIEnv* env, jobject, jstring jreq)
 // {name, parts:[{name, triangles, filament, settings:{}}], runs:[part, paint, count, …], paints:[k…], filament,
 //  origin:[x,y,z], plate: which of its file's plates it stands on (-1: not said),
 //  supports, seam, fuzzy: whether any of that is painted on it,
-//  settings:{}, extras:[{name, kind, triangles, settings:{}}], ranges:[{from, to, settings:{}}],
+//  settings:{}, extras:[{name, kind, triangles, m[9], file, settings:{}}], ranges:[{from, to, settings:{}}],
 //  layers:[z, height…]: layer heights drawn by hand on the desktop, empty for none}.
 // The triangles of the printable parts come first, in runs that share a part and a painted colour
 // (paint 0 = not painted, k = painted with the file's filament k); a painted part comes as the finer
 // triangles the painting was stored in. After them come those of the volumes that aren't printed
 // themselves (`extras`, in file order, `triangles` each): modifiers, negative parts, support blockers
-// and enforcers, seam shapes (`kind`, see extra_kind). `settings` are what the file gives the model,
+// and enforcers, seam shapes (`kind`, see extra_kind); `m` is how the file turned and sized one (row-major
+// 3×3), `file` which of the model's files it is from. `settings` are what the file gives the model,
 // a part, a modifier or a height range (mm up from the plate) of its own, as Orca writes the values.
 bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, const FileFacts& facts)
 {
@@ -4604,10 +6285,18 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
                          {"settings", own_settings(v->config, ssPart)}});
         ++part;
     }
+    size_t extra = 0;
     for (ModelVolume* v : mo->volumes) {
         if (v->is_model_part()) continue;
         add(v->mesh().its, v->get_matrix());
-        extras.push_back({{"name", v->name}, {"kind", extra_kind(*v)}, {"triangles", v->mesh().its.indices.size()},
+        json m = json::array(); size_t file = 0;
+        if (extra < facts.extras.size()) {
+            const auto& [turn, object] = facts.extras[extra];
+            for (int i = 0; i < 9; ++i) m.push_back(turn(i / 3, i % 3));
+            if (object < facts.file_of.size()) file = facts.file_of[object];
+        }
+        ++extra;
+        extras.push_back({{"name", v->name}, {"kind", extra_kind(*v)}, {"triangles", v->mesh().its.indices.size()}, {"m", m}, {"file", file},
                           {"settings", v->is_modifier() ? own_settings(v->config, ssModifier) : json::object()}});
     }
     for (const auto& [range, config] : mo->layer_config_ranges)
@@ -4619,10 +6308,16 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
     for (const ModelVolume* v : mo->volumes)
         if (v->is_model_part())
             for (int kind = 0; kind < pkCount; ++kind) marked[kind] |= !annotation(*v, kind).empty();
-    const json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
+    json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
                        {"origin", {facts.origin.x(), facts.origin.y(), facts.origin.z()}}, {"plate", facts.plate},
                        {"supports", marked[pkSupport]}, {"seam", marked[pkSeam]}, {"fuzzy", marked[pkFuzzy]},
                        {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}, {"layers", facts.layers}};
+    if (facts.assembled) {
+        json m = json::array(), t = json::array();
+        for (int i = 0; i < 9; ++i) m.push_back(facts.stance.linear()(i / 3, i % 3));
+        for (int i = 0; i < 3; ++i) t.push_back(facts.stance.translation()(i));
+        info["stance"] = {{"m", m}, {"t", t}, {"placed", facts.stance_as_placed}};
+    }
     jfloatArray tri = env->NewFloatArray((jsize)soup.size());
     if (!tri) return false;
     env->SetFloatArrayRegion(tri, 0, (jsize)soup.size(), soup.data());
@@ -4660,7 +6355,8 @@ FN(ownKeys)(JNIEnv* env, jobject)
 // (see describe_object), with facts = {objects: how many the first file holds, colours:["#RRGGBB"…]:
 // the filament colours the project was saved with, profiles: how many of its models have a
 // layer-height profile made by hand, plates:[name…]: the plates of a project
-// that has several}. Null when nothing could be read.
+// that has several, plateOwn:[{config:{}, locked}…]: what each plate of the file has of its own (see
+// PLATE_KEYS), also when there is only the one}. Null when nothing could be read.
 extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_loadModels(JNIEnv* env, jobject, jstring jpaths, jint pick)
 {
     try {
@@ -4684,7 +6380,9 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_load
         json plates = json::array();
         const FilePlates& of_file = file_plates(shapes.front(), files);
         if (of_file.names.size() > 1) for (const std::string& name : of_file.names) plates.push_back(name);
-        env->SetObjectArrayElement(res, 0, out(env, json{{"objects", count}, {"colours", colours}, {"profiles", hand_made_profiles(first)}, {"plates", plates}}));
+        json own = json::array();
+        for (size_t k = 0; k < of_file.own.size(); ++k) own.push_back({{"config", of_file.own[k]}, {"locked", bool(of_file.locked[k])}});
+        env->SetObjectArrayElement(res, 0, out(env, json{{"objects", count}, {"colours", colours}, {"profiles", hand_made_profiles(first)}, {"plates", plates}, {"plateOwn", own}}));
         jsize at = 1;
         for (int k : picks) {
             Model model;
@@ -4810,6 +6508,225 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_app_orcamobile_core_OrcaCore_autoO
     }
 }
 
+// ---------------------------------------------------------------- measuring
+//
+// What was tapped on a model, by Orca's own measuring (Measure.hpp): a corner, a straight or round edge or a face, and how far
+// and at what angle two of them are. It is worked out afresh for every question; only the meshes stay ready for the next one.
+
+struct MeasuredPart {
+    indexed_triangle_set its;                      // sized and turned as in the view
+    std::vector<Vec3i32> neighbours;
+    AABBTreeIndirect::Tree3f tree;
+    std::unique_ptr<Measure::Measuring> facts;
+};
+struct MeasuredModel { std::string key; std::vector<MeasuredPart> parts; };
+
+std::vector<std::shared_ptr<MeasuredModel>> g_measured;   // the last used comes last
+
+std::shared_ptr<MeasuredModel> measured_model(const json& pick)
+{
+    auto& ready = g_measured;
+    const std::string key = pick.at("key").get<std::string>();
+    for (size_t i = 0; i < ready.size(); ++i)
+        if (ready[i]->key == key) { std::rotate(ready.begin() + i, ready.begin() + i + 1, ready.end()); return ready.back(); }
+    Model model; FileCache files;
+    ModelObject* mo = add_plate_object(model, pick.at("object"), 1, files);
+    Transform3d turn = Transform3d::Identity();
+    for (int i = 0; i < 9; ++i) turn.linear()(i / 3, i % 3) = pick.at("m").at(i).get<double>();
+    auto made = std::make_shared<MeasuredModel>();
+    made->key = key;
+    size_t triangles = 0;
+    for (const ModelVolume* v : mo->volumes) if (v->is_model_part()) triangles += v->mesh().its.indices.size();
+    if (triangles > 1500000) throw Slic3r::RuntimeError("This model has too many triangles to be measured on a phone");
+    for (const ModelVolume* v : mo->volumes) {
+        if (!v->is_model_part()) continue;
+        const Transform3d t = turn * v->get_matrix();
+        MeasuredPart p;
+        p.its = v->mesh().its;
+        its_transform(p.its, t, t.linear().determinant() < 0);
+        its_merge_vertices(p.its);
+        if (p.its.indices.empty()) continue;
+        p.neighbours = its_face_neighbors(p.its);
+        p.tree  = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(p.its.vertices, p.its.indices);
+        p.facts = std::make_unique<Measure::Measuring>(p.its);
+        made->parts.push_back(std::move(p));
+    }
+    if (ready.size() >= 3) ready.erase(ready.begin());
+    ready.push_back(made);
+    return made;
+}
+
+struct Picked {
+    Measure::SurfaceFeature feature{Vec3d::Zero()};   // in the view
+    double area = 0;
+    std::vector<Vec3d> triangles;                     // of a face, for the view to light up
+};
+
+// What lies under a finger at `at`, that comes down within `near` mm of where it was meant.
+Picked picked_feature(const MeasuredModel& model, const Vec3d& at, const Vec3d& place, double near)
+{
+    using namespace Measure;
+    const MeasuredPart* part = nullptr;
+    size_t face = 0; double best = std::numeric_limits<double>::max();
+    for (const MeasuredPart& p : model.parts) {
+        size_t f = 0; Vec3f on;
+        const double d = AABBTreeIndirect::squared_distance_to_indexed_triangle_set(p.its.vertices, p.its.indices, p.tree, Vec3f(at.cast<float>()), f, on);
+        if (d >= 0 && d < best) { best = d; face = f; part = &p; }
+    }
+    if (!part) throw Slic3r::RuntimeError("There is nothing to measure here");
+    const Transform3d still = Transform3d::Identity();
+    auto plane_of = [&](size_t f) { return part->facts->get_feature(f, at, still, true); };
+    const std::optional<SurfaceFeature> plane = plane_of(face);
+    if (!plane) throw Slic3r::RuntimeError("There is nothing to measure here");
+    const int number = int(plane->get_value());
+    const std::vector<SurfaceFeature>& own = part->facts->get_plane_features(number);
+    // sorted, and with some of them in it twice
+    std::vector<int> facets = part->facts->get_plane_triangle_indices(number);
+    facets.erase(std::unique(facets.begin(), facets.end()), facets.end());
+
+    std::optional<SurfaceFeature> found;
+    // The wall of a hole or a post is made of narrow strips. Their edges mean nothing: the circle they end at does.
+    if (facets.size() <= 64) {
+        std::set<int> beside;
+        for (int f : facets) for (int k = 0; k < 3; ++k) {
+            const int n = part->neighbours[f][k];
+            if (n < 0) continue;
+            if (const auto q = plane_of(n)) if (int(q->get_value()) != number) beside.insert(int(q->get_value()));
+        }
+        double nearest = std::numeric_limits<double>::max();
+        for (int q : beside)
+            for (const SurfaceFeature& c : part->facts->get_plane_features(q)) {
+                if (c.get_type() != SurfaceFeatureType::Circle) continue;
+                const auto [middle, radius, normal] = c.get_circle();
+                auto on_it = [&, m = middle, r = radius, n = normal](const Vec3d& p) {
+                    const Vec3d d = p - m;
+                    return std::abs(d.dot(n)) < 0.02 + 0.002 * r && std::abs(d.norm() - r) < 0.01 + 0.01 * r;
+                };
+                for (const SurfaceFeature& e : own) {
+                    if (e.get_type() != SurfaceFeatureType::Edge) continue;
+                    const auto [a, b] = e.get_edge();
+                    if (!on_it(a) || !on_it(b) || (b - a).norm() > 0.8 * radius) continue;
+                    const double d = std::abs((at - middle).dot(normal));
+                    if (d < nearest) { nearest = d; found = c; }
+                }
+            }
+    }
+    if (!found) {
+        double line = near, corner = near * 0.75;
+        std::optional<SurfaceFeature> point;
+        const SurfaceFeature tap(at);
+        for (const SurfaceFeature& f : own) {
+            if (f.get_type() == SurfaceFeatureType::Plane) continue;
+            const MeasurementResult r = get_measurement(f, tap);
+            if (r.distance_strict && r.distance_strict->dist < line) { line = r.distance_strict->dist; found = f; }
+            if (f.get_type() == SurfaceFeatureType::Edge)
+                for (const Vec3d& end : {f.get_pt1(), f.get_pt2()})
+                    if ((end - at).norm() < corner) { corner = (end - at).norm(); point = SurfaceFeature(end); }
+        }
+        if (point) found = point;
+    }
+    Picked out;
+    out.feature = found ? *found : *plane;
+    if (!found) {
+        const bool draw = facets.size() <= 6000;
+        for (int f : facets) {
+            const Vec3i32& i = part->its.indices[f];
+            const Vec3d a = part->its.vertices[i[0]].cast<double>(), b = part->its.vertices[i[1]].cast<double>(), c = part->its.vertices[i[2]].cast<double>();
+            out.area += (b - a).cross(c - a).norm() / 2;
+            if (draw) for (const Vec3d& p : {a, b, c}) out.triangles.push_back(p + place);
+        }
+    }
+    Transform3d t = Transform3d::Identity();
+    t.translation() = place;
+    out.feature.translate(t);
+    // an edge and a face are measured by the edges the face has
+    if (out.feature.get_type() == SurfaceFeatureType::Plane) {
+        out.feature.world_plane_features = std::make_shared<std::vector<SurfaceFeature>>(own);
+        for (SurfaceFeature& f : *out.feature.world_plane_features) f.translate(t);
+    }
+    return out;
+}
+
+// Where two straight pieces come nearest to each other. Orca looks at their ends only, and two that cross are near in between.
+Measure::DistAndPoints between_edges(const std::pair<Vec3d, Vec3d>& a, const std::pair<Vec3d, Vec3d>& b)
+{
+    const Vec3d u = a.second - a.first, v = b.second - b.first, w = a.first - b.first;
+    const double uu = u.dot(u), uv = u.dot(v), vv = v.dot(v), uw = u.dot(w), vw = v.dot(w), k = uu * vv - uv * uv;
+    auto in = [](double x) { return std::clamp(x, 0., 1.); };
+    double s = k > 1e-9 * uu * vv ? in((uv * vw - vv * uw) / k) : 0.;
+    double t = vv > 0 ? in((uv * s + vw) / vv) : 0.;
+    s = uu > 0 ? in((uv * t - uw) / uu) : 0.;
+    const Vec3d p = a.first + s * u, q = b.first + t * v;
+    return {(q - p).norm(), p, q};
+}
+
+// Request: {picks:[{key, object: a plate object without its shapes, m[9], t[3]: what takes its mesh into the view, at[3]: the
+// spot in the view, near: how far beside a finger may be, in mm}, and maybe a second one]}; `key` stands for object and m.
+// Answer: {features:[{type: point|edge|circle|plane, a[3], b[3], length?, radius?, area?, triangles?}…], distance?:{d, from, to},
+// middles?:{the same, from the middle of a circle}, angle?: degrees, across?: between two edges that don't meet in one plane}.
+// With no picks what is kept ready is let go.
+FN(measure)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        using namespace Measure;
+        const json req = json::parse(jstr(env, jreq));
+        auto vec = [](const json& j) { return Vec3d(j.at(0).get<double>(), j.at(1).get<double>(), j.at(2).get<double>()); };
+        auto arr = [](const Vec3d& v) { return json::array({v.x(), v.y(), v.z()}); };
+        if (req.at("picks").empty()) { g_measured.clear(); return out(env, json{{"ok", true}}); }
+        std::vector<Picked> found;
+        for (const json& p : req.at("picks")) {
+            const Vec3d place = vec(p.at("t"));
+            found.push_back(picked_feature(*measured_model(p), vec(p.at("at")) - place, place, p.value("near", 1.)));
+        }
+        json features = json::array();
+        for (const Picked& p : found) {
+            const SurfaceFeature& f = p.feature;
+            json j{{"a", arr(f.get_pt1())}, {"b", arr(f.get_pt2())}};
+            switch (f.get_type()) {
+            case SurfaceFeatureType::Point: j["type"] = "point"; break;
+            case SurfaceFeatureType::Edge: j["type"] = "edge"; j["length"] = (f.get_pt2() - f.get_pt1()).norm(); break;
+            case SurfaceFeatureType::Circle: j["type"] = "circle"; j["radius"] = f.get_value(); break;
+            default:
+                j["type"] = "plane"; j["area"] = p.area;
+                j["triangles"] = json::array();
+                for (const Vec3d& v : p.triangles) for (int k = 0; k < 3; ++k) j["triangles"].push_back(float(v[k]));
+            }
+            features.push_back(std::move(j));
+        }
+        json said{{"ok", true}, {"features", features}};
+        if (found.size() == 2) {
+            const SurfaceFeature &a = found[0].feature, &b = found[1].feature;
+            auto put = [&](const char* name, const DistAndPoints& d) {
+                if (std::isfinite(d.dist)) said[name] = {{"d", d.dist}, {"from", arr(d.from)}, {"to", arr(d.to)}};
+            };
+            const MeasurementResult r = get_measurement(a, b);
+            std::optional<DistAndPoints> d = r.distance_strict ? r.distance_strict : r.distance_infinite;
+            const bool edges = a.get_type() == SurfaceFeatureType::Edge && b.get_type() == SurfaceFeatureType::Edge;
+            if (edges) d = between_edges(a.get_edge(), b.get_edge());
+            if (d) put("distance", *d);
+            const bool ca = a.get_type() == SurfaceFeatureType::Circle, cb = b.get_type() == SurfaceFeatureType::Circle;
+            // what people want of two holes is how far their middles are
+            if (ca || cb) {
+                SurfaceFeature ma = ca ? SurfaceFeature(std::get<0>(a.get_circle())) : a, mb = cb ? SurfaceFeature(std::get<0>(b.get_circle())) : b;
+                const MeasurementResult m = get_measurement(ma, mb);
+                if (const auto& e = m.distance_strict ? m.distance_strict : m.distance_infinite) put("middles", *e);
+            }
+            if (r.angle && std::isfinite(r.angle->angle)) {
+                said["angle"] = r.angle->angle * 180. / PI;
+                if (edges && !r.angle->coplanar) said["across"] = true;
+            } else if ((ca || a.get_type() == SurfaceFeatureType::Plane) && (cb || b.get_type() == SurfaceFeatureType::Plane)) {
+                // a circle leans as the face it is on does
+                const Vec3d n = ca ? a.get_pt2() : a.get_pt1(), m = cb ? b.get_pt2() : b.get_pt1();
+                said["angle"] = std::acos(std::clamp(std::abs(n.normalized().dot(m.normalized())), 0., 1.)) * 180. / PI;
+            }
+        }
+        return out(env, said);
+    } catch (const std::exception& e) {
+        LOGE("measure: %s", e.what());
+        return out(env, err(e.what()));
+    }
+}
+
 // Starts painting on one plate object. Request: its entry of a slice request (see add_plate_object)
 // plus `filaments`, how many filament slots there are. Colours painted in its file come in as the
 // slots they print with, so from here on a colour's number is its slot's.
@@ -4859,6 +6776,11 @@ FN(paintOpen)(JNIEnv* env, jobject, jstring jreq)
 //   op "stroke": the finger went along `jrays` (origin + direction per point, in the model's own frame) with
 //      `tool` (0 brush of `radius` mm, 1 smart fill and 2 same-colour fill up to edges of `angle` degrees),
 //      leaving `state` (0 erases; a colour's filament slot; 1 enforce, 2 block; 1 fuzzy). `end`: the finger lifted.
+//      `flat`: the brush is a disc instead of a ball.
+//   op "height": everything from `from` to `to` mm above the plate gets `state`.
+//   op "gaps": areas smaller than `area` mm2 take the colour around them; the answer's `gaps` says how many did.
+//   `clip` [nx, ny, nz, d], with any of these: the model is cut open, points with n.p > d (its own frame) are away
+//      and are neither hit nor painted.
 //   op "undo", "redo"; op "clear": everything of `kind` comes off; op "overhangs": faces flatter than `angle` get `state`.
 FN(paintApply)(JNIEnv* env, jobject, jstring jop, jfloatArray jrays, jobject jbuf)
 {
@@ -4870,10 +6792,19 @@ FN(paintApply)(JNIEnv* env, jobject, jstring jop, jfloatArray jrays, jobject jbu
         const std::string what = op.value("op", std::string("show"));
         const int n_state = std::clamp(op.value("state", 0), 0, (int)EnforcerBlockerType::ExtruderMax);
         const EnforcerBlockerType state = EnforcerBlockerType(n_state);
+        int gaps = -1;
         if (what == "undo") { if (paint_step_back(s, s.undo, s.redo)) --s.steps; }
         else if (what == "redo") { if (paint_step_back(s, s.redo, s.undo)) ++s.steps; }
         else {
             paint_show(s, op.value("kind", s.kind < 0 ? 0 : s.kind));
+            const std::vector<float> clip = op.value("clip", std::vector<float>());
+            for (PaintPart& p : s.parts) {
+                p.clip = TriangleSelector::ClippingPlane();
+                if (clip.size() != 4) continue;
+                const Vec3f n(clip[0], clip[1], clip[2]), own = p.place.linear().transpose() * n;
+                p.clip = TriangleSelector::ClippingPlane({own.x(), own.y(), own.z(), clip[3] - n.dot(p.place.translation())});
+            }
+            s.flat = op.value("flat", false);
             if (what == "stroke") {
                 std::vector<float> rays;
                 if (jrays) {
@@ -4891,9 +6822,23 @@ FN(paintApply)(JNIEnv* env, jobject, jstring jop, jfloatArray jrays, jobject jbu
             } else if (what == "overhangs") {
                 paint_overhangs(s, state, op.value("angle", 30.f));
                 paint_close_step(s);
+            } else if (what == "height") {
+                paint_height(s, state, op.value("from", 0.f), op.value("to", 0.f));
+                paint_close_step(s);
+            } else if (what == "gaps") {
+                gaps = 0;
+                for (PaintPart& p : s.parts) {
+                    // a part nothing is painted on is one single area
+                    if (annotation(*p.volume, s.kind).empty()) continue;
+                    const int n = p.selector->fill_gaps(p.trafo.cast<float>(), std::clamp(op.value("area", 1.), 0.01, 100.));
+                    if (n > 0) { gaps += n; p.touched = true; }
+                }
+                paint_close_step(s);
             }
         }
-        return out(env, paint_state(env, s, jbuf));
+        json answer = paint_state(env, s, jbuf);
+        if (gaps >= 0) answer["gaps"] = gaps;
+        return out(env, answer);
     } catch (const std::exception& e) {
         LOGE("paintApply: %s", e.what());
         return out(env, err(e.what()));
