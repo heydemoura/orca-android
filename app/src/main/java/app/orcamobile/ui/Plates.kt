@@ -82,6 +82,7 @@ private fun ownOf(s: AppState, p: PlateTab, beds: List<Pair<String, String>>): S
     when (p.settings[PlateTab.ORDER]) { "by object" -> "One by one"; "by layer" -> "Layer by layer"; else -> null },
     when (p.settings[PlateTab.SPIRAL]) { "1" -> "Spiral vase"; "0" -> "No spiral vase"; else -> null },
     if (p.firstOrder != null || p.otherOrders.isNotEmpty()) "Filament order" else null,
+    if (s.twoNozzles && p.nozzles != null) "Own nozzles" else null,
 ).joinToString(" · ").ifEmpty { null }
 
 /** Where the tabs of the plates are in the window, for a model that is dragged onto one: the last is the one that adds a plate. */
@@ -359,12 +360,37 @@ private fun PlateSettings(s: AppState, i: Int, beds: List<Pair<String, String>>,
             ChoicePicker(listOf("" to "Like the process", "1" to "On", "0" to "Off"), p.settings[PlateTab.SPIRAL].orEmpty()) { s.setPlateSetting(i, PlateTab.SPIRAL, it.ifEmpty { null }) }
         }
         if (s.slots.size > 1 || p.firstOrder != null || p.otherOrders.isNotEmpty()) FilamentOrder(s, i, p)
+        if (s.twoNozzles) FilamentNozzles(s, i, p)
         Row(Modifier.fillMaxWidth().toggleable(p.locked, role = Role.Switch) { s.lockPlate(i, it) }.padding(horizontal = 20.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f).padding(end = 12.dp)) {
                 Text("Locked", style = MaterialTheme.typography.bodyLarge)
                 Text("Its models can't be dragged, and nothing arranges them", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Switch(p.locked, null)
+        }
+    }
+}
+
+/** Which of a printer's two nozzles prints each filament on plate [i]. */
+@Composable
+private fun FilamentNozzles(s: AppState, i: Int, p: PlateTab) {
+    val now = p.nozzles?.let { of -> List(s.slots.size) { of.getOrElse(it) { 1 } } }
+    // what Orca chose the last time is where one's own choice starts
+    val found = s.results[p.id]?.usage.orEmpty()
+    SettingRow("Nozzles", if (now == null) "Automatic shares the filaments out so that the least is purged" else "Your own choice can purge more than the automatic one") {
+        ChoicePicker(listOf("" to "Automatic", "own" to "My own"), if (now == null) "" else "own") { v ->
+            s.setFilamentNozzles(i, if (v.isEmpty()) null else now ?: List(s.slots.size) { k -> found.firstOrNull { it.slot == k }?.nozzle?.takeIf { it in 1..2 } ?: 1 })
+        }
+    }
+    now?.forEachIndexed { k, nozzle ->
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            SlotDot(k, s.slots[k].color, 28.dp)
+            Text(slotName(s, k), Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            SingleChoiceSegmentedButtonRow {
+                listOf("Left", "Right").forEachIndexed { side, name ->
+                    SegmentedButton(nozzle == side + 1, { s.setFilamentNozzles(i, now.mapIndexed { x, it -> if (x == k) side + 1 else it }) }, SegmentedButtonDefaults.itemShape(side, 2)) { Text(name) }
+                }
+            }
         }
     }
 }

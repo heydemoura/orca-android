@@ -121,6 +121,7 @@ private fun SliceProblemDialog(s: AppState, p: app.orcamobile.SliceProblem) {
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Text(p.message)
+                if (p.kind == "reach") Text(if (s.twoNozzles) "Move it in from the edge of the plate, or give the filament the other nozzle." else "Move it in from the edge of the plate.", Modifier.padding(top = 12.dp))
                 if (mixed) Text("Slicing anyway switches this check off for the next slices too. It is under Process, Multi-material.",
                     Modifier.padding(top = 12.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
@@ -129,7 +130,11 @@ private fun SliceProblemDialog(s: AppState, p: app.orcamobile.SliceProblem) {
             if (mixed) TextButton(onClick = { s.sliceProblem = null; s.allowMixedTemps(true); s.slice() }) { Text("Slice anyway") }
             else TextButton(onClick = { s.sliceProblem = null }) { Text("OK") }
         },
-        dismissButton = if (mixed) ({ TextButton(onClick = { s.sliceProblem = null }) { Text("Cancel") } }) else null,
+        dismissButton = when {
+            mixed -> ({ TextButton(onClick = { s.sliceProblem = null }) { Text("Cancel") } })
+            p.kind == "reach" && s.twoNozzles -> ({ TextButton(onClick = { s.sliceProblem = null; s.showNozzles() }) { Text("Nozzles") } })
+            else -> null
+        },
     )
 }
 
@@ -571,7 +576,7 @@ fun PreviewScreen(s: AppState) {
                             Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 SlotDot(u.slot, s.slots.getOrNull(u.slot)?.color ?: 0xFF9AA3AD.toInt(), 20.dp)
                                 Spacer(Modifier.width(6.dp))
-                                Text("%.1f g".format(u.grams), style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                Text("%.1f g".format(u.grams) + when (u.nozzle) { 1 -> " · Left"; 2 -> " · Right"; else -> "" }, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                             }
                         }
                     }

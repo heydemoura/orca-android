@@ -204,8 +204,9 @@ object Gcode {
                 if (n < 2) continue
                 val letter = line[0]
                 if (letter == 'T') {
-                    // a tool change; Bambu's T255/T1000… housekeeping commands are not filaments
-                    line.substring(1).toIntOrNull()?.let { if (it in 0 until Toolpaths.MAX_TOOLS) tool = it }
+                    // a tool change, which names the hotend as well on printers with two nozzles ("T1 H-1"); Bambu's
+                    // T255/T1000… housekeeping commands are not filaments
+                    line.substring(1).substringBefore(' ').toIntOrNull()?.let { if (it in 0 until Toolpaths.MAX_TOOLS) tool = it }
                     continue
                 }
                 if (letter != 'G' && letter != 'M') continue

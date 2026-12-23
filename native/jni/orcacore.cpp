@@ -559,7 +559,8 @@ struct FilePlates {
 // Files already read during one request: a plate often holds several objects out of one file.
 // The settings a plate can have of its own, as the desktop's plate settings have them and the app offers.
 const char* const PLATE_KEYS[] = {"curr_bed_type", "print_sequence", "spiral_mode",
-                                  "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums"};
+                                  "first_layer_print_sequence", "other_layers_print_sequence", "other_layers_print_sequence_nums",
+                                  "filament_map_mode", "filament_map"};
 
 struct FileCache {
     std::map<std::string, std::unique_ptr<Model>> models;
@@ -3804,6 +3805,31 @@ PlateBBoxData first_layer_places(const Print& print, const GCodeProcessorResult&
     return out;
 }
 
+struct UnreachableError : public Slic3r::RuntimeError { using Slic3r::RuntimeError::RuntimeError; };
+
+// Of several nozzles each has a part of the plate, or a height, that it can't get to. What was given to one that can't
+// print it only shows in the finished G-code, and the desktop doesn't let that be printed or saved either. Empty when
+// every nozzle gets everywhere it has to.
+std::string out_of_reach(const Model& model, const GCodeProcessorResult& gres, bool bbl)
+{
+    std::string text;
+    auto say = [&](const std::map<int, std::vector<std::pair<int, int>>>& infos, const char* where) {
+        for (const auto& [nozzle, found] : infos)
+            for (const auto& [filament, label] : found) {
+                std::string what = "the prime tower";
+                for (const ModelObject* o : model.objects)
+                    for (const ModelInstance* i : o->instances)
+                        if ((int)i->get_labeled_id() == label) what = "\"" + o->name + "\"";
+                const std::string name = !bbl ? "nozzle " + std::to_string(nozzle + 1) : nozzle == 0 ? "the left nozzle" : "the right nozzle";
+                const std::string line = "Filament " + std::to_string(filament + 1) + " prints with " + name + ", which " + where + " " + what + ".";
+                if (text.find(line) == std::string::npos) text += (text.empty() ? "" : "\n") + line;
+            }
+    };
+    if (gres.gcode_check_result.error_code & 1) say(gres.gcode_check_result.print_area_error_infos, "can't reach all of");
+    if (gres.gcode_check_result.error_code & 2) say(gres.gcode_check_result.print_height_error_infos, "can't go as high as");
+    return text;
+}
+
 // Bambu Lab printers take a sliced plate as a package (".gcode.3mf") that says beside the G-code
 // what is in it: the filaments, the objects, the time, the pictures. All of that is known only while
 // the plate is sliced, so it is written then, with an empty G-code: the app puts the real one in, and
@@ -4000,11 +4026,20 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
             throw;
         }
         g_print = nullptr;
+        const std::string reach = out_of_reach(model, gres, is_bbl(config));
+        if (!reach.empty()) throw UnreachableError(reach);
 
         const PrintStatistics& ps = print.print_statistics();
         json w = json::array();
         if (calib) for (const std::string& note : calib->notes) w.push_back(note);
         for (auto& x : warnings) w.push_back(x.string);
+        // the desktop finds these in the finished G-code, too, and says them over the preview
+        if (gres.gcode_check_result.error_code & (1 << 2)) w.push_back("Some of this print is outside the build plate.");
+        if (gres.gcode_check_result.error_code & (1 << 3)) w.push_back("Some of this print is higher than the printer can print.");
+        // no bed temperature means so only where the plate can be chosen: elsewhere it can be a bed that isn't heated
+        if (is_bbl(config) || (config.has("support_multi_bed_types") && config.opt_bool("support_multi_bed_types")))
+            for (int f : gres.filament_printable_reuslt.conflict_filament)
+                w.push_back("Filament " + std::to_string(f + 1) + " can't be printed directly on the " + gres.filament_printable_reuslt.plate_name + ".");
         // whether the seam shapes did what they are for comes out while the G-code is written, in the desktop's words for them
         for (const auto& x : print.step_state_with_warnings(psGCodeExport).warnings)
             if (x.current && x.message_id == (int)PrintStateBase::SlicingPreciseSeamWarning)
@@ -4024,6 +4059,11 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
             usage.push_back({{"mm3", total}, {"g", total * density * 0.001}, {"m", dia > 0 ? total / (PI * dia * dia / 4) / 1000. : 0.},
                              {"tower", vol(est.wipe_tower_volumes_per_extruder)}, {"flush", vol(est.flush_per_filament)},
                              {"support", vol(est.support_volumes_per_extruder)}});
+        }
+        // which nozzle printed it, on a printer that shares its filaments out among several
+        if (print.is_BBL_printer() && setup.nozzles > 1) {
+            const std::vector<int> map = print.get_filament_maps();
+            for (size_t i = 0; i < n && i < map.size(); ++i) usage[i]["nozzle"] = map[i];
         }
         json tower = nullptr;
         if (print.has_wipe_tower()) {
@@ -4046,6 +4086,11 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
     } catch (const CanceledException&) {
         g_print = nullptr;
         result = err("Slicing cancelled");
+    } catch (const UnreachableError& e) {
+        g_print = nullptr;
+        LOGE("slice: refused: %s", e.what());
+        result = err(e.what());
+        result["kind"] = "reach";
     } catch (const ValidationError& e) {
         g_print = nullptr;
         LOGE("slice: refused: %s", e.what());

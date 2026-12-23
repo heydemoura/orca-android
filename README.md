@@ -130,7 +130,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   shapes. They are listed with what they do, each with a switch, a modifier's settings can be changed, and they
   show see-through on the plate while the model is selected. They can be **dragged, resized, turned, renamed, given
   another job or removed**, like the ones made in the app (below). Copies keep all of it; so do the pieces of a cut:
-  the settings, the height ranges and the shapes that reach into them. The desktop keeps this in its object list; here it is one sheet per model.
+  the settings, the height ranges and the shapes that reach into them. The top piece of a cut at an angle is put down
+  leaning another way than it stood: its height ranges come along as modifiers that lean with it. The desktop keeps this in its object list; here it is one sheet per model.
 * **Shapes made in the app** ("Add a shape" in that sheet): a box, a cylinder, a sphere, a cone, a hexagon, a wedge or
   **a shape from a file** (STL, OBJ, STEP, 3MF) added to a model as a modifier, a cut-out (negative part), a support
   blocker, a support enforcer or a **seam shape**, which puts the seam where it crosses the wall: in its middle, at its
@@ -229,7 +230,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   plate can have its own build plate type, print order (layer by layer or one by one) and spiral vase in place of
   the project's, and be locked, so that nothing on it is dragged or arranged; its tab shows both. The **order the
   filaments are used in** can be a plate's own too: on the first layer, and on ranges of the layers after it, by dragging
-  the filaments in a row (Orca's `first_layer_print_sequence` and `other_layers_print_sequence`). On a plate
+  the filaments in a row (Orca's `first_layer_print_sequence` and `other_layers_print_sequence`). On a Bambu Lab printer
+  with two nozzles a plate also has **which nozzle prints which filament**: shared out by Orca, or left or right for each one;
+  the preview says which it was. A model its nozzle can't reach is refused, as on the desktop. On a plate
   printed one by one, models are placed and arranged as far apart as the printer's head needs. Each plate is
   sliced, previewed and sent on its own, with the project's printer, filaments and process and its own place for
   the prime tower; the G-code's name says which plate it is, and a result stays valid while another plate is looked
@@ -415,8 +418,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 ## Not there yet
 
-* The top piece of a cut at an angle stands another
-  way than before, so it loses its height ranges and drawn layers.
+* The top piece of a cut at an angle stands another way than before, and layers are always level: it loses the layer
+  heights that were drawn or set for a height range (said after the cut).
 * The assembly view shows and moves whole models: the parts of one model can be spread apart there, not put elsewhere.
   Measuring there is missing too.
 * Text and drawings: the colours of an SVG are not
@@ -430,7 +433,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   A project's 3MF file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
-* Several plates: which nozzle prints which filament, set per plate on a printer with two. Plates from a file are always added after the ones there. A model moved to a
+* Several plates: plates from a file are always added after the ones there. A model moved to a
   plate with no room left stands in its middle until that plate is shown, also in an export.
 * Presets: the bed model and texture that come in a printer bundle, and the desktop's account sync. A preset can be
   read setting by setting for any printer, but changed only with a printer it suits chosen.
@@ -645,6 +648,11 @@ back. Also on the VM: plates dragged into another order with their G-code kept a
 screen too; a model dragged onto another plate's tab, onto the one that adds a plate and back onto its own; a locked
 plate that lets nothing be dragged or arranged; and a plate printed one by one that Orca refused as too tight and took
 once arranged. Not tried: a second finger put down in the middle of such a drag. None was printed.
+The nozzles of a printer with two (0.38.0) were checked on the VM with the profile of a Bambu Lab H2D and three cubes in three
+filaments: shared out by Orca and chosen by hand, the G-code names the nozzles the app shows and heats the right one first; the choice
+comes back from the 3MF the app writes and follows when a filament is removed; a cube on the strip the left nozzle can't
+reach is refused with that nozzle and printed with the other. **No printer with two nozzles has been tried.** The height range of a block
+cut at 30° was sliced: its five walls are where they were on the whole block, leaning with the piece.
 The view of all plates and the filament order (0.35.0) were checked on the VM: going to a plate by its ground and by a
 model on it, models dragged from the plate in work and from another one, the picture staying still meanwhile, back from
 the preview and from painting, upright and sideways, dark and light; and five plates of 400,000 triangles each, of which

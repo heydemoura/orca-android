@@ -125,15 +125,21 @@ data class PlateTab(val id: Long, val name: String, val objects: String = "[]", 
     companion object {
         const val BED = "curr_bed_type"; const val ORDER = "print_sequence"; const val SPIRAL = "spiral_mode"
         const val FIRST = "first_layer_print_sequence"; const val OTHERS = "other_layers_print_sequence"; const val OTHERS_COUNT = "other_layers_print_sequence_nums"
+        const val NOZZLE_MODE = "filament_map_mode"; const val NOZZLES = "filament_map"; const val BY_HAND = "Manual"
         /** The settings a plate can have of its own: those the desktop's plate settings have too (PLATE_KEYS in orcacore.cpp). */
-        val KEYS = listOf(BED, ORDER, SPIRAL, FIRST, OTHERS, OTHERS_COUNT)
+        val KEYS = listOf(BED, ORDER, SPIRAL, FIRST, OTHERS, OTHERS_COUNT, NOZZLE_MODE, NOZZLES)
         /** What a project or a file says a plate has of its own. */
         fun settingsIn(o: JSONObject?): Map<String, String> {
             if (o == null) return emptyMap()
             val m = KEYS.filter { o.optString(it).isNotEmpty() }.associateWith { o.optString(it) }
             // a 0 where an order belongs is how Orca writes that there is none
-            return m - setOfNotNull(FIRST.takeIf { firstIn(m) == null }) - (if (othersIn(m).isEmpty()) setOf(OTHERS, OTHERS_COUNT) else emptySet())
+            return m - setOfNotNull(FIRST.takeIf { firstIn(m) == null }) - (if (othersIn(m).isEmpty()) setOf(OTHERS, OTHERS_COUNT) else emptySet()) -
+                // the nozzles a file names only count where they were chosen: Orca writes down what it found by itself, too
+                (if (nozzlesIn(m) == null) setOf(NOZZLE_MODE, NOZZLES) else emptySet())
         }
+
+        /** The nozzle (from 1) of every filament, when they were chosen by hand. */
+        fun nozzlesIn(m: Map<String, String>): List<Int>? = if (m[NOZZLE_MODE] != BY_HAND) null else numbers(m[NOZZLES]).takeIf { it.isNotEmpty() && it.all { n -> n > 0 } }
 
         private fun numbers(text: String?) = text?.split(',')?.mapNotNull { it.trim().toIntOrNull() } ?: emptyList()
         fun firstIn(m: Map<String, String>): List<Int>? = numbers(m[FIRST]).takeIf { it.isNotEmpty() && it.all { n -> n > 0 } }
@@ -155,8 +161,13 @@ data class PlateTab(val id: Long, val name: String, val objects: String = "[]", 
     val firstOrder: List<Int>? get() = firstIn(settings)
     /** The orders for the layers after it; where two ranges overlap, the later one counts. */
     val otherOrders: List<LayerOrder> get() = othersIn(settings)
-    /** [settings] for a printer with [count] filaments: Orca wants every one of them in an order. */
-    fun settingsFor(count: Int): Map<String, String> = withOrders(firstOrder?.let { complete(it, count) }, otherOrders.map { it.copy(order = complete(it.order, count)) })
+    /** The nozzle (from 1) each filament prints with on a printer with two; null: Orca shares them out. */
+    val nozzles: List<Int>? get() = nozzlesIn(settings)
+    fun withNozzles(of: List<Int>?): Map<String, String> = settings - setOf(NOZZLE_MODE, NOZZLES) + (if (of.isNullOrEmpty()) emptyMap() else mapOf(NOZZLE_MODE to BY_HAND, NOZZLES to of.joinToString(",")))
+    /** [settings] for a printer with [count] filaments: Orca wants every one of them in an order, and to have a nozzle. */
+    fun settingsFor(count: Int): Map<String, String> = copy(settings = withNozzles(nozzles?.let { of -> List(count) { of.getOrElse(it) { 1 } } })).let { p ->
+        p.withOrders(firstOrder?.let { complete(it, count) }, otherOrders.map { it.copy(order = complete(it.order, count)) })
+    }
     fun withOrders(first: List<Int>?, others: List<LayerOrder>): Map<String, String> {
         val m = LinkedHashMap(settings)
         for ((k, v) in written(first, others)) if (v == null) m.remove(k) else m[k] = v
@@ -177,7 +188,8 @@ class PlateResult(val file: File, val stats: GcodeStats, val usage: List<Filamen
 class Batch(val at: Int, val of: Int, val name: String)
 
 /** What one filament slot uses in a sliced plate: all of it, and the volume that went into the prime tower and into purging. */
-data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val mm3: Double, val towerMm3: Double, val flushMm3: Double) {
+data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val mm3: Double, val towerMm3: Double, val flushMm3: Double,
+                       /** The nozzle (from 1) it was printed with, on a printer with two; else 0. */ val nozzle: Int = 0) {
     val used get() = grams > 0.0 || meters > 0.0
     /** Grams that don't end up in the models. */
     val wasteGrams get() = if (mm3 > 0.0) grams * ((towerMm3 + flushMm3) / mm3).coerceIn(0.0, 1.0) else 0.0
@@ -210,7 +222,7 @@ data class OwnPreset(val type: String, val name: String, val parent: String, val
                      val printers: List<String>, val settings: Int, val changed: Long)
 
 enum class Sheet { None, Plates, Presets, Printer, Filament, Process, Object, ModelSettings, Shape, Art, Connection, Setup, Calibration, Projects, Backup, About, Sliced }
-/** A refusal from Orca's checks before slicing. [kind] "mixed_temps" is the one the app can lift on request. */
+/** A refusal from Orca's checks. [kind] "mixed_temps" is the one the app can lift on request; "reach" is something its nozzle can't get to. */
 /** [title] where the dialog should not say that Orca refused the plate: a job that was cut short, for one. */
 class SliceProblem(val message: String, val kind: String, val title: String? = null)
 
@@ -1150,7 +1162,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         for (k in plates.indices) plates[k].let { p ->
             fun without(order: List<Int>) = order.mapNotNull { if (it == i + 1) null else if (it > i + 1) it - 1 else it }
             val m = if (slots.size < 2) p.withOrders(null, emptyList()) else p.withOrders(p.firstOrder?.let(::without), p.otherOrders.map { it.copy(order = without(it.order)) })
-            if (m != p.settings) { plates[k] = p.copy(settings = m); savePlates() }
+            val left = p.copy(settings = m).let { q -> q.withNozzles(q.nozzles?.filterIndexed { at, _ -> at != i }) }
+            if (left != p.settings) { plates[k] = p.copy(settings = left); savePlates() }
         }
         persistPlate(); save(); markDirty()
     }
@@ -2423,6 +2436,22 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (i == plateAt) plateDirty() else forgetResult(i)
     }
 
+    /** A printer whose two nozzles each print some of the filaments, which Orca shares out unless it is told: 1 is the left one. */
+    val twoNozzles: Boolean get() = isBbl && nozzles == 2
+
+    /** Opens the settings of the plate on screen, which have the nozzles. */
+    fun showNozzles() { plateSettingsOf = plates.getOrNull(plateAt)?.id; sheet = Sheet.Plates }
+
+    /** Which nozzle (from 1) prints each filament on plate [i]; null: Orca shares them out. */
+    fun setFilamentNozzles(i: Int, of: List<Int>?) {
+        val p = plates.getOrNull(i) ?: return
+        val m = p.withNozzles(of)
+        if (slicing || m == p.settings) return
+        plates[i] = p.copy(settings = m)
+        savePlates()
+        if (i == plateAt) plateDirty() else forgetResult(i)
+    }
+
     /** The order the filaments are used in on plate [i]: on its first layer (null: Orca finds one), and on ranges of the layers after it. */
     fun setFilamentOrder(i: Int, first: List<Int>?, others: List<LayerOrder>) {
         val p = plates.getOrNull(i) ?: return
@@ -2724,6 +2753,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val stands = o.stance ?: placedStance(o, plateAt)
             val names = when (cut.axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
             val made = ArrayList<PlacedObject>()
+            var flat = false
             for (i in 0 until sides.length()) {
                 val p = sides.getJSONObject(i); val low = p.getString("side") == "a"
                 // the last file of a side is what was painted on it
@@ -2736,7 +2766,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val name = if (keepLow && keepHigh) "${o.name} ${if (low) names.first else names.second}" else o.name
                 val parts = m.parts.mapIndexed { k, part -> part.copy(name = o.parts.getOrNull(from.getOrElse(k) { -1 })?.name ?: part.name) }
                 // The pieces keep the settings of the model and of its parts. What goes by height (layers drawn by hand, height
-                // ranges) comes along at the height it was, unless the piece is put down leaning another way than it stood.
+                // ranges) comes along at the height it was. A piece put down leaning another way than it stood keeps its height ranges as
+                // modifiers that lean with it; layers can only be flat, so their heights are left behind.
                 // The shapes on it go with the pieces they reach into; of text that is raised each has what is on its side.
                 val c = floatArrayOf(p.getDouble("cx").toFloat(), p.getDouble("cy").toFloat(), p.getDouble("cz").toFloat())
                 val extras = o.extras.mapIndexedNotNull { k, e ->
@@ -2758,8 +2789,19 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val foot = p.getDouble("cz").toFloat() - p.getDouble("sz").toFloat() / 2 - o.rb[2]
                 val over = !low && cut.axis == 2 && flip
                 val span = if (!low && cut.axis == 2 && cut.tilt != 0f) null else Span(foot, foot + p.getDouble("sz").toFloat(), o.rb[5] - o.rb[2], over)
+                val leant = if (span != null) emptyList() else o.ranges.mapNotNull { h ->
+                    // what all of the piece has of its own goes before a height range, but not before a modifier
+                    val own = h.settings.filterKeys { key -> key != "layer_height" && !parts.indices.all { k -> key in o.settingsOf(from.getOrElse(k) { -1 }) } }
+                    val foot = c[2] - p.getDouble("sz").toFloat() / 2 - 1f; val head = c[2] + p.getDouble("sz").toFloat() / 2 + 1f
+                    val lo = maxOf(o.rb[2] + h.from, foot); val hi = minOf(o.rb[2] + h.to, head)
+                    if ("layer_height" in h.settings) flat = true
+                    if (own.isEmpty() || hi - lo < 0.05f || lo > head - 1f || hi < foot + 1f) null
+                    else ModelExtra("Height ${app.orcamobile.ui.mm(h.from)}–${app.orcamobile.ui.mm(h.to)} mm", "modifier", MadeShape.squareToPlate("box", Mat3.IDENTITY,
+                        floatArrayOf(p.getDouble("sx").toFloat() + 2f, p.getDouble("sy").toFloat() + 2f, hi - lo), floatArrayOf(0f, 0f, (lo + hi) / 2 - c[2])), settings = own)
+                }
+                if (span == null && o.layers?.hand != null) flat = true
                 var n = PlacedObject(nextId++, name, files.map { it.absolutePath }, -1, m.mesh, o.x + p.getDouble("cx").toFloat(), o.y + p.getDouble("cy").toFloat(),
-                    filament = o.filament, layers = o.layers?.of(span), extras = extras, ranges = if (span == null) emptyList() else o.ranges.mapNotNull { it.of(span) }.sortedBy { it.from },
+                    filament = o.filament, layers = o.layers?.of(span), extras = leant + extras, ranges = if (span == null) emptyList() else o.ranges.mapNotNull { it.of(span) }.sortedBy { it.from },
                     paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
                     partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
                     settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) },
@@ -2787,6 +2829,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             // the sheet steps aside so the parts can be seen; the first one stays selected for whatever comes next
             selectedId = made[0].id; cutPlan = null; if (sheet == Sheet.Object) sheet = Sheet.None
             settleTower(); persistPlate(); plateDirty(); dropUnused(o.allFiles)
+            if (flat) toast = "The top piece leans another way now, so it prints with even layer heights"
         } catch (e: Exception) {
             toast = "The cut didn't work"
         } finally { busy = null }
@@ -3482,7 +3525,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** [configJson] with what the plate on screen has of its own in place of the project's: what it is sliced with. */
     private fun plateConfigJson(): JSONObject = configJson().apply {
-        val own = plates.getOrNull(plateAt)?.settingsFor(slots.size).orEmpty()
+        // the nozzles chosen for a printer with two mean nothing on any other
+        val own = plates.getOrNull(plateAt)?.settingsFor(slots.size).orEmpty() - (if (twoNozzles) emptySet() else setOf(PlateTab.NOZZLE_MODE, PlateTab.NOZZLES))
         val edits = getJSONObject("overrides")
         for ((k, v) in own) (if (k == PlateTab.ORDER || k == PlateTab.SPIRAL) "print" else "project").let { type -> (edits.optJSONObject(type) ?: JSONObject().also { edits.put(type, it) }).put(k, v) }
     }
@@ -4384,7 +4428,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             filamentGrams = res.optString("filamentGrams").ifEmpty { st.filamentGrams },
         )
         usage = res.optJSONArray("filaments")?.let { a ->
-            (0 until a.length()).map { i -> a.getJSONObject(i).let { u -> FilamentUse(i, u.optDouble("g", 0.0), u.optDouble("m", 0.0), u.optDouble("mm3", 0.0), u.optDouble("tower", 0.0), u.optDouble("flush", 0.0)) } }
+            (0 until a.length()).map { i -> a.getJSONObject(i).let { u -> FilamentUse(i, u.optDouble("g", 0.0), u.optDouble("m", 0.0), u.optDouble("mm3", 0.0), u.optDouble("tower", 0.0), u.optDouble("flush", 0.0), u.optInt("nozzle")) } }
         } ?: emptyList()
         toolChanges = res.optInt("toolChanges", 0)
         colorByFilament = usage.count { it.used } > 1

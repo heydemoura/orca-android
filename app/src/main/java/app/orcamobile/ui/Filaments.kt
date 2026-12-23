@@ -13,6 +13,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.outlined.Delete
@@ -64,6 +65,7 @@ fun slotName(s: AppState, i: Int) = AppState.shortName(s.slots.getOrNull(i)?.pre
  * The filaments loaded on the printer, as a row to pick the one the sheet below edits, with the two things that
  * belong to a slot rather than to its preset: its colour, and taking it off again.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SlotBar(s: AppState) {
     var colorFor by remember { mutableStateOf<Int?>(null) }
@@ -98,7 +100,7 @@ fun SlotBar(s: AppState) {
             Icon(Icons.Filled.Add, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Add filament")
         }
     }
-    Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
         TextButton(onClick = { colorFor = active }) {
             Box(Modifier.size(18.dp).clip(CircleShape).background(Color(s.slots[active].color)).border(1.dp, MaterialTheme.colorScheme.outline, CircleShape))
             Spacer(Modifier.width(8.dp)); Text("Colour")
@@ -109,12 +111,16 @@ fun SlotBar(s: AppState) {
         }) {
             Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Remove")
         }
+        // which nozzle prints it is a plate's own choice: the settings of the plate on screen have it
+        if (s.twoNozzles) TextButton(onClick = { s.showNozzles() }) {
+            Icon(Icons.AutoMirrored.Outlined.CallSplit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Nozzles")
+        }
         // a Klipper printer with a filament box (a CFS, a Happy Hare unit, lanes) can say what it holds
         if (s.asksSpools) {
             Spacer(Modifier.weight(1f))
             TextButton(onClick = { s.offerSpools() }, enabled = !s.spoolAsking) {
                 if (s.spoolAsking) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.Sync, null, Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp)); Text("From the printer")
+                Spacer(Modifier.width(6.dp)); Text("From the printer", maxLines = 1, softWrap = false)
             }
         }
     }
