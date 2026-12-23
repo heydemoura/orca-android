@@ -192,7 +192,8 @@ object Calib {
     class Result(val words: String, val edits: Map<String, String>, val said: String,
                  val printer: Map<String, String> = emptyMap(), val process: Map<String, String> = emptyMap())
 
-    fun methods(test: CalibTest): List<Method> = when (test) {
+    /** The ways a test can be run. A [belt] printer has one for pressure advance: Orca doesn't draw the other two on a belt yet. */
+    fun methods(test: CalibTest, belt: Boolean = false): List<Method> = when (test) {
         CalibTest.Flow -> listOf(
             Method("yolo", "Quick", "One print of 11 tiles, from 0.05 under to 0.05 over the flow ratio in use. The one Orca recommends."),
             Method("yolo_fine", "Quick, fine", "One print of 16 tiles in steps of 0.005, for a flow ratio that is nearly right already."),
@@ -203,7 +204,7 @@ object Calib {
             Method("tower", "Tower", "A hollow tower whose value rises with every millimetre. The longest print of the three, and the one that works on any printer."),
             Method("line", "Lines", "One layer of lines, each with its own value. Quick, on a plate the first layer sticks to well."),
             Method("pattern", "Pattern", "A row of corners a few layers high, each with its own value. Quick, and the easiest to tell apart."),
-        )
+        ).let { if (belt) it.take(1) else it }
         else -> emptyList()
     }
 
@@ -256,6 +257,8 @@ object Calib {
     }
 
     /** Whether values made for one firmware mean the same to the one the printer has now: its profile can be changed under them. */
+    fun suits(test: CalibTest, v: CalibValues, f: CalibFacts): Boolean = suits(test, v, f.motion) && (!f.belt || test != CalibTest.Pa || v.method == "tower")
+
     fun suits(test: CalibTest, v: CalibValues, m: Motion): Boolean = when (test) {
         CalibTest.Cornering -> v.method == if (m.jd) "jd" else "jerk"
         CalibTest.ShaperFreq, CalibTest.ShaperDamp -> v.shaper in m.shapers && (!m.rrf || v.freqX == v.freqY && v.freqXEnd == v.freqYEnd)
@@ -366,7 +369,6 @@ object Calib {
 
     /** Why this printer can't print the test at all, or null. */
     fun unsuited(test: CalibTest, f: CalibFacts): String? = when {
-        f.belt -> "The calibration tests aren't adapted to belt printers in this app yet."
         test.shaper && f.motion.bbl -> "Bambu Lab printers measure this by themselves when they are calibrated."
         test.shaper && !f.motion.canShape -> "This needs a printer with Klipper, RepRapFirmware or Marlin 2 (2.1.2 or later). Its profile says \"${f.motion.flavor}\": if that is out of date, the G-code flavour can be changed under Printer."
         else -> null
@@ -374,6 +376,8 @@ object Calib {
 
     /** What to know before printing a test, beyond what it is: these ask more of a printer than a normal print. */
     fun cautions(test: CalibTest, v: CalibValues, f: CalibFacts): List<String> = buildList {
+        if (f.belt && test != CalibTest.Temp && test != CalibTest.Flow) add("On a belt it is printed leaning, so that it stands upright in the tilted layers, with a wedge of support under its base. Measure a height along the test, up from that base and not from the belt.")
+        if (f.belt && test == CalibTest.Flow) add("On a belt the tiles are printed leaning, each on a wedge of support, so that their tops are layers of their own.")
         if (test == CalibTest.Pa && batched(v) && f.maxFlow > 0 && f.paFlow > 0) {
             val melts = f.maxFlow / f.paFlow
             v.speeds.filter { it > melts * 1.005 }.takeIf { it.isNotEmpty() }?.let { add("At ${it.joinToString(" and ") { x -> num(x, 0) }} mm/s the pattern takes more plastic than this filament melts (${num(f.maxFlow, 1)} mm³/s, which is ${num(floor(melts), 0)} mm/s here): it can't be read there.") }
@@ -393,7 +397,7 @@ object Calib {
 
     /** How tall the test comes out, in mm: what [summary] says, and what a height is measured against where the engine didn't say. */
     fun height(test: CalibTest, v: CalibValues, f: CalibFacts): Double = when (test) {
-        CalibTest.Temp -> (((v.start - v.end) / 5).roundToInt() + 1) * 10.0 * (if (v.resize) f.nozzle / 0.4 else 1.0)
+        CalibTest.Temp -> if (f.belt) 10.0 * f.nozzle / 0.4 else (((v.start - v.end) / 5).roundToInt() + 1) * 10.0 * (if (v.resize) f.nozzle / 0.4 else 1.0)
         CalibTest.Pa -> if (v.method == "tower") ceil((v.end - v.start) / v.step - 1e-6) + 1 else 0.0
         CalibTest.Retraction -> 1.4 + (v.end - v.start) / v.step
         CalibTest.MaxFlow -> (v.end - v.start + 1) / v.step
@@ -418,7 +422,7 @@ object Calib {
     fun summary(test: CalibTest, v: CalibValues, f: CalibFacts): String {
         val tall = num(height(test, v, f), 1)
         return when (test) {
-            CalibTest.Temp -> "${((v.start - v.end) / 5).roundToInt() + 1} blocks, 5 °C apart. The tower is $tall mm tall."
+            CalibTest.Temp -> "${((v.start - v.end) / 5).roundToInt() + 1} blocks, 5 °C apart. " + if (f.belt) "They lie one behind the other on the belt, $tall mm tall, the hottest first." else "The tower is $tall mm tall."
             CalibTest.Flow -> methods(test).firstOrNull { it.id == v.method }?.about.orEmpty()
             CalibTest.Pa -> when (v.method) {
                 "tower" -> "${steps(v)} values, one for every millimetre. The tower is $tall mm tall."

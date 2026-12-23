@@ -105,6 +105,8 @@ class Toolpaths(
     val palette: IntArray = IntArray(MAX_TOOLS) { 0xFFCC9966.toInt() },
     /** The box around what is printed (minx, miny, minz, maxx, maxy, maxz in G-code coordinates), without the lines the start G-code draws; null when nothing is. */
     val bounds: FloatArray? = null,
+    /** The way the layers are stacked: straight up, but for a belt printer, whose layers are tilted. */
+    val up: FloatArray = floatArrayOf(0f, 0f, 1f),
 ) {
     /** How many different filaments print something. */
     val tools: Int get() = java.lang.Long.bitCount(toolMask)
@@ -374,24 +376,24 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         pathProg = program(
             """#version 300 es
             layout(location=0) in vec3 aA; layout(location=1) in vec3 aB; layout(location=2) in vec4 aCol; layout(location=3) in vec2 aSize;
-            uniform mat4 uVp; uniform vec2 uOrigin; uniform vec2 uEye; uniform float uPx;
+            uniform mat4 uVp; uniform vec2 uOrigin; uniform vec3 uEye; uniform vec3 uUp; uniform float uPx;
             uniform vec3 uPal[32]; uniform float uByTool;
             out vec3 vN; flat out vec3 vF; flat out float vT; flat out vec3 vC;
             void main(){
               int corner = gl_VertexID / 2;
               bool atB = (gl_VertexID & 1) == 1;
-              vec2 d = aB.xy - aA.xy; float len = length(d);
-              vec2 dir = len > 1e-6 ? d / len : vec2(1.0, 0.0);
-              vec2 side = vec2(-dir.y, dir.x);
-              if (dot(side, uEye - aA.xy) < 0.0) side = -side;
+              vec3 d = aB - aA; d -= uUp * dot(d, uUp); float len = length(d);
+              vec3 dir = len > 1e-6 ? d / len : vec3(1.0, 0.0, 0.0);
+              vec3 side = cross(uUp, dir);
+              if (dot(side, uEye - aA) < 0.0) side = -side;
               float hw = aSize.x * 2.0; float h = aSize.y * 4.0;
               vec3 p = atB ? aB : aA;
-              p.xy += dir * (atB ? hw : -hw);
+              p += dir * (atB ? hw : -hw);
               vec3 n; vec3 f;
-              if (corner == 0) { p.xy += side * hw; p.z -= h * 1.06; n = vec3(side, 0.0); f = n; }
-              else if (corner == 1) { p.xy += side * hw; p.z -= h * 0.3; n = vec3(side, 1.0); f = vec3(side, 0.4); }
-              else if (corner == 2) { n = vec3(0.0, 0.0, 1.0); f = n; }
-              else { p.xy -= side * hw; p.z -= h * 0.3; n = vec3(-side, 1.0); f = vec3(0.0, 0.0, 1.0); }
+              if (corner == 0) { p += side * hw - uUp * h * 1.06; n = side; f = n; }
+              else if (corner == 1) { p += side * hw - uUp * h * 0.3; n = side + uUp; f = side + uUp * 0.4; }
+              else if (corner == 2) { n = uUp; f = n; }
+              else { p -= side * hw + uUp * h * 0.3; n = uUp - side; f = uUp; }
               gl_Position = uVp * vec4(p.xy - uOrigin, p.z, 1.0);
               vN = n; vF = f; vC = uByTool > 0.5 ? uPal[clamp(int(aCol.a * 255.0 + 0.5), 0, 31)] : aCol.rgb;
               vT = clamp((hw * 2.0 * uPx / gl_Position.w - 1.0) * 0.5, 0.0, 1.0);} """,
@@ -823,7 +825,8 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         glUseProgram(pathProg)
         glUniformMatrix4fv(glGetUniformLocation(pathProg, "uVp"), 1, false, vp, 0)
         glUniform2f(glGetUniformLocation(pathProg, "uOrigin"), originX, originY)
-        glUniform2f(glGetUniformLocation(pathProg, "uEye"), eyeX + originX, eyeY + originY)
+        glUniform3f(glGetUniformLocation(pathProg, "uEye"), eyeX + originX, eyeY + originY, eyeZ)
+        glUniform3f(glGetUniformLocation(pathProg, "uUp"), tp.up[0], tp.up[1], tp.up[2])
         glUniform1f(glGetUniformLocation(pathProg, "uPx"), proj[5] * height * 0.5f)
         glUniform1f(glGetUniformLocation(pathProg, "uByTool"), if (colorByTool) 1f else 0f)
         if (colorByTool) {

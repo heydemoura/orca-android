@@ -67,6 +67,7 @@ import app.orcamobile.net.Heat
 import app.orcamobile.net.JobFile
 import app.orcamobile.net.Printer
 import app.orcamobile.net.PrinterStatus
+import app.orcamobile.net.Side
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
@@ -236,7 +237,7 @@ fun PrinterScreen(s: AppState) {
         }
         val around: @Composable () -> Unit = {
             if (eyes.isNotEmpty()) CameraCard(eyes, moon.address) { eyesAsked++ }
-            box?.let { b -> SpoolsCard(s, b, if (st?.ready == true && !st.active && pending == null) ({ place -> command("feed") { if (place == null) moon.unloadFilament() else moon.loadFilament(place) }; boxAsked++ }) else null) { boxAsked++ } }
+            box?.let { b -> SpoolsCard(s, b, if (st?.ready == true && !st.active && pending == null) ({ place, side -> command("feed") { if (place == null) moon.unloadFilament(side) else moon.loadFilament(place, side) }; boxAsked++ }) else null) { boxAsked++ } }
             shelf?.let { ShelfCard(s, it, busy = pending != null, alone = box == null, onChoose = { choosing = true }) { shelfAsked++ } }
         }
         val page: @Composable () -> Unit = {
@@ -550,22 +551,29 @@ private fun decodeFrame(bytes: ByteArray, turn: CameraTurn): ImageBitmap? = runC
 }.getOrNull()
 
 @Composable
-private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?) -> Unit)?, onAskAgain: () -> Unit) {
+private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?, Int?) -> Unit)?, onAskAgain: () -> Unit) {
     val feeding = box.feeding
     val mayFeed = feeding != null && !feeding.busy && onFeed != null
     // the place that was tapped; -1: what came from the holder
     var asked by remember { mutableStateOf<Int?>(null) }
     asked?.let { place ->
-        val out = place < 0 || place == feeding?.now
+        val held = if (place < 0) feeding?.held?.firstOrNull { it.other } else feeding?.holding(place)
+        val out = held != null
+        val either = !out && feeding?.two == true && box.side(place) == Side.EITHER
+        val into = if (out) held else if (either) null else feeding?.of(box.side(place))
         val it = if (place < 0) "what is in the nozzle" else "${box.label(place)} · ${box.at(place)?.material.orEmpty()}"
         AlertDialog(
             onDismissRequest = { asked = null },
             title = { Text(if (out) "Unload $it?" else "Load $it?") },
             text = {
-                Text("The printer does this now: stay near it. The nozzle heats up, " + (if (out) "and the filament is cut and pulled back." else
-                    (feeding?.now?.let { "${box.label(it)} is cut and pulled back, " } ?: if (feeding?.other == true) "the filament from the holder has to be pulled out, " else "") + "and ${box.label(place)} is fed in.") + " It takes a minute or two.")
+                Text("The printer does this now: stay near it. ${if (feeding?.two == true && into != null) into.nozzle.replaceFirstChar { it.uppercase() } else "The nozzle"} heats up, " + (if (out) "and the filament is cut and pulled back." else
+                    (into?.place?.let { "${box.label(it)} is cut and pulled back, " } ?: if (into?.other == true) "the filament from the holder has to be pulled out, " else if (either) "what is in it is cut and pulled back, " else "") + "and ${box.label(place)} is fed in.") + " It takes a minute or two." +
+                    if (either) " This box can feed both nozzles: choose one." else "")
             },
-            confirmButton = { TextButton(enabled = mayFeed, onClick = { asked = null; onFeed?.invoke(if (out) null else place) }) { Text(if (out) "Unload" else "Load") } },
+            confirmButton = {
+                if (either) Row { for (side in listOf(Side.LEFT, Side.RIGHT)) TextButton(enabled = mayFeed, onClick = { asked = null; onFeed?.invoke(place, side) }) { Text(if (side == Side.LEFT) "Left" else "Right") } }
+                else TextButton(enabled = mayFeed, onClick = { asked = null; onFeed?.invoke(if (out) null else place, into?.side) }) { Text(if (out) "Unload" else "Load") }
+            },
             dismissButton = { TextButton(onClick = { asked = null }) { Text("Cancel") } },
         )
     }
@@ -585,9 +593,10 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?) -> Unit)?,
                 for (place in first until first + 4) {
                     if (place >= box.places) { Spacer(Modifier.weight(1f)); continue }
                     val spool = box.at(place)
-                    val inUse = feeding != null && feeding.now == place
+                    val inUse = feeding?.holding(place) != null
+                    val side = box.side(place)
                     // the holder's place comes after the box's: what is on it is put in by hand
-                    val feeds = mayFeed && spool != null && (inUse || place in box.fed)
+                    val feeds = mayFeed && spool != null && (inUse || place in box.fed && (feeding?.two != true || side != null))
                     Surface(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).then(if (feeds) Modifier.clickable(onClickLabel = if (inUse) "Unload it" else "Load it", role = Role.Button) { asked = place } else Modifier),
                         shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest, border = if (inUse) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null) {
                         Column(Modifier.padding(horizontal = 4.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -595,6 +604,7 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?) -> Unit)?,
                             Text(box.label(place), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(spool?.material?.ifEmpty { "loaded" } ?: "empty", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (side != null) Text(if (side == Side.EITHER) "both nozzles" else Side.name(side), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
@@ -604,11 +614,15 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?) -> Unit)?,
             if (feeding.busy) { CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp); Spacer(Modifier.width(10.dp)) }
             Text(when {
                 feeding.busy -> "The printer is changing its filament."
-                feeding.now != null -> "${box.label(feeding.now)} is in the nozzle." + if (mayFeed) " Tap it to unload it, or another to load that." else ""
-                feeding.other -> "The filament in the nozzle came from the holder."
+                feeding.two -> feeding.held.joinToString(" ") { h ->
+                    "${Side.name(h.side).replaceFirstChar { it.uppercase() }} nozzle: " + (if (h.place != null) box.label(h.place) else if (h.other) "from the holder" else "empty") + "."
+                } + if (mayFeed && box.spools.isNotEmpty()) " Tap a place to load or unload it." else ""
+                feeding.held[0].place != null -> "${box.label(feeding.held[0].place!!)} is in the nozzle." + if (mayFeed) " Tap it to unload it, or another to load that." else ""
+                feeding.held[0].other -> "The filament in the nozzle came from the holder."
                 else -> "Nothing is in the nozzle." + if (mayFeed && box.spools.isNotEmpty()) " Tap a place to load it." else ""
             }, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (feeding.other && mayFeed) TextButton(onClick = { asked = -1 }) { Text("Unload") }
+            // with two holders the printer isn't told which of them is meant: that is for its own screen
+            if (!feeding.two && feeding.held[0].other && mayFeed) TextButton(onClick = { asked = -1 }) { Text("Unload") }
         }
         if (box.spools.isNotEmpty()) {
             FilledTonalButton(onClick = { s.offerSpools(box) }, enabled = !s.spoolAsking, modifier = Modifier.padding(top = 12.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {

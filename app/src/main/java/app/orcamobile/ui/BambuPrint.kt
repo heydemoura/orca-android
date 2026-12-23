@@ -20,6 +20,7 @@ import app.orcamobile.net.Bambu
 import app.orcamobile.net.BambuJob
 import app.orcamobile.net.Feed
 import app.orcamobile.net.Need
+import app.orcamobile.net.Side
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -35,6 +36,8 @@ class BambuPlan private constructor(private val slots: Int, val needs: List<Need
 
     fun feed(n: Need): Feed? = chosen[n.slot]
     fun choose(n: Need, f: Feed) { chosen[n.slot] = f }
+    /** The printer says which nozzle each of its boxes feeds. */
+    val sided: Boolean = feeds.any { !it.holder && it.side != null }
     val complete: Boolean get() = needs.all { chosen[it.slot] != null }
     /** The plate was sliced for another model than the one that answers. */
     val stranger: Boolean get() = model != null && sliced.isNotEmpty() && !sliced.equals("Bambu Lab $model", true)
@@ -68,14 +71,14 @@ internal fun BambuChoices(plan: BambuPlan) {
                 SpoolDot(n.color, loaded = true, size = 26.dp)
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
-                    Text("${n.slot + 1} · ${n.material.ifEmpty { "Filament" }}", style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("${n.slot + 1} · ${n.material.ifEmpty { "Filament" }}" + if (plan.sided) Side.name(n.nozzle).let { if (it.isEmpty()) "" else " · $it nozzle" } else "", style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(if (feed == null) "Choose a spool" else "from ${name(feed)}", style = MaterialTheme.typography.bodySmall, color = if (feed == null) MaterialTheme.colorScheme.error else quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 if (feed != null) SpoolDot(feed.color, loaded = feed.material.isNotEmpty(), size = 26.dp)
                 Icon(Icons.Outlined.ArrowDropDown, null)
             }
             DropdownMenu(open, { open = false }) {
-                for (f in plan.feeds) DropdownMenuItem(
+                for (f in plan.feeds.filter { it.reaches(n.nozzle) }) DropdownMenuItem(
                     text = { Text(name(f)) }, leadingIcon = { SpoolDot(f.color, loaded = f.material.isNotEmpty(), size = 22.dp) },
                     onClick = { plan.choose(n, f); open = false })
             }

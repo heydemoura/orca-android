@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Creality Print on stock firmware, and ElegooLink. Bambu Lab printing is new and **has not been tried on a real Bambu Lab printer yet**.
-* A few desktop tools (belt printers and the desktop's account sync, among others). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (the desktop's account sync and some of its helpers, among others). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -310,7 +310,10 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     Bambu's own apps; the app says so). It needs the address and the access code from the printer's screen. A plate goes
     over as a package (`.gcode.3mf`) with its pictures, filaments and checksum, and before a print each filament of the
     plate is matched to a spool in the AMS by material and colour, to be changed by hand; a spool of another material, or a
-    plate sliced for another model, is pointed out. Between prints a spool in the AMS is loaded into the nozzle or unloaded with a tap (printers with one nozzle). Bed levelling, flow calibration and a timelapse are asked for there. The
+    plate sliced for another model, is pointed out. Between prints a spool in the AMS is loaded into the nozzle or unloaded with a tap. On a printer with two
+    nozzles the page says which nozzle each AMS feeds and what each of them holds, a spool is loaded into the one it reaches
+    (or the one picked, where a filament switch lets it reach both), and a filament of the plate is matched only to spools
+    that get to the nozzle it prints with. Bed levelling, flow calibration and a timelapse are asked for there. The
     page has the four speeds, the light, the fan and the camera of the A1 and P1 series; the X1, P2S and H2 send video the app
     can't show. These printers sign their own certificates, so the first one met is remembered, and an address that
     answers with another gets neither the access code nor a file until Test is pressed again. The access code never leaves
@@ -385,6 +388,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   settings on Marlin 2 and RepRapFirmware, and on Klipper, which Orca does not send those settings to, as a
   `SET_INPUT_SHAPER` line at the end of the start G-code that the next result replaces. What the frequency test
   found is filled in on the damping page.
+  On a **belt printer** the tests lean by the belt's angle, as the desktop does it, so that what is read by height still is:
+  the towers stand on a wedge of support, and the temperature test is a row of blocks along the belt, one for each
+  temperature. Pressure advance is found with the tower there: Orca doesn't draw its lines and patterns on belts yet.
+* **Belt printers**: the preview turns the machine's slanted coordinates back, so a print is seen standing on the belt where
+  its models are (`BeltFrame` in `model/Gcode.kt`), and a belt without an end takes models longer than the plate drawn.
 
 ## Building
 
@@ -455,13 +463,12 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   read setting by setting for any printer, but changed only with a printer it suits chosen.
 * Long jobs: a slice does not outlive the app being swiped away, and one that Android ends for memory is lost
   (said at the next start, not resumed).
-* Calibration: belt printers (said on the page). The
-  values a filament test's page opens with are the last ones sliced, also after a change of printer ("Back to Orca's
+* Belt printers: pressure advance lines and patterns, and the overhang models of the desktop's belt tests.
+* Calibration: the values a filament test's page opens with are the last ones sliced, also after a change of printer ("Back to Orca's
   values" brings that printer's).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
   on its own network. Android may add some minutes while the phone sleeps.
-* Bambu Lab: the video of the X1, P2S and H2 series, printing through Bambu's cloud, loading and unloading filament on
-  printers with two nozzles, and which AMS feeds which nozzle on printers with two.
+* Bambu Lab: the video of the X1, P2S and H2 series, and printing through Bambu's cloud.
 * Creality Print on stock firmware, and ElegooLink.
 
 ## Checked on
@@ -588,6 +595,16 @@ three of six patterns became a table, and the next slice of the plate changed it
 A single result afterwards switches the table off. A batch of 20 patterns became plates of 12 and 8, and one of 26 two plates
 of 13, each with the right speeds and accelerations in its G-code; a value typed in for the first plate was still there after
 the app was closed and the second plate sliced.
+Belt printers (0.44.0) were checked in the G-code with the profiles of an IdeaFormer IR3 V2 and a Printcepts BabyBelt Pro: turned
+back to the belt, two cubes and every test stand where the preview shows them, past the line the printer purges at the start
+of the belt. The temperature blocks have a temperature each, the flow tiles their flow, and pressure advance, cornering,
+input shaping, max flow and VFA begin at the base of the leaning model, not in the wedge under it, and rise evenly to its
+end; the tests printed as a spiral climb evenly in the tilted layers. On a K1 Max the tests give the same G-code as before.
+**No belt printer has been tried.**
+Which AMS feeds which nozzle, loading, unloading and swapping on each, a filament switch, and spools offered only to the
+nozzle they reach were checked with a stand-in for a printer with two nozzles that answers as Orca's sources read it. The
+prime tower on such a printer now starts in the area both nozzles reach; before, the default place was refused on an H2D.
+
 Backups were checked on the VM by emptying the app and bringing one in: projects, model files, the font and the presets'
 settings were the same as before, compared outside the app. The same backup opened again offers nothing. Backups made
 awkward on purpose were opened too: cut short, from a newer version, not a backup, with a damaged model, a project or

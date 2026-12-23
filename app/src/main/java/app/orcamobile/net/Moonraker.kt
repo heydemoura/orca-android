@@ -6,14 +6,32 @@ import org.json.JSONObject
 /** A spool in a printer's filament box: its place (the tool number it prints as, from 0), and what the printer knows of it. */
 data class Spool(val place: Int, val label: String, val material: String, val color: Int?)
 
-/**
- * A box whose filament can be put in the nozzle and taken out of it from here. [now] is the place the filament in the nozzle came from, null when there is none;
- * [other] says it came from somewhere else, a holder beside the printer. [busy] while the printer is changing it.
- */
-data class Feeding(val now: Int?, val other: Boolean, val busy: Boolean)
+/** On a printer with two nozzles: the left or the right one, by the numbers Orca's filaments are shared out with. */
+object Side {
+    const val LEFT = 1
+    const val RIGHT = 2
+    /** A box behind a filament switch, which feeds whichever is asked for. */
+    const val EITHER = 0
+    fun name(side: Int?) = when (side) { LEFT -> "left"; RIGHT -> "right"; else -> "" }
+}
+
+/** What one nozzle holds: the filament from [place] of the box, null when there is none; [other] says it came from somewhere else, a holder beside the printer. [side] is null where there is only the one. */
+data class Held(val side: Int?, val place: Int?, val other: Boolean) {
+    val nozzle: String get() = if (side == null) "the nozzle" else "the ${Side.name(side)} nozzle"
+}
+
+/** A box whose filament can be put in the nozzle and taken out of it from here: what is in each nozzle now. [busy] while the printer is changing it. */
+data class Feeding(val held: List<Held>, val busy: Boolean) {
+    val two: Boolean get() = held.size > 1
+    fun of(side: Int?): Held? = held.firstOrNull { it.side == side } ?: held.singleOrNull()
+    fun holding(place: Int): Held? = held.firstOrNull { it.place == place }
+}
 
 /** The spools a printer holds, as it reports them. [places] counts the box's places, empty ones included. */
-class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>, private val labels: List<String>? = null, val feeding: Feeding? = null, /** The places it can feed from by itself. */ val fed: IntRange = 0 until places) {
+class FilamentBox(val kind: String, val places: Int, val spools: List<Spool>, private val labels: List<String>? = null, val feeding: Feeding? = null, /** The places it can feed from by itself. */ val fed: IntRange = 0 until places,
+                  /** The nozzle each place feeds (see [Side]), on a printer with two. */ private val sides: List<Int?>? = null) {
+    fun side(place: Int): Int? = sides?.getOrNull(place)
+
     fun at(place: Int): Spool? = spools.firstOrNull { it.place == place }
 
     /** What the printer calls a place: "1A" in a CFS (first box, first spool), a gate or a lane elsewhere. */

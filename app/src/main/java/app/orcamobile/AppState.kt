@@ -80,7 +80,9 @@ import kotlin.math.tan
 import kotlin.math.roundToInt
 
 data class PrinterModel(val vendor: String, val model: String, val name: String, val nozzles: List<String>, val presets: List<String>)
-data class Bed(val w: Float, val d: Float, val h: Float, val originX: Float = 0f, val originY: Float = 0f)
+data class Bed(val w: Float, val d: Float, val h: Float, val originX: Float = 0f, val originY: Float = 0f,
+    /** A belt that carries the print away: a model may be longer than it. */
+    val endless: Boolean = false)
 
 /** One filament loaded on the printer: an Orca preset, the colour of the spool, and the user's edits to the preset. */
 class FilamentSlot(preset: String, color: Int, edits: Map<String, String> = emptyMap()) {
@@ -900,10 +902,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
         profileHostType = r.optString("hostType")
         val own = runCatching { presetOptions("printer") }.getOrNull()
         gcodeFlavor = own?.optString("gcode_flavor").orEmpty()
+        shared = sharedArea(own?.optString("extruder_printable_area").orEmpty())
         headRoom = own?.optString("extruder_clearance_radius")?.toFloatOrNull() ?: 0f
         val b = r.getJSONObject("bed")
         val oldBed = bed
-        presetBed = Bed(b.getDouble("w").toFloat(), b.getDouble("d").toFloat(), b.getDouble("h").toFloat(), b.optDouble("x0", 0.0).toFloat(), b.optDouble("y0", 0.0).toFloat())
+        presetBed = Bed(b.getDouble("w").toFloat(), b.getDouble("d").toFloat(), b.getDouble("h").toFloat(), b.optDouble("x0", 0.0).toFloat(), b.optDouble("y0", 0.0).toFloat(), b.optBoolean("endless"))
         recomputeBed()
         filaments.clear(); filaments.addAll(r.getJSONArray("filaments").strings())
         processes.clear(); processes.addAll(r.getJSONArray("processes").strings())
@@ -1920,7 +1923,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun isOutside(o: PlacedObject): Boolean {
         val f = o.footprint(); val e = 0.01f
-        return f[0] < bed.originX - e || f[1] < bed.originY - e || f[2] > bed.originX + bed.w + e || f[3] > bed.originY + bed.d + e || o.size()[2] > bed.h + e
+        return f[0] < bed.originX - e || f[1] < bed.originY - e || f[2] > bed.originX + bed.w + e || !bed.endless && f[3] > bed.originY + bed.d + e || o.size()[2] > bed.h + e
     }
 
     fun update(id: Long, f: (PlacedObject) -> PlacedObject) {
@@ -2059,9 +2062,25 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------------- prime tower ----------------
+    /** What every nozzle of the printer reaches (x0, y0, x1, y1), where that is less than the plate: the tower has to stand in it. */
+    private var shared: FloatArray? = null
+
+    /** From the preset's areas, one for each nozzle: "0x0,325x0,325x320,0x320#25x0,…". */
+    private fun sharedArea(said: String): FloatArray? {
+        val areas = said.split('#').map { a -> a.split(',').mapNotNull { p -> p.split('x').mapNotNull { it.trim().toFloatOrNull() }.takeIf { it.size == 2 } } }.filter { it.size > 2 }
+        if (areas.size < 2) return null
+        return floatArrayOf(areas.maxOf { a -> a.minOf { it[0] } }, areas.maxOf { a -> a.minOf { it[1] } }, areas.minOf { a -> a.maxOf { it[0] } }, areas.minOf { a -> a.maxOf { it[1] } }).takeIf { it[0] < it[2] && it[1] < it[3] }
+    }
+
+    /** Where the tower may stand, models aside. */
+    private fun towerRoom(): FloatArray {
+        val b = floatArrayOf(bed.originX, bed.originY, bed.originX + bed.w, bed.originY + bed.d); val s = shared ?: return b
+        return floatArrayOf(max(b[0], s[0]), max(b[1], s[1]), min(b[2], s[2]), min(b[3], s[3]))
+    }
+
     private fun towerFits(t: Tower): Boolean {
-        val f = t.footprint(); val gap = 4f
-        if (f[0] < bed.originX || f[1] < bed.originY || f[2] > bed.originX + bed.w || f[3] > bed.originY + bed.d) return false
+        val f = t.footprint(); val gap = 4f; val room = towerRoom()
+        if (f[0] < room[0] || f[1] < room[1] || f[2] > room[2] || f[3] > room[3]) return false
         return objects.none { o -> val b = o.footprint(); f[0] < b[2] + gap && f[2] > b[0] - gap && f[1] < b[3] + gap && f[3] > b[1] - gap }
     }
 
@@ -2069,11 +2088,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
     private fun cleared(t: Tower): Tower {
         if (towerFits(t)) return t
         var best: Tower? = null; var bestD = Float.MAX_VALUE
-        val step = 4f
-        var y = bed.originY + t.brim
-        while (y <= bed.originY + bed.d - t.d - t.brim + 0.01f) {
-            var x = bed.originX + t.brim
-            while (x <= bed.originX + bed.w - t.w - t.brim + 0.01f) {
+        val step = 4f; val room = towerRoom()
+        var y = room[1] + t.brim
+        while (y <= room[3] - t.d - t.brim + 0.01f) {
+            var x = room[0] + t.brim
+            while (x <= room[2] - t.w - t.brim + 0.01f) {
                 val d = (x - t.x) * (x - t.x) + (y - t.y) * (y - t.y)
                 if (d < bestD) { val c = t.copy(x = x, y = y); if (towerFits(c)) { bestD = d; best = c } }
                 x += step
@@ -2144,8 +2163,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
             } else {
                 // first time: where it was last left, else the back-right corner; whichever it is, clear of the models
                 val saved = prefs.getString("tower", null)?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 2 }
-                val x = saved?.get(0) ?: (bed.originX + bed.w - w - brim - 10f)
-                val y = saved?.get(1) ?: (bed.originY + bed.d - d - brim - 10f)
+                val room = towerRoom()
+                val x = saved?.get(0) ?: (room[2] - w - brim - 10f)
+                val y = saved?.get(1) ?: (room[3] - d - brim - 10f)
                 tower = cleared(Tower(x, y, w, d, brim, h))
             }
         }
@@ -4959,7 +4979,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val used = (if (usage.any { it.used }) usage.filter { it.used }.map { it.slot } else objects.flatMap { it.usedSlots() }).distinct().sorted()
         val req = JSONObject().put("types", JSONArray(slots.map { "" })).put("current", JSONArray(slots.map { it.preset }))
         val made = withContext(engine) { runCatching { JSONObject(OrcaCore.matchFilaments(req.toString())).getJSONArray("slots").let { a -> List(a.length()) { a.getJSONObject(it).optString("have") } } }.getOrDefault(emptyList()) }
-        return used.map { Need(it, made.getOrElse(it) { "" }, slots.getOrNull(it)?.color) }
+        return used.map { k -> Need(k, made.getOrElse(k) { "" }, slots.getOrNull(k)?.color, usage.firstOrNull { it.slot == k }?.nozzle?.takeIf { it > 0 }) }
     }
 
     private val printerAddress: String get() = host.url.removePrefix("http://").removePrefix("https://").trimEnd('/')

@@ -13,13 +13,16 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 /** Where a Bambu Lab printer can take filament from. [tray] is the printer's own number for it, [label] what its screen calls it. */
-data class Feed(val tray: Int, val label: String, val material: String, val color: Int?) {
+data class Feed(val tray: Int, val label: String, val material: String, val color: Int?,
+                /** The nozzle it feeds (see [Side]), on a printer with two; null when the printer doesn't say. */ val side: Int? = null) {
+    /** Whether it can feed the nozzle a filament was sliced for. What isn't known is no reason against it. */
+    fun reaches(nozzle: Int?) = side == null || side == Side.EITHER || nozzle == null || nozzle == side
     /** The holder beside the printer, not a filament box. */
     val holder: Boolean get() = tray in 254..255
 }
 
 /** What a sliced plate needs in one of its filaments: [slot] from 0. */
-data class Need(val slot: Int, val material: String, val color: Int?)
+data class Need(val slot: Int, val material: String, val color: Int?, /** The nozzle it was sliced for (see [Side]), on a printer with two. */ val nozzle: Int? = null)
 
 /** What a print is started with: the feed of each of the plate's filaments (null: not used), and what the printer does before it. */
 data class BambuJob(val feeds: List<Feed?>, val level: Boolean = true, val flow: Boolean = true, val timelapse: Boolean = false)
@@ -106,29 +109,36 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
         val holder = feedsOf(s).filter { it.holder && it.material.isNotEmpty() }
         if (named.isEmpty() && holder.isEmpty()) return null
         val all = named + holder
-        return FilamentBox(if (named.isEmpty()) "Spool holder" else FilamentBox.AMS, all.size, all.mapIndexedNotNull { i, f -> f.takeIf { it.material.isNotEmpty() }?.let { Spool(i, it.label, it.material, it.color) } }, all.map { it.label }, feeding(s, named), named.indices)
+        return FilamentBox(if (named.isEmpty()) "Spool holder" else FilamentBox.AMS, all.size, all.mapIndexedNotNull { i, f -> f.takeIf { it.material.isNotEmpty() }?.let { Spool(i, it.label, it.material, it.color) } }, all.map { it.label }, feeding(s, named), named.indices, all.map { it.side }.takeIf { twoNozzles(s) })
     }
 
-    /** On a printer with two nozzles it also matters which one: that isn't told from here yet. */
     private fun feeding(s: JSONObject, named: List<Feed>): Feeding? {
-        if (named.isEmpty() || twoNozzles(s)) return null
+        if (named.isEmpty()) return null
+        fun held(side: Int?, tray: Int) = Held(side, named.indexOfFirst { it.tray == tray }.takeIf { it >= 0 }, if (side == null) tray == HOLDER else tray in 254..255)
+        if (twoNozzles(s)) return Feeding(listOf(Side.LEFT, Side.RIGHT).map { side -> trayIn(s, side).let { if (it == null) Held(side, null, false) else held(side, it) } }, changing(s))
         val now = s.optJSONObject("ams")?.text("tray_now")?.toIntOrNull() ?: return null
-        return Feeding(named.indexOfFirst { it.tray == now }.takeIf { it >= 0 }, now == HOLDER, changing(s))
+        return Feeding(listOf(held(null, now)), changing(s))
     }
-    private fun changing(s: JSONObject) = s.optInt("ams_status") shr 8 and 0xFF == 1
+    private fun changing(s: JSONObject) = s.optInt("ams_status") shr 8 and 0xFF == 1 || s.optJSONObject("device")?.optJSONObject("extruder")?.optInt("state")?.let { it shr 19 and 1 == 1 } == true
 
-    override fun loadFilament(place: Int) {
+    override fun loadFilament(place: Int, side: Int?) {
         val s = ask()
         val to = places(s).getOrNull(place)?.takeIf { it.material.isNotEmpty() } ?: throw PrintHostException("There is no filament in that place any more.")
-        change(s, to.tray)
+        if (!twoNozzles(s)) return change(s, to.tray)
+        val which = if (to.side == Side.EITHER) side else to.side
+        change(s, to.tray, which ?: throw PrintHostException("The printer doesn't say which nozzle that box feeds. Load it on the printer's screen."), switched = to.side == Side.EITHER)
     }
-    override fun unloadFilament() = change(ask(), NOTHING)
+    override fun unloadFilament(side: Int?) = ask().let { s -> change(s, NOTHING, side.takeIf { twoNozzles(s) }) }
 
-    /** What Orca's Device tab sends. The order is the same for both: the place to go to, or none. */
-    private fun change(s: JSONObject, to: Int) {
+    /**
+     * What Orca's Device tab sends. The order is the same for both: the place to go to, or none. With two nozzles a box
+     * feeds the one it is connected to, [side]; only behind a filament switch has the printer to be told which.
+     */
+    private fun change(s: JSONObject, to: Int, side: Int? = null, switched: Boolean = false) {
         if (s.text("gcode_state") in BUSY) throw PrintHostException("The printer is printing. Its filament can be changed when that is over.")
         if (changing(s)) throw PrintHostException("The printer is already changing its filament.")
-        val now = s.optJSONObject("ams")?.text("tray_now")?.toIntOrNull() ?: NOTHING
+        fun inside(at: JSONObject) = if (side != null) trayIn(at, side) ?: NOTHING else at.optJSONObject("ams")?.text("tray_now")?.toIntOrNull() ?: NOTHING
+        val now = inside(s)
         if (to == now) return
         val load = to != NOTHING; val of = if (load) to else now
         fun box(tray: Int) = if (tray == HOLDER) 255 else if (tray >= 128) tray else tray / 4
@@ -136,13 +146,14 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
         val told = line.order("print", "ams_change_filament") {
             put("curr_temp", if (!load) old ?: 210 else if (old != null && new != null) old else -1); put("tar_temp", if (!load) old ?: 210 else if (old != null && new != null) new else -1)
             put("ams_id", box(of)); put("target", if (load) to else 255); put("slot_id", if (!load) 255 else if (to >= 128) 0 else to % 4)
+            if (load && switched) put("extruder_id", if (side == Side.LEFT) 1 else 0)
         }
         if (told) return
         // not every firmware answers: then it is what the printer does that counts
         val end = System.currentTimeMillis() + 6000
         while (true) {
             val after = ask()
-            if (changing(after) || after.optJSONObject("ams")?.text("tray_now")?.toIntOrNull() == to) return
+            if (changing(after) || inside(after) == to) return
             if (System.currentTimeMillis() > end) throw PrintHostException("The printer didn't answer. Look at the printer itself, and try again.")
             Thread.sleep(700)
         }
@@ -160,9 +171,6 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
     }
 
     // ---------------- printing ----------------
-    /** The printer has two nozzles, each with its own feeds. */
-    private fun twoNozzles(s: JSONObject) = (s.optJSONObject("device")?.optJSONObject("extruder")?.optJSONArray("info")?.length() ?: 0) > 1
-
     /** Puts [file], a package, on the printer's card under [name]. */
     internal fun upload(file: File, name: String, onProgress: (Float) -> Unit) {
         if (code.isEmpty()) ask()
@@ -324,7 +332,32 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
         private fun tint(hex: String): Int? = hex.trimStart('#').takeIf { it.length == 6 || (it.length == 8 && !it.endsWith("00")) }?.take(6)?.toIntOrNull(16)?.or(0xFF000000.toInt())
 
         /** The places of the filament boxes, empty ones (with no material) included, in the order the printer numbers them. */
+        /** The printer has two nozzles, each with its own feeds. */
+        internal fun twoNozzles(s: JSONObject) = (s.optJSONObject("device")?.optJSONObject("extruder")?.optJSONArray("info")?.length() ?: 0) > 1
+
+        /** The number of the feed whose filament is in one of two nozzles, null when it is empty. The printer counts them from the right. */
+        internal fun trayIn(s: JSONObject, side: Int): Int? {
+            val all = s.optJSONObject("device")?.optJSONObject("extruder")?.optJSONArray("info") ?: return null
+            val one = (0 until all.length()).mapNotNull { all.optJSONObject(it) }.firstOrNull { it.optInt("id", -1) == if (side == Side.LEFT) 1 else 0 } ?: return null
+            if (one.optInt("info") shr 1 and 1 == 0) return null
+            val at = one.optInt("snow", -1); val box = at shr 8 and 0xFF
+            return if (at < 0) null else if (box >= 128) box else box * 4 + (at and 0xFF)
+        }
+
+        /** The nozzle a box is connected to, as it says itself (DevFilaSystemParser::ParseV1_0). */
+        private fun sideOf(box: JSONObject): Int? {
+            val said = box.text("info").toLongOrNull(16) ?: return null
+            return when ((said shr 8 and 0xF).toInt()) {
+                0 -> Side.RIGHT
+                1 -> Side.LEFT
+                // behind a filament switch, once that has been set up at the printer
+                0xE -> if ((said shr 24 and 0xF) in 0..1) Side.EITHER else null
+                else -> null
+            }
+        }
+
         internal fun places(s: JSONObject): List<Feed> {
+            val two = twoNozzles(s); val switch = s.text("aux").toLongOrNull(16)?.let { it shr 29 and 1 == 1L } == true
             val ams = s.optJSONObject("ams") ?: return emptyList()
             val boxes = ams.optJSONArray("ams") ?: return emptyList()
             val exists = ams.text("tray_exist_bits").toLongOrNull(16)
@@ -332,12 +365,13 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
             for (b in (0 until boxes.length()).mapNotNull { boxes.optJSONObject(it) }.sortedBy { it.optInt("id") }) {
                 val id = b.optInt("id")
                 val trays = b.optJSONArray("tray") ?: continue
+                val side = if (two) sideOf(b).takeIf { it != Side.EITHER || switch } else null
                 for (t in (0 until trays.length()).mapNotNull { trays.optJSONObject(it) }.sortedBy { it.optInt("id") }) {
                     val slot = t.optInt("id")
                     // a box for one spool, a heated one, counts from 128 on
                     val single = id >= 128
                     val loaded = single || exists == null || exists shr (id * 4 + slot) and 1L == 1L
-                    out.add(Feed(if (single) id else id * 4 + slot, if (single) "HT-${'A' + (id - 128)}" else "${'A' + id}${slot + 1}", if (loaded) t.text("tray_type") else "", if (loaded) tint(t.text("tray_color")) else null))
+                    out.add(Feed(if (single) id else id * 4 + slot, if (single) "HT-${'A' + (id - 128)}" else "${'A' + id}${slot + 1}", if (loaded) t.text("tray_type") else "", if (loaded) tint(t.text("tray_color")) else null, side))
                 }
             }
             return out
@@ -345,7 +379,7 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
 
         internal fun feedsOf(s: JSONObject): List<Feed> {
             val beside = s.optJSONArray("vir_slot")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it) } }?.takeIf { it.isNotEmpty() } ?: listOfNotNull(s.optJSONObject("vt_tray"))
-            val holders = beside.map { t -> Feed(if (beside.size > 1) t.optInt("id", 254) else 254, if (beside.size < 2) "Spool holder" else if (t.optInt("id") == 254) "Left spool holder" else "Right spool holder", t.text("tray_type"), tint(t.text("tray_color"))) }
+            val holders = beside.map { t -> Feed(if (beside.size > 1) t.optInt("id", 254) else 254, if (beside.size < 2) "Spool holder" else if (t.optInt("id") == 254) "Left spool holder" else "Right spool holder", t.text("tray_type"), tint(t.text("tray_color")), if (beside.size < 2) null else if (t.optInt("id") == 254) Side.LEFT else Side.RIGHT) }
             return places(s).filter { it.material.isNotEmpty() } + holders.ifEmpty { listOf(Feed(254, "Spool holder", "", null)) }
         }
 
@@ -358,14 +392,15 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
         /**
          * The feed for each filament a plate needs, by its slot: of its material and the nearest colour, and not the one
          * another filament already has while there is a choice. The holder comes in where no box has it, and stands for
-         * anything when the printer has no box, as it often isn't told what is on it.
+         * anything when the printer has no box, as it often isn't told what is on it. With two nozzles only what feeds the
+         * nozzle the filament was sliced for comes into question.
          */
         fun match(needs: List<Need>, feeds: List<Feed>): Map<Int, Feed> {
             val out = HashMap<Int, Feed>()
             val boxed = feeds.any { !it.holder }
             for (n in needs) {
-                val fit = feeds.filter { it.material.equals(n.material, true) }
-                val pick = fit.minByOrNull { apart(it.color, n.color) + (if (it in out.values) 1_000_000 else 0) + (if (it.holder) 500_000 else 0) } ?: feeds.firstOrNull { it.holder && !boxed && it.material.isEmpty() }
+                val fit = feeds.filter { it.reaches(n.nozzle) && it.material.equals(n.material, true) }
+                val pick = fit.minByOrNull { apart(it.color, n.color) + (if (it in out.values) 1_000_000 else 0) + (if (it.holder) 500_000 else 0) } ?: feeds.firstOrNull { it.holder && !boxed && it.material.isEmpty() && it.reaches(n.nozzle) }
                 if (pick != null) out[n.slot] = pick
             }
             return out
@@ -391,10 +426,14 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
         }
 
         /** The filaments in a package's own list (`slice_info.config`), those of its first plate. */
-        internal fun needsIn(said: String): List<Need> = Regex("<filament ([^>]*)>").findAll(said.substringBefore("</plate>")).mapNotNull { m ->
-            fun of(key: String) = Regex("\\b$key=\"([^\"]*)\"").find(m.groupValues[1])?.groupValues?.get(1).orEmpty()
-            of("id").toIntOrNull()?.let { Need(it - 1, of("type"), tint(of("color"))) }
-        }.toList()
+        internal fun needsIn(said: String): List<Need> {
+            val plate = said.substringBefore("</plate>")
+            val nozzles = Regex("key=\"filament_maps\" value=\"([^\"]*)\"").find(plate)?.groupValues?.get(1).orEmpty().split(' ', ',').mapNotNull { it.toIntOrNull() }
+            return Regex("<filament ([^>]*)>").findAll(plate).mapNotNull { m ->
+                fun of(key: String) = Regex("\\b$key=\"([^\"]*)\"").find(m.groupValues[1])?.groupValues?.get(1).orEmpty()
+                of("id").toIntOrNull()?.let { Need(it - 1, of("type"), tint(of("color")), nozzles.getOrNull(it - 1)?.takeIf { n -> n == Side.LEFT || n == Side.RIGHT }) }
+            }.toList()
+        }
 
         // ---------------- the package ----------------
         /** Where the engine leaves what it knows of a sliced plate for such a printer, beside its G-code. */

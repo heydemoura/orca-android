@@ -96,8 +96,8 @@ private fun ColumnScope.CalibList(s: AppState) {
 }
 
 /** What the test prints and what it is for. */
-private fun intro(t: CalibTest) = when (t) {
-    CalibTest.Temp -> "A tower of blocks, each printed 5 °C colder than the one below and marked with its temperature. Too hot shows as strings and sagging overhangs, too cold as rough layers that break apart."
+private fun intro(t: CalibTest, belt: Boolean) = when (t) {
+    CalibTest.Temp -> if (belt) "A row of blocks along the belt, each printed 5 °C colder than the one before and marked with its temperature. Too hot shows as strings and sagging overhangs, too cold as rough layers that break apart." else "A tower of blocks, each printed 5 °C colder than the one below and marked with its temperature. Too hot shows as strings and sagging overhangs, too cold as rough layers that break apart."
     CalibTest.Flow -> "A set of small tiles, each printed with a slightly different amount of plastic and marked with its number. The right amount leaves a top that is closed and smooth to the touch."
     CalibTest.Pa -> "Pressure advance makes up for plastic that keeps coming when the nozzle slows down and lags when it speeds up. The right value gives sharp corners and lines of even width."
     CalibTest.Retraction -> "Two posts the nozzle travels between on every layer. The pull-back before each travel grows by one step with every millimetre of height, until no strings are left between the posts."
@@ -179,12 +179,12 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
     val formKey = if (test == CalibTest.Temp) "${test.id}:${f.type}" else if (motion) motionForm(s, test) else test.id
     val rec = s.calibRecords[test.id]
     val v = (s.calibForms[formKey] ?: rec?.values?.takeIf { (test != CalibTest.Temp || rec.material == f.type) && (!motion || rec.printer == s.printerPreset) })
-        ?.takeIf { Calib.suits(test, it, f.motion) } ?: Calib.defaults(test, f)
+        ?.takeIf { Calib.suits(test, it, f) } ?: Calib.defaults(test, f)
     // goes up when the values change by something other than typing, so the fields show them
     var retyped by remember { mutableIntStateOf(0) }
     fun set(next: CalibValues, fields: Boolean = false) { s.calibForms[formKey] = next; if (fields) retyped++ }
     val fieldsKey = Triple(formKey, retyped, slot)
-    val methods = Calib.methods(test)
+    val methods = Calib.methods(test, f.belt)
 
     val unsuited = Calib.unsuited(test, f)
     val wrong = Calib.problem(test, v, f)
@@ -196,7 +196,7 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
     val canSlice = wrong == null && !tooTall && unsuited == null && s.coreReady
 
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
-        Text(intro(test), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(intro(test, f.belt), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         inUse(test, f)?.let { Text(it, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
         if (unsuited != null) Text(unsuited, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
 
@@ -207,8 +207,9 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
 
         if (methods.isNotEmpty()) {
             SectionLabel(if (test == CalibTest.Flow) "Which print" else "Which test")
-            Choices(methods.map { it.id to it.label }, v.method) { set(Calib.withMethod(test, v, it), fields = true) }
-            if (test == CalibTest.Pa) Text(methods.firstOrNull { it.id == v.method }?.about.orEmpty(), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (methods.size > 1) Choices(methods.map { it.id to it.label }, v.method) { set(Calib.withMethod(test, v, it), fields = true) }
+            if (test == CalibTest.Pa) Text(methods.firstOrNull { it.id == v.method }?.about.orEmpty().let { if (f.belt) "A hollow tower whose value rises with every millimetre. Orca doesn't draw its other two tests, lines and patterns, on a belt yet." else it },
+                Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
         val towers = Calib.towers(test)
@@ -261,7 +262,7 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
             TextButton(onClick = { set(orcas, fields = true) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Back to Orca's values") }
 
         // sized for the nozzle or as drawn: only a question where the two differ
-        if ((test == CalibTest.Temp || test == CalibTest.Vfa) && kotlin.math.abs(f.nozzle - 0.4) > 0.005)
+        if ((test == CalibTest.Temp && !f.belt || test == CalibTest.Vfa) && kotlin.math.abs(f.nozzle - 0.4) > 0.005)
             AppSwitchRow("Size it for the nozzle", "The tower and its layers are scaled to the ${Calib.num(f.nozzle, 2)} mm nozzle. Off prints it as drawn, for a 0.4 mm one.", v.resize) { set(v.copy(resize = it)) }
         if (test == CalibTest.Flow)
             AppSwitchRow("Straight lines on top", "Off draws the tiles' tops as a spiral, which is what Orca reads the test by. On draws them the way most prints have theirs.", v.monotonic) { set(v.copy(monotonic = it)) }

@@ -221,7 +221,9 @@ json bed_of(const DynamicPrintConfig& cfg)
         for (const Vec2d& pt : area->values) bb.merge(pt);
     double h = cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.;
     if (!bb.defined) bb = BoundingBoxf(Vec2d(0, 0), Vec2d(220, 220));
-    return json{{"w", bb.size().x()}, {"d", bb.size().y()}, {"h", h}, {"x0", bb.min.x()}, {"y0", bb.min.y()}};
+    return json{{"w", bb.size().x()}, {"d", bb.size().y()}, {"h", h}, {"x0", bb.min.x()}, {"y0", bb.min.y()},
+                // a belt that carries the print away takes one longer than itself (PartPlate::belt_open_y)
+                {"endless", cfg.has("belt_printer") && cfg.opt_bool("belt_printer") && cfg.has("belt_printer_infinite_y") && cfg.opt_bool("belt_printer_infinite_y")}};
 }
 
 PresetCollection& collection(const std::string& type)
@@ -3080,6 +3082,7 @@ struct Calibration {
     // a batch with more patterns than the plate takes: `per_plate` to a print, of which this is number `part` from 0
     size_t part = 0, parts = 1, per_plate = 0;
     std::vector<std::string> notes;   // what the user should know about the test as it was made
+    double tall = 0.;   // how tall it is standing upright, where it isn't printed so
 };
 
 // A setting the way a request's overrides are written. Takes the option over.
@@ -3167,7 +3170,8 @@ void check_fits(const DynamicPrintConfig& cfg, const Vec3d& size)
 {
     const BoundingBoxf bed = plate_of(cfg);
     const double height = cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.;
-    if (size.x() <= bed.size().x() + EPSILON && size.y() <= bed.size().y() + EPSILON && size.z() <= height + EPSILON) return;
+    const bool endless = cfg.has("belt_printer") && cfg.opt_bool("belt_printer") && cfg.has("belt_printer_infinite_y") && cfg.opt_bool("belt_printer_infinite_y");
+    if (size.x() <= bed.size().x() + EPSILON && (endless || size.y() <= bed.size().y() + EPSILON) && size.z() <= height + EPSILON) return;
     char text[200];
     snprintf(text, sizeof text, "This test is %.0f × %.0f × %.0f mm, and the printer's plate takes %.0f × %.0f × %.0f mm. A shorter range makes a smaller test.",
              size.x(), size.y(), size.z(), bed.size().x(), bed.size().y(), height);
@@ -3219,6 +3223,88 @@ std::vector<Vec2d> grid_on_plate(const DynamicPrintConfig& cfg, double w, double
     return {};
 }
 
+// ORCA-Belt, belt_calib_rotation_params(): the turn that stands a model upright in the tilted layers of a belt
+// printer. False for every other printer, and for a belt whose layers aren't tilted.
+bool belt_turn(const DynamicPrintConfig& cfg, double& angle, Vec3d& axis)
+{
+    if (!cfg.has("belt_printer") || !cfg.opt_bool("belt_printer")) return false;
+    const auto* about = cfg.option<ConfigOptionEnum<BeltRotationAxis>>("belt_slice_rotation");
+    const auto* tilt = cfg.option<ConfigOptionFloat>("belt_slice_rotation_angle");
+    if (!about || !tilt) return false;
+    if (about->value == BeltRotationAxis::X) axis = Vec3d::UnitX();
+    else if (about->value == BeltRotationAxis::Y) axis = Vec3d::UnitY();
+    else return false;
+    angle = -Geometry::deg2rad(tilt->value);
+    return std::abs(angle) > EPSILON;
+}
+
+// Where the first piece of a test begins on a belt, its wedge included: a little after the start, as the desktop's
+// row of temperature blocks, and past the line the printer purges there. A test in the middle of a long belt would have the printer run half of it empty first.
+constexpr double BELT_START = 25.;
+
+// ORCA-Belt, Plater::_calib_apply_belt_mode(). The tests are read by height, and their models are drawn for level
+// layers. Turned back by the belt's tilt a model stands upright in the slicer, so that every band of it keeps its
+// meaning; on the belt it leans, and a wedge of support fills what is open under its base.
+void lean_on_belt(Model& model, const DynamicPrintConfig& cfg)
+{
+    double angle = 0.;
+    Vec3d axis = Vec3d::UnitX();
+    if (!belt_turn(cfg, angle, axis)) return;
+    const Matrix3d turn = Eigen::AngleAxisd(angle, axis).toRotationMatrix();
+    const double wedge = std::abs(std::tan(angle));
+    double ahead = 0.; // how far the longest wedge reaches ahead of its model
+    std::vector<ModelObject*> sorted;
+    for (ModelObject* mo : model.objects) {
+        // Tree supports in the one style that reaches down to the belt, and only under the base: what a test has of
+        // overhangs is there to be printed without. The desktop leaves it at manual supports, which in this version of
+        // Orca put nothing there: they look for a base in the lowest layer, and on a belt that one is empty.
+        const BoundingBoxf3 upright = mo->raw_mesh_bounding_box();
+        const Vec3d footprint = upright.size();
+        TriangleMesh base = make_cube(footprint.x(), footprint.y(), std::min(1., footprint.z()));
+        base.translate(upright.min.cast<float>());
+        if (axis.x() > 0.) ahead = std::max(ahead, footprint.y() * std::abs(std::sin(angle)) * wedge);
+        mo->add_volume(std::move(base), ModelVolumeType::SUPPORT_ENFORCER)->name = "base";
+        // the engine refuses a brim around a spiral on a belt, and the wedge is what holds the model there
+        if (cfg.opt_bool("spiral_mode")) mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btNoBrim));
+        mo->config.set_key_value("enable_support", new ConfigOptionBool(true));
+        mo->config.set_key_value("support_type", new ConfigOptionEnum<SupportType>(stTree));
+        mo->config.set_key_value("support_style", new ConfigOptionEnum<SupportMaterialStyle>(smsTreeHybrid));
+        mo->config.set_key_value("support_on_build_plate_only", new ConfigOptionBool(false));
+        mo->config.set_key_value("support_base_pattern", new ConfigOptionEnum<SupportMaterialPattern>(smpRectilinear));
+        mo->instances.front()->rotate(turn);
+        mo->invalidate_bounding_box();
+        mo->ensure_on_bed();
+        sorted.push_back(mo);
+    }
+    // A wedge reaches ahead of its model by about the model's own length: the rows of a test move apart for it.
+    std::sort(sorted.begin(), sorted.end(), [](const ModelObject* a, const ModelObject* b) { return a->instances.front()->get_offset(Y) < b->instances.front()->get_offset(Y); });
+    std::vector<std::vector<ModelObject*>> rows;
+    double row_y = 0.;
+    for (ModelObject* mo : sorted) {
+        const double y = mo->instances.front()->get_offset(Y);
+        if (rows.empty() || y - row_y > 1.) rows.emplace_back();
+        rows.back().push_back(mo);
+        row_y = y;
+    }
+    double cursor = BELT_START + ahead;
+    BoundingBoxf3 all;
+    for (const std::vector<ModelObject*>& row : rows) {
+        double from = std::numeric_limits<double>::max(), to = std::numeric_limits<double>::lowest();
+        for (ModelObject* mo : row) {
+            const BoundingBoxf3 bb = mo->instance_bounding_box(0);
+            from = std::min(from, bb.min.y()); to = std::max(to, bb.max.y());
+        }
+        for (ModelObject* mo : row) {
+            ModelInstance* one = mo->instances.front();
+            one->set_offset(Y, one->get_offset(Y) + cursor - from);
+            mo->invalidate_bounding_box();
+            all.merge(mo->instance_bounding_box(0));
+        }
+        cursor += (to - from) * (1. + wedge) + 5.;
+    }
+    check_fits(cfg, all.size());
+}
+
 // Reads a test out of `req["calib"]` and writes the settings it needs into the request's overrides.
 // {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa | shaper_freq |
 //  shaper_damp | cornering, slot (from 1), start, end, step, resize? (temp, vfa: sized for the nozzle),
@@ -3233,8 +3319,12 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
     // the settings as the user has them: what the tests work their own out from
     const Setup base = build_config(req);
     const DynamicPrintConfig& cfg = base.config;
-    if (cfg.has("belt_printer") && cfg.opt_bool("belt_printer"))
-        throw Slic3r::RuntimeError("The calibration tests aren't adapted to belt printers in this app yet.");
+    double belt_angle = 0.;
+    Vec3d belt_axis = Vec3d::UnitX();
+    const bool leans = belt_turn(cfg, belt_angle, belt_axis);
+    // Plater::calib_pa keeps these two from belts until they are proven there
+    if (leans && (test == "pa_line" || test == "pa_pattern"))
+        throw Slic3r::RuntimeError("On a belt printer pressure advance is found with the tower: Orca doesn't draw its lines and patterns on a belt yet.");
 
     auto calib = std::make_unique<Calibration>();
     Calibration* self = calib.get();
@@ -3301,8 +3391,38 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
         filament("nozzle_temperature_initial_layer", new ConfigOptionInt((int)start));
         filament("nozzle_temperature", new ConfigOptionInt((int)start));
         print("enable_wrapping_detection", new ConfigOptionBool(false));
-        if (resize) print("initial_layer_print_height", new ConfigOptionFloat(nozzle / 2));
-        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+        if (resize || leans) print("initial_layer_print_height", new ConfigOptionFloat(nozzle / 2));
+        if (leans) calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            // Plater::_calib_temp_belt_sectioned: a tall tower makes no sense on a belt. Every temperature gets a block of
+            // its own, far enough apart for each to be finished before the next begins. Orca reads a block's
+            // temperature from its name.
+            const double block = 10., k = nozzle / 0.4, cot = 1. / std::max(0.1, std::tan(std::abs(belt_angle)));
+            double cursor = BELT_START;
+            BoundingBoxf3 all;
+            for (long temp = lround(start); temp >= lround(end); temp -= 5) {
+                ModelObject* mo = add_calib_models(model, "temperature_tower/temperature_tower.drc", true).front();
+                const double from = double(lround((500 - temp) / 5.)) * block;
+                keep_part(*mo, from + block - EPSILON, true);
+                if (from > 0.) keep_part(*mo, from + EPSILON, false);
+                if (std::abs(k - 1.) > EPSILON) mo->scale(k, k, k);
+                mo->name = "temp_" + std::to_string(temp);
+                mo->config.set_key_value("extruder", new ConfigOptionInt(slot));
+                mo->config.set_key_value("layer_height", new ConfigOptionFloat(nozzle / 2));
+                mo->config.set_key_value("alternate_extra_wall", new ConfigOptionBool(false));
+                mo->config.set_key_value("seam_slope_type", new ConfigOptionEnum<SeamScarfType>(SeamScarfType::None));
+                mo->config.set_key_value("overhang_reverse", new ConfigOptionBool(false));
+                mo->config.set_key_value("precise_z_height", new ConfigOptionBool(false));
+                place_calib(*mo, middle);
+                const Vec3d size = mo->instance_bounding_box(0).size();
+                ModelInstance* one = mo->instances.front();
+                one->set_offset(Y, one->get_offset(Y) + cursor - mo->instance_bounding_box(0).min.y());
+                mo->invalidate_bounding_box();
+                all.merge(mo->instance_bounding_box(0));
+                cursor += size.y() + size.z() * cot + 5.;
+            }
+            check_fits(now, all.size());
+        };
+        else calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
             ModelObject* mo = add_calib_models(model, "temperature_tower/temperature_tower.drc", true).front();
             mo->name = "temperature_tower";   // printers list a print's objects by name
             // the model is a block of 10 mm for every 5 °C from 500 °C down: what is hotter than the
@@ -3765,10 +3885,13 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             print("outer_wall_acceleration", new ConfigOptionFloat(hardest));
         }
         const char* file = p.test_model == 0 ? "input_shaping/ringing_tower.drc" : p.test_model == 1 ? "input_shaping/fast_tower_test.drc" : "cornering/SCV-V2.drc";
+        const bool turned = p.test_model == 0;
         const char* name = cornering ? "cornering_test" : damping ? "input_shaping_damping" : "input_shaping_frequency";
         calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
             ModelObject* mo = add_calib_models(model, file, true).front();
             mo->name = name;
+            // its sloped side towards the belt, which leaves less to hold up
+            if (leans && turned) mo->rotate(M_PI, Vec3d::UnitZ());
             mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterOnly));
             mo->config.set_key_value("brim_width", new ConfigOptionFloat(3.));
             mo->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
@@ -3776,6 +3899,17 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
         };
     } else
         throw Slic3r::RuntimeError("This app doesn't know the calibration test \"" + test + "\"");
+    if (leans) {
+        // a skirt would be drawn in the first tilted layer, most of which is above the belt
+        print("skirt_loops", new ConfigOptionInt(0));
+        // the blocks of the temperature test lie on the belt as they are
+        if (test != "temp")
+            calib->build = [self, level = std::move(calib->build)](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig* one) {
+                level(model, now, one);
+                for (const ModelObject* mo : model.objects) self->tall = std::max(self->tall, mo->instance_bounding_box(0).max.z());
+                lean_on_belt(model, now);
+            };
+    }
     return calib;
 }
 
@@ -3969,6 +4103,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
         if (calib) {
             calib->build(model, config, one ? &one->config : nullptr);
             for (const ModelObject* mo : model.objects) calib_height = std::max(calib_height, mo->instance_bounding_box(0).max.z());
+            if (calib->tall > 0.) calib_height = calib->tall;
         } else {
             FileCache files;
             for (auto& o : req["objects"]) add_plate_object(model, o, n, files, config.opt_float("layer_height"));
