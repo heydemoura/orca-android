@@ -547,12 +547,19 @@ std::vector<std::string> split_lines(const std::string& s)
 
 // What a project file says about its plates: their names in order, and for each of the file's
 // objects the plate it stands on (-1 when the file doesn't say). Empty for a file without plates.
+// `own` is what each plate prints with in place of the project's settings, and `locked` whether its
+// layout is to be left alone.
 struct FilePlates {
     std::vector<std::string> names;
+    std::vector<json>        own;
+    std::vector<bool>        locked;
     std::vector<int>         of;
 };
 
 // Files already read during one request: a plate often holds several objects out of one file.
+// The settings a plate can have of its own, as the desktop's plate settings have them and the app offers.
+const char* const PLATE_KEYS[] = {"curr_bed_type", "print_sequence", "spiral_mode"};
+
 struct FileCache {
     std::map<std::string, std::unique_ptr<Model>> models;
     std::map<std::string, FilePlates>             plates;
@@ -572,6 +579,11 @@ const Model& read_file(const std::string& path, FileCache& cache)
         std::map<size_t, int> plate_of_id;
         for (size_t k = 0; k < plates.size(); ++k) {
             info.names.push_back(plates[k]->plate_name);
+            json own = json::object();
+            for (const char* key : PLATE_KEYS)
+                if (plates[k]->config.has(key)) own[key] = plates[k]->config.opt_serialize(key);
+            info.own.push_back(own);
+            info.locked.push_back(plates[k]->locked);
             for (const auto& entry : plates[k]->obj_inst_map)
                 if (entry.second.second > 0) plate_of_id.emplace((size_t)entry.second.second, (int)k);
         }
@@ -3837,8 +3849,9 @@ void note_slot_edits(DynamicPrintConfig& project, const json& req, size_t n)
 // have of their own, each plate with its name and picture, and every setting in use with the edits
 // made on the presets. The desktop opens it as a project; any other slicer reads the models out of it.
 // Request: the settings of a slice request plus {output, title?} and either `objects` (and `tower`),
-// one plate, or plates:[{name?, objects:[…], tower?:{x,y}}], which the desktop finds laid out in its
-// grid. Answer: {ok, path, objects, plates}.
+// one plate, or plates:[{name?, objects:[…], tower?:{x,y}, config?:{}, locked?}], which the desktop
+// finds laid out in its grid; `config` is what a plate prints with in place of the project's settings
+// (PLATE_KEYS). Answer: {ok, path, objects, plates}.
 FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
 {
     json result;
@@ -3924,6 +3937,13 @@ FN(saveProject)(JNIEnv* env, jobject, jstring jreq)
         for (int k = 0; k < count; ++k) {
             data[k].plate_index = k;
             data[k].plate_name = plates[k].value("name", std::string());
+            data[k].locked = plates[k].value("locked", false);
+            if (plates[k].contains("config") && plates[k]["config"].is_object())
+                for (const char* key : PLATE_KEYS)
+                    if (plates[k]["config"].contains(key) && plates[k]["config"][key].is_string()) {
+                        ConfigSubstitutionContext ctx(ForwardCompatibilitySubstitutionRule::EnableSilent);
+                        data[k].config.set_deserialize(key, plates[k]["config"][key].get<std::string>(), ctx);
+                    }
             for (size_t i = span[k].first; i < span[k].second && i < model.objects.size(); ++i) data[k].objects_and_instances.emplace_back(int(i), 0);
             if (span[k].second > span[k].first)
                 pictures[k] = draw_picture(picture_meshes(model, colours, span[k].first, span[k].second), 512, 512);   // the desktop's size
@@ -5229,7 +5249,8 @@ FN(ownKeys)(JNIEnv* env, jobject)
 // (see describe_object), with facts = {objects: how many the first file holds, colours:["#RRGGBB"…]:
 // the filament colours the project was saved with, profiles: how many of its models have a
 // layer-height profile made by hand, plates:[name…]: the plates of a project
-// that has several}. Null when nothing could be read.
+// that has several, plateOwn:[{config:{}, locked}…]: what each plate of the file has of its own (see
+// PLATE_KEYS), also when there is only the one}. Null when nothing could be read.
 extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_loadModels(JNIEnv* env, jobject, jstring jpaths, jint pick)
 {
     try {
@@ -5253,7 +5274,9 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_app_orcamobile_core_OrcaCore_load
         json plates = json::array();
         const FilePlates& of_file = file_plates(shapes.front(), files);
         if (of_file.names.size() > 1) for (const std::string& name : of_file.names) plates.push_back(name);
-        env->SetObjectArrayElement(res, 0, out(env, json{{"objects", count}, {"colours", colours}, {"profiles", hand_made_profiles(first)}, {"plates", plates}}));
+        json own = json::array();
+        for (size_t k = 0; k < of_file.own.size(); ++k) own.push_back({{"config", of_file.own[k]}, {"locked", bool(of_file.locked[k])}});
+        env->SetObjectArrayElement(res, 0, out(env, json{{"objects", count}, {"colours", colours}, {"profiles", hand_made_profiles(first)}, {"plates", plates}, {"plateOwn", own}}));
         jsize at = 1;
         for (int k : picks) {
             Model model;

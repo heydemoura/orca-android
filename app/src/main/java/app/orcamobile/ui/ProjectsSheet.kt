@@ -104,7 +104,7 @@ fun ProjectsSheet(s: AppState) {
                     supportingContent = { Text("An empty plate. The printer, the filaments and the settings stay as they are.") },
                     leadingContent = { Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary) },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    modifier = Modifier.clickable(enabled = open != null || s.modelsTotal > 0 || s.plates.size > 1) { leaveFor(null) },
+                    modifier = Modifier.clickable(enabled = open != null || s.modelsTotal > 0 || s.platesShown) { leaveFor(null) },
                 )
             }
             if (others.isNotEmpty()) item { ListHeader(if (open == null) "Saved on this phone" else "Your other projects") }

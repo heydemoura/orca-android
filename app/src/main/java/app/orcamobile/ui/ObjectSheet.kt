@@ -174,7 +174,7 @@ private fun MoveTool(s: AppState, o: PlacedObject) {
         }
         AssistChip(onClick = { s.moveToPlate(o.id, -1) }, label = { Text("New plate") }, leadingIcon = { Icon(Icons.Filled.Add, null, Modifier.size(18.dp)) })
     }
-    Hint(if (s.plates.size > 1) "Tap a plate to move this model there. Each plate is sliced and printed on its own."
+    Hint(if (s.plates.size > 1) "Tap a plate to move this model there, or drag it on the plate and let go over another plate's tab."
          else "A project can have several plates, each sliced and printed on its own. New plate moves this model to one.")
 }
 

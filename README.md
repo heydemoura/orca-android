@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.26.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.27.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -190,16 +190,21 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 * **Several plates** (More → Add a plate; `ui/Plates.kt`, "several plates" in `AppState.kt`): a project can have
   up to 36 plates, as on the desktop. One is on screen at a time. Once there are two, a strip above the bottom
   bar shows them all with how many models each holds: a tap shows another plate, the last pill adds one, and a
-  tap on the plate in view renames it, duplicates it or removes it (asked first when it has models). A model is
-  moved to another plate, or to a new one, from its Move tool, and gets a free spot there. Each plate is sliced,
-  previewed and sent on its own, with the project's printer, filaments and process and its own place for the
-  prime tower; the G-code's name says which plate it is, and a result stays valid while another plate is looked
+  tap on the plate in view opens its menu: settings, rename, duplicate, lock, move before or after its neighbour,
+  remove (asked first when it has models). More → Plates shows them all with their pictures; there a plate is
+  held and dragged to change the order, which keeps what was sliced. A model is held and dragged onto another
+  plate's tab, or onto the last one for a new plate, or moved from its Move tool, and gets a free spot there. A
+  plate can have its own build plate type, print order (layer by layer or one by one) and spiral vase in place of
+  the project's, and be locked, so that nothing on it is dragged or arranged; its tab shows both. On a plate
+  printed one by one, models are placed and arranged as far apart as the printer's head needs. Each plate is
+  sliced, previewed and sent on its own, with the project's printer, filaments and process and its own place for
+  the prime tower; the G-code's name says which plate it is, and a result stays valid while another plate is looked
   at and nothing is changed. Only the plate on screen has its models in memory: the others are kept as the text
   they are saved as and read by the engine again when shown, so a project of many plates costs no more than its
   biggest one. A 3MF with several plates comes in plate by plate: the models of its first plate join the plate
-  on screen, and every further plate becomes a plate here, with its name and laid out as in the file. The 3MF
-  the app writes holds every plate where the desktop expects it (side by side in its grid), with its name, its
-  picture and its tower's place. Removing a filament or changing the bed size reaches the models on every plate.
+  on screen, and every further plate becomes a plate here, with its name, settings and lock, laid out as in the
+  file. The 3MF the app writes holds every plate where the desktop expects it (side by side in its grid), with
+  its name, settings, lock, picture and its tower's place. Removing a filament or changing the bed size reaches the models on every plate.
 * **Slicing**: Orca's engine, in a background thread with progress; the output is the same G-code the desktop
   app writes (start/end macros, object exclusion, time and filament estimates). What Orca's checks refuse, and
   what stops a slice half way (a model with nothing in its first layer), is shown as it is said by Orca, naming
@@ -362,10 +367,10 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   or back up projects itself, so a project leaves the phone as a 3MF file. That file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
-* Several plates: the plates side by side on
-  screen and dragging a model from one to the next, changing their order, and what the desktop sets per plate
-  (plate type, print sequence, a locked plate). Plates from a file are always added after the ones there. A
-  model moved to a plate with no room left stands in its middle until that plate is shown, also in an export.
+* Several plates: more than one plate in the 3D view at a time, as the desktop's grid has them, and the rest of
+  what the desktop sets per plate (the order the filaments are used in, on the first layer and after it, and which
+  nozzle prints which filament). Plates from a file are always added after the ones there. A model moved to a
+  plate with no room left stands in its middle until that plate is shown, also in an export.
 * Presets: a list of all of the user's presets whatever the printer (a filament or process only shows with a
   printer it suits, as on the desktop, so one made for another printer can't be looked at or deleted until that
   printer is chosen), renaming, the bed model and texture that come in a printer bundle, and the desktop's
@@ -535,6 +540,14 @@ on one plate, and every layer in the G-code compared with its drawing: at most 0
 drawn with a finger, and for one that came in a 3MF in the desktop's format. A project saved as a 3MF and opened again brought every
 drawing back, and a dome with adaptive layers sliced to the same layers from that file. Nothing was printed with
 it yet.
+What a plate has of its own was checked against the desktop (0.27.0): a project of three plates, one plain, one a spiral
+vase on another build plate, one locked and printed one by one, written by the app as a 3MF and sliced by the desktop's
+command line. The desktop used each plate's settings, and its G-code has the same weight, the same layers and the same
+length of filament for every line type as the app's. Opened in the app again, the file brought settings, names and lock
+back. Also on the VM: plates dragged into another order with their G-code kept and renamed, in a list longer than the
+screen too; a model dragged onto another plate's tab, onto the one that adds a plate and back onto its own; a locked
+plate that lets nothing be dragged or arranged; and a plate printed one by one that Orca refused as too tight and took
+once arranged. Not tried: a second finger put down in the middle of such a drag. None was printed.
 Several plates were checked on the VM: plates added, renamed, duplicated and removed, a model moved to another
 plate and to a new one, one that had no spot given placed when its plate was
 shown, the app stopped and started in between, a filament removed while a model on another plate named it (in

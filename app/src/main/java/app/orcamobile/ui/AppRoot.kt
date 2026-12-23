@@ -196,7 +196,7 @@ fun PlateScreen(s: AppState) {
         ) {
             val sel = s.objects.firstOrNull { it.id == s.selectedId }
             val tower = if (sel == null && s.towerSelected) s.tower else null
-            AnimatedVisibility(sel != null, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
+            AnimatedVisibility(sel != null && !s.carrying, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
                 if (sel != null) ObjectToolbar(s, sel)
             }
             AnimatedVisibility(tower != null, enter = fadeIn() + slideInVertically { it / 2 }, exit = fadeOut() + slideOutVertically { it / 2 }) {
@@ -205,7 +205,7 @@ fun PlateScreen(s: AppState) {
             // not while the plate is still coming back: at start-up, and when another plate or project takes the screen
             if (s.objects.isEmpty() && s.coreReady && s.plateReady) EmptyHint { picker.launch(arrayOf("*/*")) }
             // the plates of the project, once it has several; a selected model's tools take their place while it is selected
-            if (s.plates.size > 1 && sel == null && tower == null) PlateStrip(s)
+            if (s.platesShown && (sel == null && tower == null || s.carrying)) PlateStrip(s)
             BottomActions(
                 count = s.objects.size,
                 onAdd = { picker.launch(arrayOf("*/*")) },
@@ -259,6 +259,7 @@ fun TopBar(s: AppState) {
                     onClick = { menu = false; if (s.objects.size > 1) confirmClear = true else s.clearPlate() })
                 if (s.plates.size > 1) DropdownMenuItem(text = { Text("Slice all plates") }, leadingIcon = { Icon(Icons.Outlined.DynamicFeed, null) },
                     enabled = s.coreReady && s.printerPreset.isNotEmpty() && s.modelsTotal > 0, onClick = { menu = false; s.sliceAll() })
+                DropdownMenuItem(text = { Text("Plates") }, leadingIcon = { Icon(Icons.Outlined.Dashboard, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.sheet = Sheet.Plates })
                 DropdownMenuItem(text = { Text("Add a plate") }, leadingIcon = { Icon(Icons.Outlined.LibraryAdd, null) }, enabled = s.coreReady, onClick = { menu = false; s.addPlate() })
                 DropdownMenuItem(text = { Text("Calibration") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.printerPreset.isNotEmpty(),
                     onClick = { menu = false; s.openCalibration() })

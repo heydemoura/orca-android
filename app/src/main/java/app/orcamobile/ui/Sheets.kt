@@ -71,6 +71,7 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
                 Sheet.Projects -> ProjectsSheet(s)
                 Sheet.About -> AboutSheet(s)
                 Sheet.Sliced -> SlicedSheet(s)
+                Sheet.Plates -> PlatesSheet(s)
                 Sheet.Shape, Sheet.None -> {}
             }
             // what the app has to say while a sheet is open is said on the sheet: the screen's own place for it is behind it
@@ -389,15 +390,18 @@ fun BedSizeEditor(s: AppState) {
     }
 }
 
+/** The kinds of build plate Orca knows, each with its name. */
+internal suspend fun bedChoices(s: AppState): List<Pair<String, String>> {
+    val d = s.optionDefs(listOf("curr_bed_type")).optJSONObject("curr_bed_type")
+    val v = d?.optJSONArray("enum_values").strings(); val l = d?.optJSONArray("enum_labels").strings()
+    return v.mapIndexed { i, x -> x to (l.getOrNull(i)?.ifEmpty { null } ?: x) }.filter { it.first != "Default Plate" }
+}
+
 /** Orca stores a bed temperature per plate type; this picks the plate that's on the printer. */
 @Composable
 fun PlatePicker(s: AppState) {
     var choices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    LaunchedEffect(Unit) {
-        val d = s.optionDefs(listOf("curr_bed_type")).optJSONObject("curr_bed_type")
-        val v = d?.optJSONArray("enum_values").strings(); val l = d?.optJSONArray("enum_labels").strings()
-        choices = v.mapIndexed { i, x -> x to (l.getOrNull(i)?.ifEmpty { null } ?: x) }.filter { it.first != "Default Plate" }
-    }
+    LaunchedEffect(Unit) { choices = bedChoices(s) }
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text("Build plate", style = MaterialTheme.typography.bodyMedium)

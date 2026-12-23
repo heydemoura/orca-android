@@ -81,6 +81,9 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             SceneView(ctx, renderer).apply {
                 // what the finger is moving since the last long-press: the prime tower, or the selected model
                 var draggingTower = false
+                // where the model being dragged stood, and whether the finger has been away from the tabs of the plates since
+                var heldFrom: FloatArray? = null
+                var tabsLeft = false
                 fun choose(hit: Hit?) {
                     s.selectedId = (hit as? Hit.Model)?.id
                     s.towerSelected = hit == Hit.Tower
@@ -157,14 +160,40 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                         val hit = pickScene(s, renderer, x, y)
                         if (hit != null) choose(hit)
                         draggingTower = hit == Hit.Tower
-                        hit != null
+                        if (hit != null && s.plateLocked) { s.toast = "${s.plateName(s.plateAt)} is locked: its models stay where they are"; false }
+                        else {
+                            // with several plates, the tabs of the others take the model when it is let go over one
+                            val o = (hit as? Hit.Model)?.let { h -> s.objects.firstOrNull { it.id == h.id } }
+                            if (o != null) { heldFrom = floatArrayOf(o.x, o.y); tabsLeft = false; s.dropAt = -1; s.carrying = s.platesShown }
+                            hit != null
+                        }
                     }
                 }
                 onDragObject = { dx, dy ->
                     if (draggingTower) s.moveTower(dx, dy)
                     else s.selectedId?.let { id -> s.update(id) { it.copy(x = it.x + dx, y = it.y + dy) } }
                 }
-                onDragEnd = { s.commitPlate() }
+                onDragAt = { x, y ->
+                    if (s.carrying) {
+                        val at = if (x.isNaN()) -1 else { val w = IntArray(2); getLocationInWindow(w); PlateTabs.at(x + w[0], y + w[1]) }
+                        // a model low on the screen starts out where the tabs come up: they count once the finger has been off them
+                        if (at < 0) tabsLeft = true
+                        val now = if (tabsLeft) at else -1
+                        if (now != s.dropAt) { s.dropAt = now; if (now >= 0 && now != s.plateAt) performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK) }
+                        s.dragX = if (x.isNaN()) -1f else x / width.coerceAtLeast(1)
+                    }
+                }
+                onDragEnd = {
+                    val at = s.dropAt; val id = s.selectedId; val from = heldFrom
+                    val held = s.carrying
+                    s.carrying = false; s.dropAt = -1; s.dragX = -1f
+                    if (held && at >= 0 && id != null && from != null) {
+                        // let go over a tab: it goes to that plate, and back to where it was when that is its own
+                        s.update(id) { it.copy(x = from[0], y = from[1]) }
+                        s.commitPlate()
+                        if (at != s.plateAt) s.moveToPlate(id, if (at >= s.plates.size) -1 else at)
+                    } else s.commitPlate()
+                }
             }
         },
         update = { v ->
