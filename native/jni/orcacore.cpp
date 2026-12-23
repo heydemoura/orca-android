@@ -1005,8 +1005,14 @@ std::vector<std::string> file_colours(const std::string& path)
 // `kind` says what it is to the model in the words of extra_kind: a "modifier" (with `config`, its
 // settings), a "negative" part, a support "blocker" or "enforcer", or one of the seam shapes. The forms "art" (see
 // artMesh) and "mesh" (brought in from a file) are the mesh in `file`, and the kind "part" is printed like a part of the model, with `config` as its settings.
-void add_made_shape(ModelObject& mo, const json& sh, size_t filaments)
+void add_made_shape(ModelObject& mo, const json& given, size_t filaments)
 {
+    json sh = given;
+    // text that follows the surface (see wrapArt): its bent mesh instead of the flat one
+    if (sh.is_object() && sh.contains("skin") && sh["skin"].is_object()) {
+        sh["m"] = sh["skin"]["m"]; sh["at"] = sh["skin"]["at"];
+        if (sh["skin"].contains("paths") && !sh["skin"]["paths"].empty()) sh["file"] = sh["skin"]["paths"][0];
+    }
     if (!sh.is_object() || !sh.value("use", true)) return;
     if (!sh.contains("m") || !sh["m"].is_array() || sh["m"].size() != 9 || !sh.contains("at") || !sh["at"].is_array() || sh["at"].size() != 3) return;
     Transform3d t = Transform3d::Identity();
@@ -5505,6 +5511,245 @@ FN(artMesh)(JNIEnv* env, jobject, jstring jreq)
         LOGE("artMesh: %s", e.what());
         boost::system::error_code ec;
         if (!path.empty()) fs::remove(path, ec);
+        return out(env, err(e.what()));
+    }
+}
+
+// The mesh with every edge longer than `most` (as `length` measures it) halved until none is: both sides of an edge decide
+// alike and share its middle, so it stays closed.
+indexed_triangle_set finer(indexed_triangle_set its, const std::function<double(const Vec3f&, const Vec3f&)>& length, double most, size_t limit)
+{
+    for (int pass = 0; pass < 14; ++pass) {
+        std::map<std::pair<int, int>, int> middles;
+        std::vector<Vec3i32> next;
+        next.reserve(its.indices.size() * 2);
+        auto middle = [&](int a, int b) {
+            if (!(length(its.vertices[a], its.vertices[b]) > most)) return -1;
+            const auto key = std::minmax(a, b);
+            auto [at, fresh] = middles.try_emplace({key.first, key.second}, int(its.vertices.size()));
+            if (fresh) its.vertices.push_back((its.vertices[key.first] + its.vertices[key.second]) * 0.5f);
+            return at->second;
+        };
+        for (const Vec3i32 t : its.indices) {
+            const int m[3] = {middle(t[0], t[1]), middle(t[1], t[2]), middle(t[2], t[0])};
+            const int cut = (m[0] >= 0) + (m[1] >= 0) + (m[2] >= 0);
+            if (cut == 0) next.push_back(t);
+            else if (cut == 3) {
+                next.emplace_back(t[0], m[0], m[2]); next.emplace_back(m[0], t[1], m[1]);
+                next.emplace_back(m[2], m[1], t[2]); next.emplace_back(m[0], m[1], m[2]);
+            } else for (int k = 0; k < 3; ++k) {
+                const int a = t[k], b = t[(k + 1) % 3], c = t[(k + 2) % 3], ab = m[k], bc = m[(k + 1) % 3], ca = m[(k + 2) % 3];
+                if (cut == 1 && ab >= 0) { next.emplace_back(a, ab, c); next.emplace_back(ab, b, c); break; }
+                if (cut == 2 && ca < 0) { next.emplace_back(ab, b, bc); next.emplace_back(a, ab, bc); next.emplace_back(a, bc, c); break; }
+            }
+        }
+        const bool same = middles.empty();
+        its.indices = std::move(next);
+        if (same || its.indices.size() > limit) break;
+    }
+    return its;
+}
+
+// Lays text or a drawing (see artMesh) along the surface of a model instead of flat on one face of it. It goes along the line
+// round the model at the height of its middle, as the letters of the desktop's text do, but bends each letter with the
+// surface, and up and down follows that too, so it is equally deep or raised all over.
+// Request: {path | paths[], object?, xf[9], file, m[9], at[3] (as in a made shape, the text lying flat), lift: how far its middle
+//  is out of the surface in mm, out:"<path>", show?:"<path>", top?}: `show` is written with nothing further out than `top` mm.
+// Answer: {m[9], at[3]}: what puts the mesh in `out`, one unit across, into the frame of the model, and `seat` {m, at}: the text
+// lying flat where the surface was met. {kind:"long", way} when the way round the model is shorter than the text.
+FN(wrapArt)(JNIEnv* env, jobject, jstring jreq)
+{
+    std::vector<std::string> written;
+    try {
+        json req = json::parse(jstr(env, jreq));
+        Model model;
+        FileCache files;
+        ModelObject* mo = load_merged(model, sources_of(req), req.value("object", -1), files);
+        const Matrix3d xf = read_xf(req);
+        Matrix3d m;
+        Vec3d at;
+        for (int i = 0; i < 9; ++i) m(i / 3, i % 3) = req.at("m").at(i).get<double>();
+        for (int i = 0; i < 3; ++i) at(i) = req.at("at").at(i).get<double>();
+        const double lift = req.value("lift", 0.);
+        TriangleMesh art;
+        if (!art.ReadSTLFile(req.at("file").get<std::string>().c_str()) || art.empty()) throw Slic3r::RuntimeError("Couldn't read the text");
+
+        // as it is printed: which way the text runs, up it, out of the face, and its size each way
+        const Matrix3d real = xf * m;
+        const Vec3d size = real.colwise().norm().transpose(), middle = xf * at;
+        if (!(size.minCoeff() > 1e-6)) throw Slic3r::RuntimeError("This text is flat");
+        const Vec3d X = real.col(0) / size.x(), Y = real.col(1) / size.y(), N = real.col(2) / size.z();
+        // The line it follows is cut across the text's own up; level text on a leaning face (a tapered cup) goes round level.
+        Vec3d A = Y;
+        if (std::abs(X.z()) < 0.02 && std::abs(N.z()) < 0.9) A = Vec3d(0., 0., Y.z() < 0. ? -1. : 1.);
+        const Vec3d B = (N - N.dot(A) * A).normalized();
+        const double along = N.dot(B), up = N.dot(A);
+        // the model in the axes the text sees: along it, out towards the reader, and up
+        Matrix3d local;
+        local.row(0) = X.transpose(); local.row(1) = B.transpose(); local.row(2) = A.transpose();
+        const Matrix3d back = (local * xf).inverse();
+        indexed_triangle_set body;
+        for (const ModelVolume* v : mo->volumes) {
+            if (!v->is_model_part()) continue;
+            Transform3d t = Transform3d::Identity();
+            t.linear() = local * xf;
+            t.translation() = -(local * middle);
+            t = t * v->get_matrix();
+            indexed_triangle_set part = v->mesh().its;
+            for (Vec3f& p : part.vertices) p = (t * p.cast<double>()).cast<float>();
+            if (t.linear().determinant() < 0.) for (Vec3i32& f : part.indices) std::swap(f[1], f[2]);
+            its_merge(body, part);
+        }
+        if (body.indices.empty()) throw Slic3r::RuntimeError("This model has no surface to follow");
+        const auto tree = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(body.vertices, body.indices);
+        const auto box = bounding_box(body);
+        const double far = (box.max - box.min).cast<double>().norm() + middle.norm() + size.norm() + 10.;
+        std::vector<igl::Hit<float>> hits;
+        // how far the surface that looks outwards is from `p` along `dir`, the nearest of them if there are several
+        auto reach = [&](const Vec3d& p, const Vec3d& dir, double most, double& found) {
+            hits.clear();
+            const Vec3d from = p - dir * far;
+            AABBTreeIndirect::intersect_ray_all_hits(body.vertices, body.indices, tree, from, dir, hits);
+            bool any = false;
+            for (const auto& h : hits) {
+                const Vec3i32& f = body.indices[h.id];
+                const Vec3f& a = body.vertices[f[0]];
+                const Vec3d n = (body.vertices[f[1]] - a).cross(body.vertices[f[2]] - a).cast<double>().normalized();
+                const double t = double(h.t) - far;
+                if (!(n.dot(dir) > 0.05) || std::abs(t) > most || any && std::abs(t) >= std::abs(found)) continue;
+                found = t; any = true;
+            }
+            return any;
+        };
+        // where its middle meets the model, or the spot nearest to it where it hangs beside it
+        Vec3d start = Vec3d::Zero();
+        const Vec3d out_of = Vec3d(0., along, up);
+        double t = 0.;
+        if (reach(start, out_of, far, t)) start = out_of * t;
+        else {
+            size_t face = 0;
+            Vec3f near;
+            AABBTreeIndirect::squared_distance_to_indexed_triangle_set(body.vertices, body.indices, tree, Vec3f(0.f, 0.f, 0.f), face, near);
+            start = near.cast<double>();
+        }
+        // the line round the model at that height, the one that passes closest
+        Polygons lines;
+        for (double off : {0., 0.01, -0.01, 0.2, -0.2}) {
+            lines = slice_mesh(body, float(start.z() + off), MeshSlicingParams());
+            lines.erase(std::remove_if(lines.begin(), lines.end(), [](const Polygon& p) { return p.size() < 3; }), lines.end());
+            if (!lines.empty()) break;
+        }
+        const Vec2d here(start.x(), start.y());
+        std::vector<Vec2d> way;
+        double nearest = std::numeric_limits<double>::max(), begin = 0.;
+        for (const Polygon& p : lines) {
+            double walked = 0.;
+            bool mine = false;
+            for (size_t i = 0; i < p.size(); ++i) {
+                const Vec2d a = unscaled(p.points[i]), d = unscaled(p.points[(i + 1) % p.size()]) - a;
+                const double l = d.norm();
+                if (l < 1e-9) continue;
+                const double k = std::clamp((here - a).dot(d) / (l * l), 0., 1.), gap = (a + k * d - here).norm();
+                if (gap < nearest - 1e-7) { nearest = gap; begin = walked + k * l; mine = true; }
+                walked += l;
+            }
+            if (mine) { way.clear(); for (const Point& q : p.points) way.push_back(unscaled(q)); }
+        }
+        if (way.empty()) throw Slic3r::RuntimeError("There is no line round the model here for the text to follow");
+        way.erase(std::unique(way.begin(), way.end(), [](const Vec2d& a, const Vec2d& b) { return (a - b).norm() < 1e-9; }), way.end());
+        while (way.size() > 1 && (way.front() - way.back()).norm() < 1e-9) way.pop_back();
+        std::vector<double> walked{0.};
+        for (size_t i = 0; i < way.size(); ++i) walked.push_back(walked.back() + (way[(i + 1) % way.size()] - way[i]).norm());
+        const double round = walked.back();
+        if (size.x() > round) {
+            char text[200];
+            snprintf(text, sizeof text, "The text is %.0f mm long, and the way round the model is %.0f mm here. Make it smaller, or leave it flat.", size.x(), round);
+            return out(env, json{{"ok", false}, {"kind", "long"}, {"way", round}, {"error", text}});
+        }
+        auto on_way = [&](double s) {
+            s = std::fmod(s, round); if (s < 0.) s += round;
+            const size_t i = std::min(size_t(std::upper_bound(walked.begin(), walked.end(), s) - walked.begin()), way.size()) - 1;
+            const Vec2d &a = way[i], &b = way[(i + 1) % way.size()];
+            return Vec2d(a + (b - a) * ((s - walked[i]) / std::max(walked[i + 1] - walked[i], 1e-12)));
+        };
+        // Corners and facets are rounded off over a stretch either side: letters turn with the surface, not from one facet to the next.
+        const double soft = std::min(std::clamp(size.y() * 0.2, 0.5, 4.), round / 8.);
+        double sense = 1.;
+        // where the line is `s` mm along the text from its middle, and which way is out there
+        auto spot = [&](double s) {
+            const Vec2d run = (on_way(begin + sense * s + soft) - on_way(begin + sense * s - soft)) * sense;
+            const double l = run.norm();
+            const Vec2d dir = l > 1e-9 ? Vec2d(run / l) : Vec2d(1., 0.);
+            return std::make_pair(on_way(begin + sense * s), Vec2d(-dir.y(), dir.x()));
+        };
+        // out is where the reader is: the text runs the way round that has it on its left
+        if (spot(0.).second.y() < 0.) sense = -1.;
+
+        indexed_triangle_set flat = art.its;
+        const auto unit = bounding_box(flat);
+        // fine enough for the bend not to show; coarser where that would be too much for a phone
+        double most = std::clamp(size.y() / 12., 0.35, 1.5);
+        indexed_triangle_set its;
+        for (int k = 0; k < 6; ++k, most *= 1.6) {
+            its = finer(flat, [&](const Vec3f& a, const Vec3f& b) { return Vec3d((b - a).cast<double>().cwiseProduct(size)).norm(); }, most, 260000);
+            if (its.indices.size() <= 260000) break;
+        }
+        if (its.indices.size() > 600000) return out(env, err("This is too detailed to follow a surface on a phone"));
+        const double beyond = size.y() + 1.;
+        std::map<std::pair<float, float>, std::array<Vec3d, 2>> seen;   // front and back of a letter meet the surface at the same spot
+        auto surface = [&](const Vec3f& v) -> const std::array<Vec3d, 2>& {
+            auto [it, fresh] = seen.try_emplace({v.x(), v.y()});
+            if (fresh) {
+                const auto [p, n] = spot(v.x() * size.x());
+                const Vec3d dir(n.x(), n.y(), 0.);
+                const double y = v.y() * size.y() * along;
+                double gone = 0.;
+                // past the end of the model it goes on as the surface was where it ended
+                for (int k = 8; k >= 0; --k) if (reach(Vec3d(p.x(), p.y(), start.z() + y * k / 8.), dir, beyond, gone)) break;
+                it->second = {Vec3d(p.x(), p.y(), start.z() + y) + dir * gone, dir * along + Vec3d(0., 0., up)};
+            }
+            return it->second;
+        };
+        auto bent = [&](double top) {
+            indexed_triangle_set r;
+            r.indices = its.indices;
+            r.vertices.reserve(its.vertices.size());
+            for (const Vec3f& v : its.vertices) {
+                const auto& s = surface(v);
+                const double z = std::min(top, lift + (double(v.z()) - (unit.min.z() + unit.max.z()) / 2.) * size.z());
+                r.vertices.push_back((back * (s[0] + s[1] * z + local * middle)).cast<float>());
+            }
+            if (m.determinant() < 0.) for (Vec3i32& f : r.indices) std::swap(f[1], f[2]);
+            return r;
+        };
+        indexed_triangle_set whole = bent(std::numeric_limits<double>::max());
+        const auto wide = bounding_box(whole);
+        const Vec3d mid = (wide.min.cast<double>() + wide.max.cast<double>()) * 0.5, span = (wide.max.cast<double>() - wide.min.cast<double>()).cwiseMax(Vec3d(1e-4, 1e-4, 1e-4));
+        auto put = [&](indexed_triangle_set mesh, const std::string& path) {
+            for (Vec3f& v : mesh.vertices) v = (v.cast<double>() - mid).cwiseQuotient(span).cast<float>();
+            its_remove_degenerate_faces(mesh);
+            written.push_back(path);
+            if (!its_write_stl_binary(path.c_str(), "art", mesh)) throw Slic3r::RuntimeError("Couldn't write " + path);
+        };
+        const size_t triangles = whole.indices.size();
+        put(std::move(whole), req.at("out").get<std::string>());
+        if (req.contains("show")) put(bent(req.value("top", 0.05)), req["show"].get<std::string>());
+
+        // the same text lying flat where the line begins: what it is moved on from
+        const auto [p, n] = spot(0.);
+        const Vec3d run(n.y(), -n.x(), 0.), face = Vec3d(n.x(), n.y(), 0.) * along + Vec3d(0., 0., up);
+        const Vec3d rise = Vec3d(0., 0., along) - Vec3d(n.x(), n.y(), 0.) * up;
+        Matrix3d seat;
+        seat.col(0) = run * size.x(); seat.col(1) = rise * size.y(); seat.col(2) = face * size.z();
+        seat = back * seat;
+        const Vec3d seat_at = back * (Vec3d(p.x(), p.y(), start.z()) + face * lift + local * middle);
+        auto nine = [](const Matrix3d& a) { json j = json::array(); for (int i = 0; i < 9; ++i) j.push_back(a(i / 3, i % 3)); return j; };
+        return out(env, json{{"ok", true}, {"triangles", triangles}, {"m", nine(Matrix3d(span.asDiagonal()))}, {"at", {mid.x(), mid.y(), mid.z()}},
+                             {"seat", {{"m", nine(seat)}, {"at", {seat_at.x(), seat_at.y(), seat_at.z()}}}}});
+    } catch (const std::exception& e) {
+        LOGE("wrapArt: %s", e.what());
+        boost::system::error_code ec;
+        for (auto& path : written) fs::remove(path, ec);
         return out(env, err(e.what()));
     }
 }

@@ -29,6 +29,7 @@ import app.orcamobile.model.Mesh
 import app.orcamobile.model.ART_SINK
 import app.orcamobile.model.Art
 import app.orcamobile.model.MadeShape
+import app.orcamobile.model.Skin
 import app.orcamobile.model.ModelExtra
 import app.orcamobile.model.ModelPart
 import app.orcamobile.model.NO_TRIANGLES
@@ -297,7 +298,7 @@ enum class ArtUse(val label: String, val kind: String) { Raised("Raised", "part"
  */
 data class ArtDraft(
     val on: Long?, val use: ArtUse, val text: String = "", val svg: File? = null, val name: String = "", val font: String = "", val gap: Float = 0f,
-    val align: Int = 1, val bold: Boolean = false, val height: Float = 10f, val depth: Float = 1f, val edit: Int = -1,
+    val align: Int = 1, val bold: Boolean = false, val height: Float = 10f, val depth: Float = 1f, val edit: Int = -1, val wrap: Boolean = false,
 )
 
 /** Text or a drawing that is made and waits for a tap on the model that says where it goes; [index]: the one that moves there, or -1. */
@@ -335,7 +336,7 @@ data class CutPlan(val axis: Int, val pos: Float, val near: Boolean = false, val
 
     /** On which sides of the cut some of [shape], a shape on [o], is: the low one, the high one. [more]: how far each piece reaches into the other. */
     fun sides(o: PlacedObject, shape: MadeShape, more: Float = 0f): Pair<Boolean, Boolean> {
-        val at = shape.place(o.xf); val half = shape.reach(o.xf)
+        val at = shape.looks.place(o.xf); val half = shape.looks.reach(o.xf)
         val far = (0..2).sumOf { frame[6 + it] * at[it] } - level(o); val wide = (0..2).sumOf { abs(frame[6 + it]) * half[it] } + more
         return (far < wide) to (far > -wide)
     }
@@ -1790,7 +1791,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /** A move or an edit is finished: save it, and get the prime tower out of the way if something now sits on it. */
-    fun commitPlate() { settleTower(); persistPlate() }
+    fun commitPlate() { settleTower(); persistPlate(); wrapLoose() }
 
     fun delete(id: Long) {
         val gone = objects.filter { it.id == id }.flatMap { it.allFiles }
@@ -2584,7 +2585,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     val on = cut.sides(o, sh, if (e.kind == "part") 0f else joints?.plan?.depth ?: 0f)
                     if (!(if (low) on.first else on.second) || e.kind == "part" && on.first && on.second) return@mapNotNull null
                     val at = sh.place(o.xf)
-                    e.copy(shape = MadeShape(sh.form, Mat3.mulRaw(o.xf, sh.m), at[0] - c[0], at[1] - c[1], at[2] - c[2], sh.art))
+                    e.copy(shape = MadeShape(sh.form, Mat3.mulRaw(o.xf, sh.m), at[0] - c[0], at[1] - c[1], at[2] - c[2], sh.art, sh.skin?.let { k ->
+                        val to = sh.looks.place(o.xf); Skin(k.file, k.show, Mat3.mulRaw(o.xf, k.m), to[0] - c[0], to[1] - c[1], to[2] - c[2])
+                    }))
                 }
                 val foot = p.getDouble("cz").toFloat() - p.getDouble("sz").toFloat() / 2 - o.rb[2]
                 val over = !low && cut.axis == 2 && flip
@@ -2870,14 +2873,18 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun shapeOf(o: PlacedObject, index: Int): MadeShape? = o.extras.getOrNull(index)?.shape
 
     /** Gives the made shape at [index] another size, place or form. Not saved until [commitPlate]: a slider calls this as it moves. */
-    fun setShape(id: Long, index: Int, shape: MadeShape) = update(id) { o -> o.copy(extras = o.extras.mapIndexed { i, e -> if (i == index) e.copy(shape = shape) else e }) }
+    fun setShape(id: Long, index: Int, shape: MadeShape) {
+        val old = objects.firstOrNull { it.id == id }?.extras?.getOrNull(index)?.shape?.skin
+        update(id) { o -> o.copy(extras = o.extras.mapIndexed { i, e -> if (i == index) e.copy(shape = shape) else e }) }
+        if (old != null && old !== shape.skin) dropUnused(old.files)
+    }
 
     /** Takes a made shape away from its model, with the settings it had as a modifier. */
     fun removeShape(id: Long, index: Int) {
-        val file = objects.firstOrNull { it.id == id }?.extras?.getOrNull(index)?.shape?.art?.file
+        val file = objects.firstOrNull { it.id == id }?.extras?.getOrNull(index)?.shape?.files
         update(id) { o -> if (index in o.extras.indices) o.copy(extras = o.extras.filterIndexed { i, _ -> i != index }) else o }
         persistPlate()
-        if (file != null) dropUnused(listOf(file))
+        if (file != null) dropUnused(file)
     }
 
     /** Opens the sheet that sizes and places the made shape at [index] of the selected model's extras, on [tab]. */
@@ -2885,7 +2892,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     // ---------------- text and drawings ----------------
     /** The model's files and those of the text and drawings on it. */
-    private val PlacedObject.allFiles: List<String> get() = sources + extras.mapNotNull { it.shape.art?.file }
+    private val PlacedObject.allFiles: List<String> get() = sources + extras.flatMap { it.shape.files }
     private val fontsDir = File(app.filesDir, "fonts")
 
     /** Fonts that can be printed with: those the person brought in, then the phone's, the ones for other scripts last. */
@@ -2921,7 +2928,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val had = prefs.getString("art_font", null)
         val list = allFonts
         val font = list.firstOrNull { it.path == had } ?: listOf("Roboto-Bold", "DroidSans-Bold", "Roboto-Regular").firstNotNullOfOrNull { n -> list.firstOrNull { File(it.path).nameWithoutExtension == n } } ?: list.firstOrNull()
-        artDraft = ArtDraft(on, if (on == null) ArtUse.Alone else ArtUse.Raised, font = font?.path.orEmpty(), height = startHeight(on), depth = if (on == null) 2f else 1f)
+        artDraft = ArtDraft(on, if (on == null) ArtUse.Alone else ArtUse.Raised, font = font?.path.orEmpty(), height = startHeight(on), depth = if (on == null) 2f else 1f, wrap = prefs.getBoolean("art_wrap", false))
         sheet = Sheet.Art
     }
 
@@ -2938,7 +2945,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             artDraft?.svg?.delete()
             val copy = File(getApplication<Application>().cacheDir, "drawing.svg")
             withContext(Dispatchers.IO) { getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i -> copy.outputStream().use { i.copyTo(it) } } }
-            artDraft = ArtDraft(on, ArtUse.Raised, svg = copy, name = name.substringBeforeLast('.'), height = startHeight(on) * 2)
+            artDraft = ArtDraft(on, ArtUse.Raised, svg = copy, name = name.substringBeforeLast('.'), height = startHeight(on) * 2, wrap = prefs.getBoolean("art_wrap", false))
             sheet = Sheet.Art
         } catch (e: Exception) { toast = "Couldn't read $name" }
     }
@@ -2947,7 +2954,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun editText(o: PlacedObject, index: Int) {
         val e = o.extras.getOrNull(index) ?: return
         val a = e.shape?.art ?: return
-        artDraft = ArtDraft(o.id, if (e.kind == "part") ArtUse.Raised else ArtUse.Engraved, a.text ?: return, font = a.font, gap = a.gap, align = a.align, bold = a.bold, edit = index)
+        artDraft = ArtDraft(o.id, if (e.kind == "part") ArtUse.Raised else ArtUse.Engraved, a.text ?: return, font = a.font, gap = a.gap, align = a.align, bold = a.bold, edit = index, wrap = a.wrap)
         sheet = Sheet.Art
     }
 
@@ -2980,16 +2987,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 sheet = Sheet.None; artDraft = null
             } else {
                 val o = objects.firstOrNull { it.id == d.on } ?: return@launch
-                val art = Art(out.absolutePath, name, ratio, if (d.svg != null) null else d.text, d.font, d.gap, d.align, d.bold)
+                val art = Art(out.absolutePath, name, ratio, if (d.svg != null) null else d.text, d.font, d.gap, d.align, d.bold, d.wrap)
+                if (d.edit < 0) prefs.edit().putBoolean("art_wrap", d.wrap).apply()
                 kept = true
                 if (d.edit >= 0) {
                     val old = o.extras.getOrNull(d.edit)?.shape
                     if (old?.art == null) { out.delete(); return@launch }
                     // letters keep their height: more lines make the whole taller
                     val lines = { t: String? -> t.orEmpty().trim('\n', ' ').count { it == '\n' } + 1 }
-                    val shape = old.artChanged(art).let { n -> if (lines(art.text) == lines(old.art.text)) n else n.artSized(o.xf, 1, n.size(o.xf)[1] * lines(art.text) / lines(old.art.text), "part") }
+                    val shape = old.artChanged(art.copy(lift = old.art.lift)).let { n -> if (lines(art.text) == lines(old.art.text)) n else n.artSized(o.xf, 1, n.size(o.xf)[1] * lines(art.text) / lines(old.art.text), "part") }
                     update(o.id) { x -> x.copy(extras = x.extras.mapIndexed { i, e -> if (i == d.edit) e.copy(name = name, shape = shape) else e }) }
-                    persistPlate(); dropUnused(listOf(old.art.file)); artDraft = null
+                    persistPlate(); dropUnused(old.files); wrapLoose(); artDraft = null
                     openShape(d.edit, ShapeTab.Form)
                 } else {
                     selectedId = o.id
@@ -3025,9 +3033,52 @@ class AppState(app: Application) : AndroidViewModel(app) {
             if (p.index in x.extras.indices) x.copy(extras = x.extras.mapIndexed { i, e -> if (i == p.index) e.copy(shape = shape) else e })
             else x.copy(extras = x.extras + ModelExtra(p.art.name, p.kind, shape))
         }
-        persistPlate(); plateDirty()
+        o.extras.getOrNull(p.index)?.shape?.skin?.let { dropUnused(it.files) }
+        persistPlate(); plateDirty(); wrapLoose()
         artToPlace = null; artDraft = null
         openShape(if (p.index >= 0) p.index else o.extras.size, if (p.index >= 0) ShapeTab.Place else ShapeTab.Size)
+    }
+
+    /** Whether the text or drawing at [index] of [o] bends along the surface. */
+    fun setWrap(o: PlacedObject, index: Int, on: Boolean) {
+        val sh = o.extras.getOrNull(index)?.shape ?: return; val a = sh.art ?: return
+        prefs.edit().putBoolean("art_wrap", on).apply()
+        setShape(o.id, index, sh.with(a.copy(wrap = on, lift = 0f), null)); commitPlate()
+    }
+
+    private var wrapJob: Job? = null
+
+    /** Has the engine bend what follows the surface of its model and was made, moved or changed since it last did. */
+    private fun wrapLoose() {
+        if (wrapJob?.isActive == true || !coreReady) return
+        fun next() = objects.firstNotNullOfOrNull { o -> o.extras.firstOrNull { it.shape.art?.wrap == true && it.shape.skin == null }?.let { o to it } }
+        if (next() == null) return
+        wrapJob = viewModelScope.launch {
+            while (true) {
+                val (o, e) = next() ?: break
+                val flat = e.shape; val art = flat.art!!
+                val stamp = "${System.currentTimeMillis()}_${fileShapes.incrementAndGet()}"
+                val out = File(modelsDir, "${stamp}_bent.stl"); val show = if (e.kind == "part") null else File(modelsDir, "${stamp}_level.stl")
+                val sign = if (e.kind == "part") 1f else -1f
+                fun floats(a: FloatArray) = JSONArray().apply { a.forEach { put(it.toDouble()) } }
+                val req = JSONObject().put("paths", JSONArray(o.sources)).put("xf", floats(o.xf)).put("file", art.file).put("m", floats(flat.m))
+                    .put("at", floats(floatArrayOf(flat.x, flat.y, flat.z))).put("lift", ((flat.size(o.xf)[2] / 2 - ART_SINK) * sign + art.lift).toDouble()).put("out", out.absolutePath)
+                if (o.pick >= 0) req.put("object", o.pick)
+                if (show != null) req.put("show", show.absolutePath).put("top", 0.05)
+                val r = withContext(engine) { runCatching { JSONObject(OrcaCore.wrapArt(req.toString())) }.getOrElse { JSONObject().put("error", "That didn't work") } }
+                // it may have been moved on or taken away meanwhile, on this model or a copy of it
+                val there = objects.any { x -> x.extras.any { it.shape === flat } }
+                val shape = if (r.optBoolean("ok")) {
+                    fun at(j: JSONObject, key: String, n: Int) = j.getJSONArray(key).let { a -> FloatArray(n) { a.getDouble(it).toFloat() } }
+                    val p = at(r, "at", 3); val seat = r.getJSONObject("seat"); val s = at(seat, "at", 3)
+                    MadeShape(flat.form, at(seat, "m", 9), s[0], s[1], s[2], art, Skin(out.absolutePath, show?.absolutePath, at(r, "m", 9), p[0], p[1], p[2]))
+                } else { if (there) toast = r.optString("error"); flat.with(art.copy(wrap = false, lift = 0f), null) }
+                if (!there) { out.delete(); show?.delete(); continue }
+                for (x in objects.filter { x -> x.extras.any { it.shape === flat } })
+                    update(x.id) { y -> y.copy(extras = y.extras.map { if (it.shape === flat) it.copy(shape = shape) else it }) }
+                persistPlate()
+            }
+        }
     }
 
     private var cameraBefore: FloatArray? = null
@@ -3312,7 +3363,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
                         .put("config", JSONObject(e.settings)).apply {
                             sh.art?.let { a ->
                                 put("file", a.file).put("art", JSONObject().put("name", a.name).put("ratio", a.ratio.toDouble()).put("text", a.text).put("font", a.font)
-                                    .put("gap", a.gap.toDouble()).put("align", a.align).put("bold", a.bold))
+                                    .put("gap", a.gap.toDouble()).put("align", a.align).put("bold", a.bold).put("wrap", a.wrap).put("lift", a.lift.toDouble()))
+                            }
+                            sh.skin?.let { k ->
+                                put("skin", JSONObject().put("paths", JSONArray(k.files)).put("m", JSONArray().apply { k.m.forEach { put(it.toDouble()) } })
+                                    .put("at", JSONArray().put(k.x.toDouble()).put(k.y.toDouble()).put(k.z.toDouble())))
                             }
                         })
                 }
@@ -3377,10 +3432,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     val file = sh.optString("file").let { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
                     if (!file.exists()) return@mapNotNull null
                     Art(file.absolutePath, a.optString("name"), a.optDouble("ratio", 1.0).toFloat(), if (a.has("text")) a.getString("text") else null, a.optString("font"),
-                        a.optDouble("gap", 0.0).toFloat(), a.optInt("align", 1), a.optBoolean("bold"))
+                        a.optDouble("gap", 0.0).toFloat(), a.optInt("align", 1), a.optBoolean("bold"), a.optBoolean("wrap"), a.optDouble("lift", 0.0).toFloat())
+                }
+                val skin = sh.optJSONObject("skin")?.let { k ->
+                    val files = k.optJSONArray("paths").strings().map { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
+                    val by = k.optJSONArray("m")?.takeIf { it.length() == 9 }; val to = k.optJSONArray("at")?.takeIf { it.length() == 3 }
+                    // without its files it is bent again
+                    if (by == null || to == null || files.isEmpty() || !files.all { it.exists() }) null
+                    else Skin(files[0].absolutePath, files.getOrNull(1)?.absolutePath, FloatArray(9) { by.optDouble(it, 0.0).toFloat() }, to.optDouble(0, 0.0).toFloat(), to.optDouble(1, 0.0).toFloat(), to.optDouble(2, 0.0).toFloat())
                 }
                 ModelExtra(sh.optString("name"), sh.optString("kind", "modifier"),
-                    MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat(), art),
+                    MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat(), art, skin),
                     sh.optBoolean("use", true), map(sh.optJSONObject("config")))
             }
         } ?: emptyList()
@@ -3665,7 +3727,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (!coreReady) { toast = coreStatus; return null }
         if (slicing) { toast = "Wait for the slice to finish first"; return null }
         if (busy != null) return null
-        infoJob?.join()
+        infoJob?.join(); wrapJob?.join()
         settleTower()
         val title = project?.name ?: objects.firstOrNull()?.name ?: plates.firstNotNullOfOrNull { p -> runCatching { JSONArray(p.objects).optJSONObject(0)?.optString("name") }.getOrNull()?.takeIf { it.isNotBlank() } } ?: "Project"
         val out = File(File(getApplication<Application>().cacheDir, "projects").apply { mkdirs() }, ProjectStore.fileName(title) + ".3mf")
@@ -3991,7 +4053,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** Slices the plate on screen. False when that didn't come to a G-code file. */
     private suspend fun slicePlate(): Boolean {
-        infoJob?.join()
+        infoJob?.join(); wrapJob?.join()
         settleTower()
         // Printers take plain file names. A model named in another script would come out as underscores only: the
         // file it was opened from names the G-code then.
@@ -4060,7 +4122,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (!coreReady) { toast = coreStatus; return@launch }
         if (slot !in slots.indices || Calib.problem(test, v, facts) != null) return@launch
         if (busyElsewhere()) return@launch
-        infoJob?.join()
+        infoJob?.join(); wrapJob?.join()
         // the progress is shown on the screen under the sheet
         sheet = Sheet.None
         val req = configJson().put("mixTemps", mixTemps).put("calib", Calib.request(test, v, slot, part ?: 0))

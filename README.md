@@ -140,6 +140,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   they stand upright on it, and can be moved, turned, resized and reworded later. Raised ones can print in a filament
   of their own. The height of text is that of a capital letter, in millimetres. An SVG opened like a model becomes a
   2 mm thick plate of the drawing. Letters are shaped by Orca's own emboss code (`artMesh`, `add_made_shape`).
+  With "Follow the surface" they bend round the model: along the line round it at the height of the text, level on a
+  tapered cup, round corners, and up and down with the surface too, equally deep or raised all over (`wrapArt`). They are bent
+  again whenever they are moved, sized, turned or changed. Text longer than the way round is refused with both lengths.
 * **Profiles**: every printer, filament and process preset OrcaSlicer ships (`PresetBundle`), bed types included.
   Each preset has a short list of the settings people change on a phone, and "All settings" for the rest;
   changes are kept as overrides on top of the preset, are used for slicing as they are, and can come along
@@ -408,7 +411,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 * A cut leaves behind raised text or drawings that it goes through. The top piece of a cut at an angle stands another
   way than before, so it loses its height ranges and drawn layers.
 * The assembly view.
-* Text and drawings: they stay flat, so on a round surface they don't follow the curve. The colours of an SVG are not
+* Text and drawings: the colours of an SVG are not
   told apart, and text inside one has to be turned into paths first. In a 3MF they travel as shapes:
   the words can't be changed after opening it.
 * From 3MF projects: layer heights edited by hand come with a model that is opened as one model; where several models
@@ -500,6 +503,9 @@ eight models (blocks turned, stretched and mirrored, a twisted vase, a tube, two
 ball of 357,000 triangles) across X, Y and Z: every piece closed, the volumes of pegs and holes within 2 % of what
 was asked for, and places too near a side, a cavity or each other refused. No connector has been printed, so the gap
 that fits best is not known yet: 0.15 mm on every side is a guess to start from.
+Text that follows the surface was checked on the VM (0.36.0) on a tapered cup, a ball and round the corners of a box: its mesh
+is closed, and its two sides lie 0.4 mm inside and 1 mm outside the surface to within 0.03 mm. On the cup and the ball the outer
+wall in the sliced G-code moves by the 1 mm asked for, out for raised text and in for engraved.
 Text and drawings were checked with several fonts, accented letters, letters a font lacks, and filled, outlined and broken SVG
 files: every mesh closed and of the size asked for; in the G-code of a block, the raised letters print in their own
 filament on their own layers only and the engraved ones are left out of its top. None has been printed yet.

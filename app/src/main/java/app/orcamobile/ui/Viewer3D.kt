@@ -315,12 +315,13 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 // ones dark and level with the face they are cut into.
                 o.extras.mapIndexedNotNull { k, e ->
                     if (e.shape.onFace != true || !(e.on || o.id == sel && s.sheet == Sheet.Shape && k == s.shapeIndex)) return@mapIndexedNotNull null
-                    val data = MadeShape.vertexData(e.shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
+                    val bent = e.shape.skin?.let { if (e.kind == "part") it.solid else it.level }
+                    val data = MadeShape.vertexData(bent ?: e.shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
                     val slot = (e.settings["extruder"]?.toIntOrNull() ?: 0) - 1
                     val color = SceneRenderer.displayColor(colors.getOrElse(if (slot >= 0) slot else o.filament) { colors.first() }, dark)
-                    var shape: MadeShape = e.shape
+                    var shape: MadeShape = bent ?: e.shape
                     if (e.kind != "part") {
-                        shape = shape.artSized(o.xf, 2, max(0.1f, shape.size(o.xf)[2] - ART_SINK + 0.05f), "part")
+                        if (bent == null) shape = shape.artSized(o.xf, 2, max(0.1f, shape.size(o.xf)[2] - ART_SINK + 0.05f), "part")
                         val lift = color.average() < 0.3
                         for (c in 0..2) color[c] = if (lift) color[c] + 0.3f else color[c] * 0.35f
                     }
@@ -548,7 +549,7 @@ private fun gripShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float):
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: return null
     val shape = o.extras.getOrNull(s.shapeIndex)?.shape ?: return null
     val (a, d) = plateRay(s, renderer, o, x, y) ?: return null
-    val t = shape.hit(o.xf, a, d) ?: return null
+    val t = shape.looks.hit(o.xf, a, d) ?: return null
     return ShapeGrip(o.id, s.shapeIndex, shape, FloatArray(3) { a[it] + d[it] * t }, if (shape.onFace) faceUnder(s, renderer, o, x, y) else null)
 }
 
@@ -556,7 +557,7 @@ private fun gripShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float):
 private fun otherShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float): Int? {
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: return null
     val (a, d) = plateRay(s, renderer, o, x, y) ?: return null
-    return o.extras.indices.filter { it != s.shapeIndex && o.extras[it].on }.mapNotNull { k -> o.extras[k].shape.hit(o.xf, a, d)?.let { k to it } }.minByOrNull { it.second }?.first
+    return o.extras.indices.filter { it != s.shapeIndex && o.extras[it].on }.mapNotNull { k -> o.extras[k].shape.looks.hit(o.xf, a, d)?.let { k to it } }.minByOrNull { it.second }?.first
 }
 
 /** Where the model's own surface is under a screen point, from the middle of the model, and which way it looks there. */

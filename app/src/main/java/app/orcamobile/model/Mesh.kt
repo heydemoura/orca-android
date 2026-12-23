@@ -357,9 +357,22 @@ const val ART_SINK = 0.4f
 /**
  * Text or a drawing, as the form of a [MadeShape] ("art"): its mesh in [file], one unit across each way, and what it was
  * made from, to change it later. A form brought in from a file ("mesh") is kept the same way. [text] is null for either; [ratio] is its width over its height, [gap] the room
- * between letters (% of their height), [align] 0 left, 1 middle, 2 right.
+ * between letters (% of their height), [align] 0 left, 1 middle, 2 right. With [wrap] it bends along the surface of its
+ * model (see [Skin]), and [lift] is how much further out of that it was moved than it goes by itself (mm).
  */
-data class Art(val file: String, val name: String, val ratio: Float, val text: String? = null, val font: String = "", val gap: Float = 0f, val align: Int = 1, val bold: Boolean = false)
+data class Art(val file: String, val name: String, val ratio: Float, val text: String? = null, val font: String = "", val gap: Float = 0f, val align: Int = 1, val bold: Boolean = false,
+               val wrap: Boolean = false, val lift: Float = 0f)
+
+/**
+ * The mesh of text that follows the surface of its model, as the engine bent it: in [file], one unit across each way, put in the
+ * frame of the model's mesh by [m] and [x], [y], [z]. [show] is the same ending just above the surface, to draw what is cut in.
+ */
+class Skin(val file: String, val show: String?, val m: FloatArray, val x: Float, val y: Float, val z: Float) {
+    val files: List<String> get() = listOfNotNull(file, show)
+    private fun shape(f: String) = MadeShape("mesh", m, x, y, z, Art(f, "", 1f))
+    val solid: MadeShape by lazy { shape(file) }
+    val level: MadeShape by lazy { shape(show ?: file) }
+}
 
 /**
  * A shape that is a modifier, a cut-out or a support shape of a model: a "box", a "cylinder" standing
@@ -368,8 +381,15 @@ data class Art(val file: String, val name: String, val ratio: Float, val text: S
  * the frame of the model's mesh, and [x], [y], [z] is where its middle is there. So it turns and resizes with its
  * model like a volume of the model's file; when it is made it is set square to the plate, as the desktop does.
  * Everything here that takes the model's transform [xf] speaks in millimetres as printed.
+ * Text that follows the surface is lying flat here, which is what it is sized and moved by, and [skin] is what it looks like
+ * and prints as; every change leaves that behind, until the engine has bent it again.
  */
-class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: Float = 0f, val z: Float = 0f, val art: Art? = null) {
+class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: Float = 0f, val z: Float = 0f, val art: Art? = null, val skin: Skin? = null) {
+    /** The shape as it prints. */
+    val looks: MadeShape get() = skin?.solid ?: this
+    val files: List<String> get() = listOfNotNull(art?.file) + skin?.files.orEmpty()
+    fun with(art: Art?, skin: Skin?) = MadeShape(form, m, x, y, z, art, skin)
+
     /** Text or a drawing: it lies on a face of the model, and is set along and out of that. */
     val onFace: Boolean get() = form == "art"
     /** Round about its own Z, or of the same width all round: two of its sides are one. */
@@ -415,11 +435,15 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
         val n = m.copyOf()
         for (c in if (axis < 2) intArrayOf(0, 1) else intArrayOf(2)) for (r in 0..2) n[r * 3 + c] *= f
         val s = MadeShape(form, n, x, y, z, art)
-        return if (axis < 2) s else s.artMoved(xf, 2, (mm - now[2]) / 2 * if (kind == "part") 1f else -1f)
+        return if (axis < 2) s else s.artShifted(xf, 2, (mm - now[2]) / 2 * if (kind == "part") 1f else -1f)
     }
 
     /** Moved [mm] along its own axis [axis]: to its right, up, or out of the face it is on. */
-    fun artMoved(xf: FloatArray, axis: Int, mm: Float): MadeShape {
+    fun artMoved(xf: FloatArray, axis: Int, mm: Float): MadeShape = artShifted(xf, axis, mm).let {
+        if (axis == 2 && art?.wrap == true) it.with(art.copy(lift = art.lift + mm), null) else it
+    }
+
+    private fun artShifted(xf: FloatArray, axis: Int, mm: Float): MadeShape {
         val inv = Mat3.inverse(xf) ?: return this
         val w = Mat3.mulRaw(xf, m); val l = size(xf)[axis].coerceAtLeast(1e-9f)
         val p = place(xf)

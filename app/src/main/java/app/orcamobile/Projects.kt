@@ -89,7 +89,9 @@ class ProjectStore(private val dir: File) {
                 val paths = o.optJSONArray("paths").strings().ifEmpty { listOfNotNull(o.optString("path").takeIf { it.isNotEmpty() }) }
                 for (p in paths) out.add(File(p).name)
                 // the text and drawings on it have files of their own
-                o.optJSONArray("shapes")?.let { sh -> for (k in 0 until sh.length()) sh.optJSONObject(k)?.optString("file")?.takeIf { it.isNotEmpty() }?.let { out.add(File(it).name) } }
+                o.optJSONArray("shapes")?.let { sh -> for (k in 0 until sh.length()) sh.optJSONObject(k)?.let { one ->
+                    (listOf(one.optString("file")) + one.optJSONObject("skin")?.optJSONArray("paths").strings()).forEach { if (it.isNotEmpty()) out.add(File(it).name) }
+                } }
             }
             return out
         }

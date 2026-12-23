@@ -82,6 +82,7 @@ fun ArtSheet(s: AppState) {
                         }
                     }
                 } else SectionLabel("Its size")
+                if (d.use != ArtUse.Alone) AppSwitchRow("Follow the surface", "It bends round the model instead of lying flat: for a cup, a vase or a corner.", d.wrap) { s.artDraft = d.copy(wrap = it) }
                 LabeledSlider("Height", d.height, 2f..60f, "mm", step = 0.5f, format = ::mm) { s.artDraft = d.copy(height = it.coerceIn(1f, 500f)) }
                 LabeledSlider(if (d.use == ArtUse.Alone) "Thick" else if (d.use == ArtUse.Raised) "Raised" else "Deep", d.depth, 0.2f..10f, "mm", step = 0.1f, format = ::mm) { s.artDraft = d.copy(depth = it.coerceIn(0.1f, 100f)) }
                 if (d.svg != null) Hint("Everything filled or outlined in the drawing becomes one shape. Its colours don't count.")

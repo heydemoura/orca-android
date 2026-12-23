@@ -167,6 +167,7 @@ private fun ArtForm(s: AppState, o: PlacedObject, index: Int, e: ModelExtra) {
             Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Change the text or font")
         }
     }
+    e.shape?.art?.let { a -> AppSwitchRow("Follow the surface", "It bends round the model instead of lying flat.", a.wrap) { s.setWrap(o, index, it) } }
     if (e.kind != "part") { Hint("It is cut into the model."); return }
     if (s.slots.size < 2) { Hint("It prints with the filament of the model. Add a second filament to give it a colour of its own."); return }
     SectionLabel("Its filament")
@@ -207,7 +208,7 @@ private fun ArtPlace(s: AppState, o: PlacedObject, index: Int, shape: MadeShape)
     steps("Left or right (mm)", 0, "left", "right", listOf(0.5f, 2f, 10f))
     steps("Down or up (mm)", 1, "down", "up", listOf(0.5f, 2f, 10f))
     steps("Into or out of the face (mm)", 2, "in", "out", listOf(0.1f, 0.5f, 2f))
-    Hint("Or drag it over the model with a finger. It stays flat: on a round face, push it in until all of it touches, or keep it small.")
+    Hint("Or drag it over the model with a finger. " + if (shape.art?.wrap == true) "It bends to where it is let go." else "It stays flat: on a round face, let it follow the surface (under Form).")
 }
 
 @Composable
