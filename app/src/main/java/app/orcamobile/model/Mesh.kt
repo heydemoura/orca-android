@@ -476,9 +476,13 @@ data class Ink(val file: String, val color: Int, val slot: Int = -1)
 /**
  * The mesh of text that follows the surface of its model, as the engine bent it: in [file], one unit across each way, put in the
  * frame of the model's mesh by [m] and [x], [y], [z]. [show] is the same ending just above the surface, to draw what is cut in.
+ * [inks] are the colours of a drawing in its colours, bent the same way: one for each of [Art.inks], in the frame of [file].
  */
-class Skin(val file: String, val show: String?, val m: FloatArray, val x: Float, val y: Float, val z: Float) {
-    val files: List<String> get() = listOfNotNull(file, show)
+class Skin(val file: String, val show: String?, val m: FloatArray, val x: Float, val y: Float, val z: Float, val inks: List<String> = emptyList()) {
+    val files: List<String> get() = listOfNotNull(file, show) + inks
+    private val each: List<Skin> by lazy { inks.map { Skin(it, null, m, x, y, z) } }
+    /** Its colour [n] by itself. */
+    fun ink(n: Int): Skin? = each.getOrNull(n)
     private fun shape(f: String) = MadeShape("mesh", m, x, y, z, Art(f, "", 1f))
     val solid: MadeShape by lazy { shape(file) }
     val level: MadeShape by lazy { shape(show ?: file) }

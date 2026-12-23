@@ -90,7 +90,7 @@ class ProjectStore(private val dir: File) {
                 for (p in paths) out.add(File(p).name)
                 // the text and drawings on it have files of their own
                 o.optJSONArray("shapes")?.let { sh -> for (k in 0 until sh.length()) sh.optJSONObject(k)?.let { one ->
-                    (listOf(one.optString("file")) + one.optJSONObject("skin")?.optJSONArray("paths").strings() + one.optJSONArray("inks").let { a -> (0 until (a?.length() ?: 0)).map { a!!.optJSONObject(it)?.optString("file").orEmpty() } }).forEach { if (it.isNotEmpty()) out.add(File(it).name) }
+                    (listOf(one.optString("file")) + one.optJSONObject("skin")?.optJSONArray("paths").strings() + listOf(one, one.optJSONObject("skin")).flatMap { h -> h?.optJSONArray("inks").let { a -> (0 until (a?.length() ?: 0)).map { a!!.optJSONObject(it)?.optString("file").orEmpty() } } }).forEach { if (it.isNotEmpty()) out.add(File(it).name) }
                 } }
             }
             return out

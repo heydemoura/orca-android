@@ -91,7 +91,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   sliced again for it, and it travels in the project's 3MF file the way the desktop keeps it, both ways (`Assembly.kt`, `AssemblyScreen.kt`).
 * **Moving a part of a model** (Model settings, the part, Size and place): drag it with a finger or set its place, turn and
   size, tap another part to go on with that one, or take a part out. What is painted or written on a part goes with it, and the
-  others stay where they are. The model's files are written anew when it is done (`splitMesh` with `moves`).
+  others stay where they are. The model's files are written anew when it is done (`splitMesh` with `moves`). Undo brings the
+  model back as it was, step by step, where it stands by then: in the message, and later in Model settings.
 * **Measure** (More, or the ruler in the assembly view): tap a corner, an edge, the rim or wall of a hole, or a face for its
   length, diameter or area; tap a second one, on the same model or another, for the distance between them, along X, Y
   and Z too, and the angle. Two holes are measured from middle to middle and from rim to rim. It is Orca's own measuring
@@ -160,7 +161,8 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   than 16 are brought down to 16
   (`drawing_inks`). Letters are shaped by Orca's own emboss code (`artMesh`, `add_made_shape`).
   With "Follow the surface" they bend round the model: along the line round it at the height of the text, level on a
-  tapered cup, round corners, and up and down with the surface too, equally deep or raised all over (`wrapArt`). They are bent
+  tapered cup, round corners, and up and down with the surface too, equally deep or raised all over, a drawing in its colours with
+  each colour bent alike (`wrapArt`). They are bent
   again whenever they are moved, sized, turned or changed. Text longer than the way round is refused with both lengths.
 * **Profiles**: every printer, filament and process preset OrcaSlicer ships (`PresetBundle`), bed types included.
   Each preset has a short list of the settings people change on a phone, and "All settings" for the rest;
@@ -435,9 +437,9 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   heights that were drawn or set for a height range (said after the cut).
 * The assembly view shows and moves whole models: the parts of one model can be spread apart there, but are moved on the plate.
   Text and drawings raised on a model can't be measured, nor can a model of more than 1.5 million triangles.
-* Moving a part: modifiers, cut-outs and support shapes stay where they are, and it can't be undone after Done.
-* Text and drawings: text inside an SVG has to be turned into paths first. A gradient prints in the one colour in its middle, and a
-  drawing in its colours lies flat: it can't follow a round surface. In a 3MF they travel as shapes, each colour as one of
+* Moving a part: modifiers, cut-outs and support shapes stay where they are. It can be undone until something else is changed
+  on the model, or the app is closed.
+* Text and drawings: text inside an SVG has to be turned into paths first. A gradient prints in the one colour in its middle. In a 3MF they travel as shapes, each colour as one of
   its own: the words can't be changed after opening it.
 * From 3MF projects: layer heights edited by hand come with a model that is opened as one model; where several models
   are read as one they are named, not used. A project's own presets are
@@ -531,6 +533,8 @@ that fits best is not known yet: 0.15 mm on every side is a guess to start from.
 Text that follows the surface was checked on the VM (0.36.0) on a tapered cup, a ball and round the corners of a box: its mesh
 is closed, and its two sides lie 0.4 mm inside and 1 mm outside the surface to within 0.03 mm. On the cup and the ball the outer
 wall in the sliced G-code moves by the 1 mm asked for, out for raised text and in for engraved.
+A drawing of five colours round the cup (0.42.0): each colour's mesh is closed, their volumes add up to the whole, also after a cut through it,
+and in the G-code each has its outer wall 1 mm out in a filament of its own. Not printed yet.
 Measuring was checked on the VM (0.40.0) on a plate with two holes, a wedge and a painted model of two parts, whose sizes are
 known: lengths, diameters, areas, distances and angles came out to the hundredth, also with a model stretched, turned
 or moved in the assembly view, and after undoing that. Not against the desktop's own readout.
@@ -538,6 +542,8 @@ or moved in the assembly view, and after undoing that. Not against the desktop's
 Moving a part was checked on the VM (0.41.0) with a painted post on a base, the model as it came and turned and enlarged: dragged,
 lifted, turned, resized, taken out. In the G-code the post is where it was put, in its colours, and the base where it was; text on
 the post went along, a copy of the model stayed as it was. A part of 300,000 triangles takes some seconds to pick up and to put down.
+Undoing it was checked there too (0.42.0): two steps in a row with the model turned on the plate in between, a part taken out, and a part with a
+bent drawing on it, after which the plate was saved exactly as before.
 
 Cutting through raised text was checked on the VM (0.37.0) with flat text on a box, straight across and at 28° on the box turned, stretched
 and mirrored, and with text that follows a tapered cup: every half closed, their volumes adding up to the whole, and the raised wall in

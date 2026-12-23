@@ -140,7 +140,7 @@ object OrcaCore {
     external fun artMesh(requestJson: String): String
     /**
      * Bends text or a drawing along the surface of a model: {path | paths, object?, xf, file, m, at (as in a made shape, lying flat),
-     * lift, out, show?, top?} -> {ok, m, at, seat: {m, at}, triangles}, or {ok:false, kind:"long"} when it doesn't go round.
+     * lift, out, show?, top?, pieces?:[{file, out}] (its colours, bent along with it)} -> {ok, m, at, seat: {m, at}, triangles}, or {ok:false, kind:"long"} when it doesn't go round.
      */
     external fun wrapArt(requestJson: String): String
     /**

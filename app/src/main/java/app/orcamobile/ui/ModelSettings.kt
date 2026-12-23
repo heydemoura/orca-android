@@ -16,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
@@ -118,7 +119,7 @@ private fun extraDoes(e: ModelExtra, d: OwnData, xf: FloatArray): String {
         !e.hasSettings -> shapeWords(shape, xf) + if (e.on) "" else " · not used"
         !e.on -> "${extraKind(e)} · not used"
         e.kind == "modifier" -> "Modifier · " + if (e.settings.isEmpty()) "changes nothing yet" else d.summary(e.settings)
-        else -> "Raised · " + d.summary(e.settings)
+        else -> "Raised · " + d.summary(e.settings).ifEmpty { if (e.shape.art?.inks.isNullOrEmpty()) "like the model" else "in its colours" }
     }
 }
 
@@ -190,6 +191,8 @@ private fun ColumnScope.ModelPage(
                 TargetRow(Icons.Outlined.Extension, null, part.name, if (own.isEmpty()) "Like the model" else d.summary(own)) { onOpen(OwnTarget.Part(i)) }
             }
         }
+
+        if (s.canUndoPart(o)) TargetRow(Icons.AutoMirrored.Outlined.Undo, null, "Undo the last move of a part", "The model as it was before a part was moved, resized or taken out") { s.undoPart(o.id) }
 
         ListHeader("Modifiers and other shapes")
         o.extras.forEachIndexed { i, e ->

@@ -436,7 +436,7 @@ internal fun artObjects(o: PlacedObject, xf: FloatArray, at: FloatArray, colors:
     val art = e.shape.art
     // a drawing in its colours: each is a piece of its own, in the same place
     if (e.kind == "part" && art != null && art.inks.isNotEmpty()) art.inks.mapIndexedNotNull { n, ink ->
-        artObject(o, k + 256 * n, e.copy(shape = e.shape.with(Art(ink.file, art.name, art.ratio), null), settings = if (ink.slot >= 0) mapOf("extruder" to "${ink.slot + 1}") else e.settings), xf, at, colors, dark)
+        artObject(o, k + 256 * n, e.copy(shape = e.shape.with(Art(ink.file, art.name, art.ratio), e.shape.skin?.ink(n)), settings = if (ink.slot >= 0) mapOf("extruder" to "${ink.slot + 1}") else e.settings), xf, at, colors, dark)
     } else listOfNotNull(artObject(o, k, e, xf, at, colors, dark))
 }
 

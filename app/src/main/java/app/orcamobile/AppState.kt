@@ -483,6 +483,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var screen by mutableStateOf(Screen.Plate)
     var sheet by mutableStateOf(Sheet.None)
     var toast by mutableStateOf<String?>(null)
+    /** The message that [toast] is while it has an "Undo" beside it, and what that does. */
+    var toastUndo: Pair<String, () -> Unit>? = null
 
     // presets
     var vendors = mutableStateListOf<String>()
@@ -1148,7 +1150,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Takes a filament off the printer. Objects that used it go back to the first one; later slots move up. */
     fun removeSlot(i: Int) {
         if (slots.size <= 1 || i !in slots.indices) return
-        slots.removeAt(i)
+        slots.removeAt(i); partPast = emptyList()   // what they would bring back counts the filaments as they were
         activeSlot = activeSlot.let { if (it > i) it - 1 else it }.coerceIn(0, slots.size - 1)
         // a model that used it goes back to the first filament; a part or a painted colour that did, to what its model prints with
         fun moved(slot: Int, orphan: Int) = if (slot == i) orphan else if (slot > i) slot - 1 else slot
@@ -1944,6 +1946,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      */
     private fun dropUnused(paths: Collection<String>) {
         val used = objects.flatMapTo(HashSet()) { it.allFiles }
+        partPast.forEach { used.addAll(it.before.allFiles) }
         val kept = projects.filter { it.id != projectId }.flatMapTo(HashSet()) { it.files }
         // the plates that aren't on screen keep theirs too
         plates.forEachIndexed { i, p -> if (i != plateAt) kept.addAll(p.files) }
@@ -2895,7 +2898,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val o = whole.copy(extras = whole.extras.flatMap { e ->
             val a = e.shape.art
             if (e.kind != "part" || a == null || a.inks.isEmpty() || !cut.sides(whole, e.shape).let { it.first && it.second }) listOf(e)
-            else a.inks.mapIndexed { n, k -> e.copy(name = "${e.name} ${n + 1}", shape = e.shape.with(Art(k.file, a.name, a.ratio), null), settings = if (k.slot >= 0) e.settings + ("extruder" to "${k.slot + 1}") else e.settings) }
+            else a.inks.mapIndexed { n, k -> e.copy(name = "${e.name} ${n + 1}", shape = e.shape.with(Art(k.file, a.name, a.ratio), e.shape.skin?.ink(n)), settings = if (k.slot >= 0) e.settings + ("extruder" to "${k.slot + 1}") else e.settings) }
         })
         busy = "Cutting ${o.name}"
         try {
@@ -2947,7 +2950,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     if (!(if (low) on.first else on.second)) return@mapIndexedNotNull null
                     val at = sh.place(o.xf)
                     e.copy(shape = MadeShape(sh.form, Mat3.mulRaw(o.xf, sh.m), at[0] - c[0], at[1] - c[1], at[2] - c[2], sh.art, sh.skin?.let { k ->
-                        val to = sh.looks.place(o.xf); Skin(k.file, k.show, Mat3.mulRaw(o.xf, k.m), to[0] - c[0], to[1] - c[1], to[2] - c[2])
+                        val to = sh.looks.place(o.xf); Skin(k.file, k.show, Mat3.mulRaw(o.xf, k.m), to[0] - c[0], to[1] - c[1], to[2] - c[2], k.inks)
                     }))
                 }
                 val foot = p.getDouble("cz").toFloat() - p.getDouble("sz").toFloat() / 2 - o.rb[2]
@@ -3306,6 +3309,43 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** The sheet for a shape or a part is done with: what was moved stays there. */
     fun closeShape() { val h = partHold; if (h == null) commitPlate() else letGo(h); sheet = Sheet.None }
 
+    /** A model before and after a part of it was moved or taken out. [middle] is where the middle of the later mesh is in the earlier one. */
+    private class PartStep(val before: PlacedObject, val after: PlacedObject, val middle: FloatArray)
+    /** The last of those, that they can be taken back. Their files are kept that long. */
+    private var partPast by mutableStateOf(emptyList<PartStep>())
+
+    /** [o] is still what [step] made of it, but for where it stands on the plate and how it was turned there. */
+    private fun PartStep.made(o: PlacedObject) = o.id == after.id && o.copy(x = after.x, y = after.y, xf = after.xf, rb = after.rb) == after
+
+    /** The last part of [o] that was moved or taken out can be put back: nothing else was changed on the model since. */
+    fun canUndoPart(o: PlacedObject) = partPast.lastOrNull { it.after.id == o.id }?.made(o) == true
+
+    /** The model as it was before its last part was moved or taken out, where it stands now; with [only], if it is still the one of these files. */
+    fun undoPart(id: Long, only: List<String>? = null) {
+        if (busy != null || slicing || partHold != null || paint != null || cutPlan != null || screen != Screen.Plate) return
+        val i = objects.indexOfFirst { it.id == id }; val now = objects.getOrNull(i) ?: return
+        val step = partPast.lastOrNull { it.after.id == id }?.takeIf { it.made(now) && (only == null || only == now.sources) } ?: return
+        if (sheet == Sheet.Shape) sheet = Sheet.None
+        val by = Mat3.apply(now.xf, step.middle[0], step.middle[1], step.middle[2])
+        objects[i] = step.before.copy(x = now.x - by[0], y = now.y - by[1], xf = now.xf, rb = step.before.mesh.rotatedBounds(now.xf))
+        partPast = partPast - step
+        focusPart = null
+        commitPlate(); plateDirty(); dropUnused(now.allFiles)
+    }
+
+    /** Steps that can't be taken back any more go, and the oldest where they hold more than a phone has room for. */
+    private fun prunePartPast() {
+        if (partPast.isEmpty()) return
+        var room = 600_000
+        val keep = partPast.reversed().filterIndexed { i, s ->
+            room -= s.before.mesh.triangleCount
+            (i == 0 || room >= 0) && objects.firstOrNull { it.id == s.after.id }?.let { canUndoPart(it) } == true
+        }.reversed()
+        if (keep.size == partPast.size) return
+        val gone = partPast - keep.toSet(); partPast = keep
+        dropUnused(gone.flatMap { it.before.allFiles })
+    }
+
     /** Takes the part in hand out of its model. */
     fun removePart() { val h = partHold ?: return; letGo(h, h.part); sheet = Sheet.None }
 
@@ -3341,7 +3381,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     // the text on a part goes with it, also when that is taken out
                     extras = h.carried(o.extras).filterIndexed { i, _ -> without < 0 || h.on[i] != without }.map { it.copy(shape = it.shape.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) })
                 focusPart = null
+                partPast = partPast + PartStep(o, objects[now], m.origin)
                 commitPlate(); plateDirty(); dropUnused(o.allFiles)
+                val name = o.parts.getOrNull(if (without >= 0) without else h.part)?.name ?: "The part"
+                val made = files.map { it.absolutePath }
+                val said = if (without >= 0) "$name is taken out" else "$name is moved"
+                toastUndo = said to { undoPart(o.id, made) }; toast = said
             } catch (e: Exception) {
                 if (objects.none { x -> files.any { it.absolutePath in x.sources } }) files.forEach { it.delete() }
                 toast = "That didn't work. The model is as it was."
@@ -3450,7 +3495,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 sheet = Sheet.None; artDraft = null
             } else {
                 val o = objects.firstOrNull { it.id == d.on } ?: return@launch
-                val art = Art(out.absolutePath, name, ratio, if (d.svg != null) null else d.text, d.font, d.gap, d.align, d.bold, d.wrap && !coloured, inks = inks)
+                val art = Art(out.absolutePath, name, ratio, if (d.svg != null) null else d.text, d.font, d.gap, d.align, d.bold, d.wrap, inks = inks)
                 if (d.edit < 0) prefs.edit().putBoolean("art_wrap", d.wrap).apply()
                 kept = true
                 if (d.edit >= 0) {
@@ -3528,11 +3573,13 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val flat = e.shape; val art = flat.art!!
                 val stamp = "${System.currentTimeMillis()}_${fileShapes.incrementAndGet()}"
                 val out = File(modelsDir, "${stamp}_bent.stl"); val show = if (e.kind == "part") null else File(modelsDir, "${stamp}_level.stl")
+                val inks = art.inks.indices.map { File(modelsDir, "${stamp}_bent_${it + 1}.stl").absolutePath }
                 val sign = if (e.kind == "part") 1f else -1f
                 fun floats(a: FloatArray) = JSONArray().apply { a.forEach { put(it.toDouble()) } }
                 val req = JSONObject().put("paths", JSONArray(o.sources)).put("xf", floats(o.xf)).put("file", art.file).put("m", floats(flat.m))
                     .put("at", floats(floatArrayOf(flat.x, flat.y, flat.z))).put("lift", ((flat.size(o.xf)[2] / 2 - ART_SINK) * sign + art.lift).toDouble()).put("out", out.absolutePath)
                 if (o.pick >= 0) req.put("object", o.pick)
+                if (inks.isNotEmpty()) req.put("pieces", JSONArray().apply { art.inks.forEachIndexed { n, k -> put(JSONObject().put("file", k.file).put("out", inks[n])) } })
                 if (show != null) req.put("show", show.absolutePath).put("top", 0.05)
                 val r = withContext(engine) { runCatching { JSONObject(OrcaCore.wrapArt(req.toString())) }.getOrElse { JSONObject().put("error", "That didn't work") } }
                 // it may have been moved on or taken away meanwhile, on this model or a copy of it
@@ -3540,11 +3587,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val shape = if (r.optBoolean("ok")) {
                     fun at(j: JSONObject, key: String, n: Int) = j.getJSONArray(key).let { a -> FloatArray(n) { a.getDouble(it).toFloat() } }
                     val p = at(r, "at", 3); val seat = r.getJSONObject("seat"); val s = at(seat, "at", 3)
-                    MadeShape(flat.form, at(seat, "m", 9), s[0], s[1], s[2], art, Skin(out.absolutePath, show?.absolutePath, at(r, "m", 9), p[0], p[1], p[2]))
+                    MadeShape(flat.form, at(seat, "m", 9), s[0], s[1], s[2], art, Skin(out.absolutePath, show?.absolutePath, at(r, "m", 9), p[0], p[1], p[2], inks))
                 } else { if (there) toast = r.optString("error"); flat.with(art.copy(wrap = false, lift = 0f), null) }
-                if (!there) { out.delete(); show?.delete(); continue }
+                if (!there) { out.delete(); show?.delete(); inks.forEach { File(it).delete() }; continue }
                 for (x in objects.filter { x -> x.extras.any { it.shape === flat } })
                     update(x.id) { y -> y.copy(extras = y.extras.map { if (it.shape === flat) it.copy(shape = shape) else it }) }
+                // that isn't a change of the person's: a part moved before it can still be put back
+                fun PlacedObject.bent() = if (extras.none { it.shape === flat }) this else copy(extras = extras.map { if (it.shape === flat) it.copy(shape = shape) else it })
+                partPast = partPast.map { p -> PartStep(p.before.bent(), p.after.bent(), p.middle) }
                 persistPlate()
             }
         }
@@ -3839,7 +3889,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                                     .put("config", JSONObject().apply { if (k.slot >= 0) put("extruder", "${k.slot.coerceAtMost(slots.size - 1) + 1}") })) })
                             }
                             sh.skin?.let { k ->
-                                put("skin", JSONObject().put("paths", JSONArray(k.files)).put("m", JSONArray().apply { k.m.forEach { put(it.toDouble()) } })
+                                put("skin", JSONObject().put("paths", JSONArray(listOfNotNull(k.file, k.show))).apply { if (k.inks.isNotEmpty()) put("inks", JSONArray().apply { k.inks.forEach { put(JSONObject().put("file", it)) } }) }.put("m", JSONArray().apply { k.m.forEach { put(it.toDouble()) } })
                                     .put("at", JSONArray().put(k.x.toDouble()).put(k.y.toDouble()).put(k.z.toDouble())))
                             }
                         })
@@ -3854,6 +3904,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         prefs.edit().putString("plate", a.toString()).apply()
         saveTower()
         touchProject()
+        prunePartPast()
     }
 
     /**
@@ -3911,11 +3962,13 @@ class AppState(app: Application) : AndroidViewModel(app) {
                         } } } ?: emptyList())
                 }
                 val skin = sh.optJSONObject("skin")?.let { k ->
-                    val files = k.optJSONArray("paths").strings().map { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
+                    fun found(p: String) = File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name)
+                    val files = k.optJSONArray("paths").strings().map { found(it) }
+                    val inks = k.optJSONArray("inks")?.let { q -> List(q.length()) { found(q.optJSONObject(it)?.optString("file").orEmpty()) } } ?: emptyList()
                     val by = k.optJSONArray("m")?.takeIf { it.length() == 9 }; val to = k.optJSONArray("at")?.takeIf { it.length() == 3 }
                     // without its files it is bent again
-                    if (by == null || to == null || files.isEmpty() || !files.all { it.exists() }) null
-                    else Skin(files[0].absolutePath, files.getOrNull(1)?.absolutePath, FloatArray(9) { by.optDouble(it, 0.0).toFloat() }, to.optDouble(0, 0.0).toFloat(), to.optDouble(1, 0.0).toFloat(), to.optDouble(2, 0.0).toFloat())
+                    if (by == null || to == null || files.isEmpty() || !(files + inks).all { it.isFile } || inks.size != art?.inks.orEmpty().size) null
+                    else Skin(files[0].absolutePath, files.getOrNull(1)?.absolutePath, FloatArray(9) { by.optDouble(it, 0.0).toFloat() }, to.optDouble(0, 0.0).toFloat(), to.optDouble(1, 0.0).toFloat(), to.optDouble(2, 0.0).toFloat(), inks.map { it.absolutePath })
                 }
                 ModelExtra(sh.optString("name"), sh.optString("kind", "modifier"),
                     MadeShape(sh.optString("form", "box"), FloatArray(9) { to.optDouble(it, 0.0).toFloat() }, at.optDouble(0, 0.0).toFloat(), at.optDouble(1, 0.0).toFloat(), at.optDouble(2, 0.0).toFloat(), art, skin),

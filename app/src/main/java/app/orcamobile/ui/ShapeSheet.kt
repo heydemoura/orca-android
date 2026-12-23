@@ -169,6 +169,7 @@ private fun ArtForm(s: AppState, o: PlacedObject, index: Int, e: ModelExtra) {
             Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Change the text or font")
         }
     }
+    e.shape?.art?.let { a -> AppSwitchRow("Follow the surface", "It bends round the model instead of lying flat.", a.wrap) { s.setWrap(o, index, it) } }
     val inks = e.shape.art?.inks.orEmpty()
     if (inks.isNotEmpty()) {
         SectionLabel("Its colours and their filaments")
@@ -183,7 +184,6 @@ private fun ArtForm(s: AppState, o: PlacedObject, index: Int, e: ModelExtra) {
         }
         return
     }
-    e.shape?.art?.let { a -> AppSwitchRow("Follow the surface", "It bends round the model instead of lying flat.", a.wrap) { s.setWrap(o, index, it) } }
     if (e.kind != "part") { Hint("It is cut into the model."); return }
     if (s.slots.size < 2) { Hint("It prints with the filament of the model. Add a second filament to give it a colour of its own."); return }
     SectionLabel("Its filament")
@@ -391,7 +391,7 @@ private fun PartSheet(s: AppState, o: PlacedObject, h: PartHold, modifier: Modif
     if (asking) AlertDialog(
         onDismissRequest = { asking = false },
         title = { Text("Take $name out?") },
-        text = { Text("The model is left without this part and the text on it. That can't be undone.") },
+        text = { Text("The model is left without this part and the text on it.") },
         confirmButton = { TextButton(onClick = { asking = false; s.removePart() }) { Text("Take it out") } },
         dismissButton = { TextButton(onClick = { asking = false }) { Text("Keep it") } },
     )

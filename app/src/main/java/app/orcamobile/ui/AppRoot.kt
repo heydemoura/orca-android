@@ -64,7 +64,13 @@ import kotlin.math.roundToInt
 fun AppRoot(s: AppState) {
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(s.toast) {
-        s.toast?.let { snackbar.showSnackbar(it); s.toast = null }
+        s.toast?.let {
+            val undo = s.toastUndo?.takeIf { u -> u.first == it }?.second
+            // one with a button stays longer: there is something to decide
+            if (undo == null) snackbar.showSnackbar(it)
+            else if (snackbar.showSnackbar(it, "Undo", withDismissAction = true, duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) (s.toastUndo?.takeIf { u -> u.first == it }?.second ?: undo)()
+            s.toast = null
+        }
     }
     // A slice or an upload goes on with the screen off or another app in front (see Work). While it is being
     // watched the screen stays lit, and Android (13 on) is asked, once, whether the app may show how far the job

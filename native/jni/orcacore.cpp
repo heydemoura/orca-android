@@ -1030,11 +1030,16 @@ void add_made_shape(ModelObject& mo, const json& given, size_t filaments)
     json sh = given;
     if (sh.is_object() && sh.value("kind", std::string()) == "part" && sh.contains("inks") && sh["inks"].is_array() && !sh["inks"].empty()) {
         const json inks = sh["inks"];
-        sh.erase("inks"); sh.erase("skin");
+        sh.erase("inks");
+        // one that follows the surface has each colour bent as well, all in the frame of the bent whole
+        json bent = json::array();
+        if (sh.contains("skin") && sh["skin"].is_object() && sh["skin"].contains("inks") && sh["skin"]["inks"].is_array()) bent = sh["skin"]["inks"];
+        if (bent.size() == inks.size()) { sh["m"] = sh["skin"]["m"]; sh["at"] = sh["skin"]["at"]; }
+        sh.erase("skin");
         size_t n = 0;
         for (const json& ink : inks) {
             json one = sh;
-            one["file"] = ink.at("file");
+            one["file"] = (bent.size() == inks.size() ? bent[n] : ink).at("file");
             one["name"] = sh.value("name", std::string()) + " " + std::to_string(++n);
             if (!one.contains("config") || !one["config"].is_object()) one["config"] = json::object();
             if (ink.contains("config")) one["config"].update(ink["config"]);
@@ -5953,14 +5958,23 @@ FN(wrapArt)(JNIEnv* env, jobject, jstring jreq)
         // out is where the reader is: the text runs the way round that has it on its left
         if (spot(0.).second.y() < 0.) sense = -1.;
 
+        // the colours of a drawing, in the frame of the whole
+        std::vector<std::pair<indexed_triangle_set, std::string>> pieces;
+        if (req.contains("pieces")) for (const json& piece : req["pieces"]) {
+            TriangleMesh one;
+            if (!one.ReadSTLFile(piece.at("file").get<std::string>().c_str()) || one.empty()) throw Slic3r::RuntimeError("Couldn't read a colour of the drawing");
+            pieces.emplace_back(one.its, piece.at("out").get<std::string>());
+        }
         indexed_triangle_set flat = art.its;
         const auto unit = bounding_box(flat);
         // fine enough for the bend not to show; coarser where that would be too much for a phone
         double most = std::clamp(size.y() / 12., 0.35, 1.5);
         indexed_triangle_set its;
-        for (int k = 0; k < 6; ++k, most *= 1.6) {
-            its = finer(flat, [&](const Vec3f& a, const Vec3f& b) { return Vec3d((b - a).cast<double>().cwiseProduct(size)).norm(); }, most, 260000);
-            if (its.indices.size() <= 260000) break;
+        auto apart = [&](const Vec3f& a, const Vec3f& b) { return Vec3d((b - a).cast<double>().cwiseProduct(size)).norm(); };
+        for (int k = 0; k < 6; ++k) {
+            its = finer(flat, apart, most, 260000);
+            if (its.indices.size() <= 260000 || k == 5) break;
+            most *= 1.6;
         }
         if (its.indices.size() > 600000) return out(env, err("This is too detailed to follow a surface on a phone"));
         const double beyond = size.y() + 1.;
@@ -5978,7 +5992,7 @@ FN(wrapArt)(JNIEnv* env, jobject, jstring jreq)
             }
             return it->second;
         };
-        auto bent = [&](double top) {
+        auto bent = [&](const indexed_triangle_set& its, double top) {
             indexed_triangle_set r;
             r.indices = its.indices;
             r.vertices.reserve(its.vertices.size());
@@ -5990,7 +6004,7 @@ FN(wrapArt)(JNIEnv* env, jobject, jstring jreq)
             if (m.determinant() < 0.) for (Vec3i32& f : r.indices) std::swap(f[1], f[2]);
             return r;
         };
-        indexed_triangle_set whole = bent(std::numeric_limits<double>::max());
+        indexed_triangle_set whole = bent(its, std::numeric_limits<double>::max());
         const auto wide = bounding_box(whole);
         const Vec3d mid = (wide.min.cast<double>() + wide.max.cast<double>()) * 0.5, span = (wide.max.cast<double>() - wide.min.cast<double>()).cwiseMax(Vec3d(1e-4, 1e-4, 1e-4));
         auto put = [&](indexed_triangle_set mesh, const std::string& path) {
@@ -6001,7 +6015,8 @@ FN(wrapArt)(JNIEnv* env, jobject, jstring jreq)
         };
         const size_t triangles = whole.indices.size();
         put(std::move(whole), req.at("out").get<std::string>());
-        if (req.contains("show")) put(bent(req.value("top", 0.05)), req["show"].get<std::string>());
+        if (req.contains("show")) put(bent(its, req.value("top", 0.05)), req["show"].get<std::string>());
+        for (const auto& [mesh, path] : pieces) put(bent(finer(mesh, apart, most, 600000), std::numeric_limits<double>::max()), path);
 
         // the same text lying flat where the line begins: what it is moved on from
         const auto [p, n] = spot(0.);

@@ -376,7 +376,7 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     if (leans && (o.ranges.isNotEmpty() || drawn)) Hint("The top part will stand another way than it did, so it loses its " +
         listOfNotNull(if (o.ranges.isEmpty()) null else "height ranges", if (drawn) "layer heights drawn by hand" else null).joinToString(" and ") + ".")
     // its shapes go with the pieces they reach into
-    if (o.extras.any { e -> e.kind == "part" && cut.sides(o, e.shape) == (true to true) }) Hint("The pieces come without the raised text or drawing the cut goes through.")
+    if (o.extras.any { e -> e.kind == "part" && cut.sides(o, e.shape) == (true to true) }) Hint("Raised text and drawings the cut goes through are cut with the model.")
 }
 
 /** The connectors of a cut: what they are, how big, how many. Where they go is shown on the model, and changed on a drawing of the cut face. */
