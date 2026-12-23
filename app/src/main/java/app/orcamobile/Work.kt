@@ -190,6 +190,10 @@ class WorkService : Service() {
             PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
+        /** Opens the page of the printer. */
+        fun printerPage(ctx: Context): PendingIntent = PendingIntent.getActivity(ctx, 2, Intent(ctx, MainActivity::class.java).setAction(OPEN_PRINTER)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
         /** How a job ended, for someone who was not looking. Shown only where notifications are allowed. */
         fun tell(ctx: Context, title: String, text: String) {
             channels(ctx)
@@ -206,8 +210,7 @@ class WorkService : Service() {
         /** What became of a print on the printer (see [PrintWatch]). It stays until it is tapped or wiped away. */
         fun tellPrint(ctx: Context, title: String, text: String) {
             channels(ctx)
-            val page = PendingIntent.getActivity(ctx, 2, Intent(ctx, MainActivity::class.java).setAction(OPEN_PRINTER)
-                .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val page = printerPage(ctx)
             val n = NotificationCompat.Builder(ctx, CHANNEL_PRINT)
                 .setSmallIcon(R.drawable.ic_stat_work)
                 .setContentTitle(title).setContentText(text)
@@ -217,6 +220,9 @@ class WorkService : Service() {
                 .build()
             runCatching { ctx.getSystemService(NotificationManager::class.java).notify(PRINT, n) }
         }
+
+        /** What was told of a print is no longer so: it goes on after a pause. */
+        fun untellPrint(ctx: Context) { runCatching { ctx.getSystemService(NotificationManager::class.java).cancel(PRINT) } }
 
         /** The app is being looked at: what the last notification said is on the screen. */
         fun seen(ctx: Context) { runCatching { ctx.getSystemService(NotificationManager::class.java).cancel(DONE) } }

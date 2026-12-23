@@ -7,6 +7,9 @@
     <!-- a slice or an upload goes on when the screen is off or another app is open (WorkService) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- the print on the printer is followed in the notifications (PrintLive), as a Live Update from Android 16 on -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- a print that is being watched is watched again after the phone was restarted (PrintWatch) -->
@@ -47,6 +50,7 @@
             </intent-filter>
         </activity>
         <service android:name=".WorkService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".PrintLive" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <receiver android:name=".PrintWatchReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
