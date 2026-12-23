@@ -3267,11 +3267,11 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun openPart(part: Int, tab: ShapeTab = ShapeTab.Place) {
         val o = selected ?: return
         if (busy != null || slicing || part !in o.parts.indices) return
-        partHold?.takeIf { it.id == o.id }?.let { partHold = PartHold(it.id, part, it.parts); return }
+        partHold?.takeIf { it.id == o.id }?.let { partHold = PartHold(it.id, part, it.parts, it.on); return }
         viewModelScope.launch {
             busy = "Taking ${o.parts[part].name} in hand"
             try {
-                val held = withContext(Dispatchers.IO) {
+                val (held, on) = withContext(Dispatchers.IO) {
                     val dir = File(getApplication<Application>().cacheDir, "parts").apply { deleteRecursively(); mkdirs() }
                     val stamp = System.nanoTime()
                     o.mesh.pieces.associate { (i, mesh) ->
@@ -3279,10 +3279,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
                         MadeShape.writeUnit(mesh, f)
                         val shape = MadeShape("mesh", Mat3.scale(max(1e-3f, b[3] - b[0]), max(1e-3f, b[4] - b[1]), max(1e-3f, b[5] - b[2])), c[0], c[1], c[2], Art(f.absolutePath, "", 1f))
                         i to HeldPart(mesh, shape, shape)
-                    }
+                    } to o.extras.withIndex().filter { it.value.shape.onFace }.associate { (k, e) -> k to o.mesh.pieces.minBy { it.second.distance2(e.shape.x, e.shape.y, e.shape.z) }.first }
                 }
                 if (part !in held || objects.none { it === o }) return@launch
-                partHold = PartHold(o.id, part, held)
+                partHold = PartHold(o.id, part, held, on)
                 shapeLifts = false; shapeIndex = -1; shapeTab = tab; sheet = Sheet.Shape
             } catch (e: Exception) { toast = "This part can't be moved" } finally { busy = null }
         }
@@ -3291,7 +3291,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** The part in hand another size, place or turn; null puts it back where the model has it. */
     fun setPart(shape: MadeShape?) {
         val h = partHold ?: return; val p = h.parts[h.part] ?: return
-        partHold = PartHold(h.id, h.part, h.parts + (h.part to HeldPart(p.mesh, p.was, shape ?: p.was)))
+        partHold = PartHold(h.id, h.part, h.parts + (h.part to HeldPart(p.mesh, p.was, shape ?: p.was)), h.on)
     }
 
     /** The sheet for a shape or a part is done with: what was moved stays there. */
@@ -3328,7 +3328,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 objects[now] = o.copy(sources = files.map { it.absolutePath }, pick = -1, mesh = m.mesh, x = o.x + shift[0], y = o.y + shift[1], rb = m.mesh.rotatedBounds(o.xf),
                     parts = m.parts.mapIndexed { i, p -> p.copy(name = o.parts.getOrNull(from[i])?.name ?: p.name) }, partSlots = from.map { o.partSlot(it) },
                     paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks,
-                    stance = o.stance?.let { carried(o, it, shift) }, partSettings = from.map { o.settingsOf(it) }, extras = o.extras.map { it.copy(shape = it.shape.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) })
+                    stance = o.stance?.let { carried(o, it, shift) }, partSettings = from.map { o.settingsOf(it) },
+                    // the text on a part goes with it, also when that is taken out
+                    extras = h.carried(o.extras).filterIndexed { i, _ -> without < 0 || h.on[i] != without }.map { it.copy(shape = it.shape.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) })
                 focusPart = null
                 commitPlate(); plateDirty(); dropUnused(o.allFiles)
             } catch (e: Exception) {

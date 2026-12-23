@@ -91,6 +91,29 @@ class Mesh(val triangles: FloatArray, val runs: IntArray = intArrayOf(0, 0, tria
         return if (area < 1e-12) floatArrayOf(v[t * 9], v[t * 9 + 1], v[t * 9 + 2]) else FloatArray(3) { (sum[it] / area).toFloat() }
     }
 
+    /** How far the point is from the surface, squared. */
+    fun distance2(x: Float, y: Float, z: Float): Float {
+        val v = triangles; var best = Float.MAX_VALUE
+        val p = floatArrayOf(x, y, z); val a = FloatArray(3); val b = FloatArray(3); val w = FloatArray(3)
+        fun dot(p: FloatArray, q: FloatArray) = p[0] * q[0] + p[1] * q[1] + p[2] * q[2]
+        for (t in 0 until triangleCount) {
+            val o = t * 9
+            for (k in 0..2) { a[k] = v[o + 3 + k] - v[o + k]; b[k] = v[o + 6 + k] - v[o + k]; w[k] = p[k] - v[o + k] }
+            val aa = dot(a, a); val ab = dot(a, b); val bb = dot(b, b); val aw = dot(a, w); val bw = dot(b, w); val ww = dot(w, w)
+            fun at(s: Float, u: Float) = s * s * aa + 2 * s * u * ab + u * u * bb - 2 * s * aw - 2 * u * bw + ww
+            val k = aa * bb - ab * ab
+            val s = if (k > 1e-12f) (bb * aw - ab * bw) / k else -1f; val u = if (k > 1e-12f) (aa * bw - ab * aw) / k else -1f
+            val d = if (s >= 0f && u >= 0f && s + u <= 1f) at(s, u) else {
+                // beside it: the nearest of its three sides counts
+                val s1 = if (aa > 0f) (aw / aa).coerceIn(0f, 1f) else 0f; val u1 = if (bb > 0f) (bw / bb).coerceIn(0f, 1f) else 0f
+                val cc = aa - 2 * ab + bb; val r = if (cc > 0f) ((aa - ab - aw + bw) / cc).coerceIn(0f, 1f) else 0f
+                minOf(at(s1, 0f), at(0f, u1), at(1f - r, r))
+            }
+            if (d < best) best = d
+        }
+        return best
+    }
+
     /** The part of the model triangle [t] belongs to. */
     fun partOf(t: Int): Int {
         var i = 0; var end = 0
@@ -402,9 +425,20 @@ class HeldPart(val mesh: Mesh, val was: MadeShape, val now: MadeShape) {
     val at: FloatArray get() = Mat3.apply(by, was.x, was.y, was.z).let { floatArrayOf(now.x - it[0], now.y - it[1], now.z - it[2]) }
 }
 
-/** The parts of model [id] while one of them, [part], is in hand. Nothing about the model changes until they are let go. */
-class PartHold(val id: Long, val part: Int, val parts: Map<Int, HeldPart>) {
+/**
+ * The parts of model [id] while one of them, [part], is in hand. Nothing about the model changes until they are let go.
+ * [on]: which part each text or drawing on the model lies on, by its place among the extras.
+ */
+class PartHold(val id: Long, val part: Int, val parts: Map<Int, HeldPart>, val on: Map<Int, Int> = emptyMap()) {
     val moved: Boolean get() = parts.values.any { it.moved }
+
+    /** What the model has besides its parts, the text and drawings where their part has taken them. */
+    fun carried(extras: List<ModelExtra>): List<ModelExtra> = extras.mapIndexed { i, e ->
+        val p = on[i]?.let { parts[it] }?.takeIf { it.moved } ?: return@mapIndexed e
+        val s = e.shape; val by = p.by; val at = p.at; val q = Mat3.apply(by, s.x, s.y, s.z)
+        // what is bent round the part lies flat until the part is let go, and is bent afresh then
+        e.copy(shape = MadeShape(s.form, Mat3.mulRaw(by, s.m), q[0] + at[0], q[1] + at[1], q[2] + at[2], s.art))
+    }
 }
 
 /**

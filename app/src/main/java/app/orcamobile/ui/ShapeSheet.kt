@@ -385,7 +385,7 @@ private fun PartSheet(s: AppState, o: PlacedObject, h: PartHold, modifier: Modif
                 ShapeTab.Turn -> TurnTab(s, o, p.now, "It turns about its own middle.") { s.setPart(it) }
                 else -> PlaceTab(s, o, p.now, {}) { s.setPart(it) }
             }
-            Hint("Tap another part to move that one. Text and shapes on the model stay where they are. The model is put down on the plate again when you are done.")
+            Hint("Tap another part to move that one. Text on a part goes with it; modifiers and other shapes stay where they are. The model is put down on the plate again when you are done.")
         }
     }
     if (asking) AlertDialog(

@@ -318,7 +318,8 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     mirrored = o.mirrored,
                     box = worldBox(o, bed),
                 ))
-            } + objs.flatMap { o ->
+            } + objs.flatMap { m ->
+                val o = if (hold != null && m.id == hold.id) m.copy(extras = hold.carried(m.extras)) else m
                 artObjects(o, o.xf, floatArrayOf(o.x - bed.originX + dx, o.y - bed.originY + dy, o.lift), colors, dark, if (o.id == sel && s.sheet == Sheet.Shape) s.shapeIndex else -1)
             }
             val others = if (!all) emptyList() else s.plates.indices.filter { it != s.plateAt }.mapNotNull { i -> beside[s.plates[i].id]?.let { s.plateOffset(i) to it } }

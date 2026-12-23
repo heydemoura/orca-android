@@ -90,7 +90,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   a model taken apart, are in their place there from the start. None of it changes the plates or the print, no plate has to be
   sliced again for it, and it travels in the project's 3MF file the way the desktop keeps it, both ways (`Assembly.kt`, `AssemblyScreen.kt`).
 * **Moving a part of a model** (Model settings, the part, Size and place): drag it with a finger or set its place, turn and
-  size, tap another part to go on with that one, or take a part out. What is painted on a part goes with it, and the
+  size, tap another part to go on with that one, or take a part out. What is painted or written on a part goes with it, and the
   others stay where they are. The model's files are written anew when it is done (`splitMesh` with `moves`).
 * **Measure** (More, or the ruler in the assembly view): tap a corner, an edge, the rim or wall of a hole, or a face for its
   length, diameter or area; tap a second one, on the same model or another, for the distance between them, along X, Y
@@ -435,7 +435,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   heights that were drawn or set for a height range (said after the cut).
 * The assembly view shows and moves whole models: the parts of one model can be spread apart there, but are moved on the plate.
   Text and drawings raised on a model can't be measured, nor can a model of more than 1.5 million triangles.
-* Moving a part: text, drawings and shapes on the model stay where they are, and it can't be undone after Done.
+* Moving a part: modifiers, cut-outs and support shapes stay where they are, and it can't be undone after Done.
 * Text and drawings: text inside an SVG has to be turned into paths first. A gradient prints in the one colour in its middle, and a
   drawing in its colours lies flat: it can't follow a round surface. In a 3MF they travel as shapes, each colour as one of
   its own: the words can't be changed after opening it.
