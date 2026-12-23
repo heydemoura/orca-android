@@ -13,9 +13,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.outlined.Compress
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Thermostat
+import androidx.compose.material.icons.outlined.TurnRight
+import androidx.compose.material.icons.outlined.Vibration
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.WaterDrop
 import androidx.compose.material.icons.outlined.Waves
@@ -59,13 +62,18 @@ private fun icon(t: CalibTest): ImageVector = when (t) {
     CalibTest.Retraction -> Icons.Outlined.SwapVert
     CalibTest.MaxFlow -> Icons.Outlined.Speed
     CalibTest.Vfa -> Icons.Outlined.Waves
+    CalibTest.Cornering -> Icons.Outlined.TurnRight
+    CalibTest.ShaperFreq -> Icons.Outlined.GraphicEq
+    CalibTest.ShaperDamp -> Icons.Outlined.Vibration
 }
 
 @Composable
 private fun ColumnScope.CalibList(s: AppState) {
-    SheetTitle("Calibration", "Test prints that find a filament's best values")
+    SheetTitle("Calibration", "Test prints that find the best values")
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
-        for (t in CalibTest.entries) {
+        for ((at, t) in CalibTest.entries.withIndex()) {
+            if (at == 0 || t.ofPrinter != CalibTest.entries[at - 1].ofPrinter)
+                Box(Modifier.padding(horizontal = 16.dp)) { SectionLabel(if (t.ofPrinter) "For the printer" else "For the filament") }
             Row(
                 Modifier.fillMaxWidth().clickable(onClickLabel = "Open ${t.title}") { s.calibPage = t.id }.heightIn(min = 72.dp).padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -81,7 +89,7 @@ private fun ColumnScope.CalibList(s: AppState) {
         }
         Box(Modifier.padding(horizontal = 8.dp, vertical = 8.dp)) {
             Hint2("Each test is a print of its own, sliced with the printer, the process and the filament in use. Your plate stays as it is. " +
-                "The order above is the one Orca runs them in: a later test builds on what an earlier one found.")
+                "Each group is in the order to run it: a later test builds on what an earlier one found.")
         }
         Spacer(Modifier.height(16.dp))
     }
@@ -95,6 +103,9 @@ private fun intro(t: CalibTest) = when (t) {
     CalibTest.Retraction -> "Two posts the nozzle travels between on every layer. The pull-back before each travel grows by one step with every millimetre of height, until no strings are left between the posts."
     CalibTest.MaxFlow -> "A single wall printed as one spiral, faster with every millimetre. Where the nozzle can't melt the filament fast enough any more, the wall turns dull and rough or lines go missing."
     CalibTest.Vfa -> "A tower whose outer wall is printed faster band by band. Fine upright ripples at some speeds come from the printer's belts and motors: the test shows which speeds to keep outer walls away from."
+    CalibTest.Cornering -> "The faster the nozzle may take a corner, the quicker the print and the rounder the corner. The tower takes its corners a little faster with every layer, to show how far this printer can go."
+    CalibTest.ShaperFreq -> "A printer that turns sharply swings, and the swing shows as ripples after every corner. Input shaping cancels it, once it knows how fast the printer swings along X and along Y. A printer that measures this with a sensor does it better by itself."
+    CalibTest.ShaperDamp -> "The second half of input shaping: how quickly the swing dies down. Print it once the frequency test has given its two frequencies."
 }
 
 /** How the finished print is read. */
@@ -110,6 +121,9 @@ private fun howToRead(t: CalibTest, v: CalibValues) = when (t) {
     CalibTest.MaxFlow -> "Find the height where the wall starts to fail: a dull or rough surface, thin or missing lines. Measure it up from the plate."
     CalibTest.Vfa -> "Hold the tower against the light. The lowest band was printed at ${Calib.num(v.start)} mm/s and each band above it ${Calib.num(v.step)} mm/s faster. " +
         "Outer walls look best at the speeds of the clean bands: set the outer wall speed under Process to one of them."
+    CalibTest.Cornering -> "Look along the tower's corners from the plate up. Find the height where they start to lose their sharpness, and measure it up from the plate."
+    CalibTest.ShaperFreq -> "Ripples follow the corners and fade along the wall. The tower has a side marked X and one marked Y. On each, find the height where the ripples are weakest and measure it up from the plate."
+    CalibTest.ShaperDamp -> "Read it like the frequency test: on the side marked X and on the one marked Y, find the height where the ripples after the corners are weakest, and measure it up from the plate."
 }
 
 /** What the filament has in use for the thing a test is about. */
@@ -120,6 +134,17 @@ private fun inUse(t: CalibTest, f: CalibFacts): String? = when (t) {
     CalibTest.Retraction -> "Retraction now: ${Calib.num(f.retraction, 2)} mm."
     CalibTest.MaxFlow -> if (f.maxFlow > 0) "Max volumetric speed now: ${Calib.num(f.maxFlow, 1)} mm³/s." else null
     CalibTest.Vfa -> null
+    CalibTest.Cornering -> f.motion.run {
+        if (jd) "Junction deviation is limited to ${Calib.num(maxJd)} mm now."
+        else "Jerk is limited to ${Calib.num(maxJerk, 1)} mm/s now" + (if (jerk > 0) ", and the process asks for ${Calib.num(jerk, 1)}." else ". The process asks for none, so the printer uses its own.")
+    }
+    CalibTest.ShaperFreq, CalibTest.ShaperDamp -> if (!f.motion.canShape || f.motion.bbl) null else f.motion.shaper.let { on ->
+        if (on == null) "The profile sets no input shaping now: the printer uses its own."
+        else {
+            fun pair(x: Double, y: Double, unit: String, d: Int) = if (x == 0.0 && y == 0.0) "the printer's own" else if (x == y) "${Calib.num(x, d)}$unit" else "X ${Calib.num(x, d)}$unit, Y ${Calib.num(y, d)}$unit"
+            "In use now: ${Calib.shaperName(on.type)}. Frequency: ${pair(on.freqX, on.freqY, " Hz", 1)}. Damping: ${pair(on.dampX, on.dampY, "", 3)}."
+        }
+    }
 }
 
 @Composable
@@ -132,7 +157,9 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
     var unread by remember { mutableStateOf(false) }
     // a result put to use changes what the filament says: asked again whenever its edits change
     val edits = filament.overrides.toMap()
-    LaunchedEffect(slot, filament.preset, edits) { val got = s.calibFacts(slot); if (got != null) facts = got; unread = got == null }
+    val printerEdits = s.overrides["printer"]!!.toMap()
+    val processEdits = s.overrides["print"]!!.toMap()
+    LaunchedEffect(slot, filament.preset, edits, printerEdits, processEdits) { val got = s.calibFacts(slot); if (got != null) facts = got; unread = got == null }
 
     SheetTitle(test.title, if (several) "Filament ${slot + 1} · ${slotName(s, slot)}" else slotName(s, slot), onBack = { s.calibPage = null })
     val f = facts
@@ -145,27 +172,31 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
 
     // The range of a temperature test is the material's, so each material keeps its own while the app runs. What the
     // test was last sliced with comes back as the start, where it was sliced for the same material.
-    val formKey = if (test == CalibTest.Temp) "${test.id}:${f.type}" else test.id
+    // The tests that depend on the printer's firmware keep theirs by printer.
+    val motion = test == CalibTest.Cornering || test.shaper
+    val formKey = if (test == CalibTest.Temp) "${test.id}:${f.type}" else if (motion) motionForm(s, test) else test.id
     val rec = s.calibRecords[test.id]
-    val v = s.calibForms[formKey] ?: rec?.values?.takeIf { test != CalibTest.Temp || rec.material == f.type } ?: Calib.defaults(test, f)
+    val v = (s.calibForms[formKey] ?: rec?.values?.takeIf { (test != CalibTest.Temp || rec.material == f.type) && (!motion || rec.printer == s.printerPreset) })
+        ?.takeIf { Calib.suits(test, it, f.motion) } ?: Calib.defaults(test, f)
     // goes up when the values change by something other than typing, so the fields show them
     var retyped by remember { mutableIntStateOf(0) }
     fun set(next: CalibValues, fields: Boolean = false) { s.calibForms[formKey] = next; if (fields) retyped++ }
     val fieldsKey = Triple(formKey, retyped, slot)
     val methods = Calib.methods(test)
 
-    val wrong = Calib.problem(test, v)
+    val unsuited = Calib.unsuited(test, f)
+    val wrong = Calib.problem(test, v, f.motion.jd)
     val tall = if (wrong == null) Calib.height(test, v, f) else 0.0
     val tooTall = tall > f.bedH + 0.01
-    val canSlice = wrong == null && !tooTall && !f.belt && s.coreReady
+    val canSlice = wrong == null && !tooTall && unsuited == null && s.coreReady
 
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
         Text(intro(test), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         inUse(test, f)?.let { Text(it, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        if (f.belt) Text("The calibration tests aren't adapted to belt printers in this app yet.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        if (unsuited != null) Text(unsuited, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
 
         if (several) {
-            SectionLabel("Filament to test")
+            SectionLabel(if (test.ofPrinter) "Filament to print it with" else "Filament to test")
             SlotPicker(s, slot) { s.calibSlot = it }
         }
 
@@ -175,7 +206,19 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
             if (test == CalibTest.Pa) Text(methods.firstOrNull { it.id == v.method }?.about.orEmpty(), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
-        if (test != CalibTest.Flow) {
+        val towers = Calib.towers(test)
+        if (towers.isNotEmpty()) {
+            SectionLabel("Which tower")
+            Choices(towers.mapIndexed { i, t -> "$i" to t.label }, "${v.model}") { set(v.copy(model = it.toInt())) }
+            Text(towers.getOrNull(v.model)?.about.orEmpty(), Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (test.shaper && f.motion.shapers.size > 1) {
+            SectionLabel("Kind of shaper")
+            Choices(f.motion.shapers.map { it to Calib.shaperName(it) }, v.shaper) { set(v.copy(shaper = it)) }
+        }
+
+        if (motion) MotionValues(test, v, f, fieldsKey) { set(it) }
+        else if (test != CalibTest.Flow) {
             SectionLabel("Values")
             if (test == CalibTest.Pa) {
                 // the desktop asks for the extruder too: all it changes is the range the test starts from
@@ -197,8 +240,8 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
         }
         Text(said ?: Calib.summary(test, v, f), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall,
             color = if (said != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-        if (test != CalibTest.Flow && v != Calib.defaults(test, f, v.method, v.bowden))
-            TextButton(onClick = { set(Calib.defaults(test, f, v.method, v.bowden).copy(resize = v.resize, numbers = v.numbers), fields = true) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Back to Orca's values") }
+        if (test != CalibTest.Flow && v.copy(model = 0) != Calib.defaults(test, f, v.method, v.bowden))
+            TextButton(onClick = { set(Calib.defaults(test, f, v.method, v.bowden).copy(resize = v.resize, numbers = v.numbers, model = v.model), fields = true) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Back to Orca's values") }
 
         // sized for the nozzle or as drawn: only a question where the two differ
         if ((test == CalibTest.Temp || test == CalibTest.Vfa) && kotlin.math.abs(f.nozzle - 0.4) > 0.005)
@@ -208,11 +251,14 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
         if (test == CalibTest.Pa && v.method == "line")
             AppSwitchRow("Write the values", "Every other line gets its value printed beside it.", v.numbers) { set(v.copy(numbers = it)) }
 
+        for (c in if (unsuited == null) Calib.cautions(test, v, f) else emptyList()) Hint(c)
+
         SectionLabel("Reading the print")
         Text(howToRead(test, rec?.values ?: v), style = MaterialTheme.typography.bodyMedium)
         val kind = if (rec != null) Calib.reading(test, rec.values) else Calib.reading(test, v)
         if (kind.isNotEmpty()) {
-            if (rec == null) Hint("Once the test is sliced here, this is where its result becomes a setting of the filament.")
+            if (rec == null) Hint("Once the test is sliced here, this is where its result becomes a setting of the ${if (test.ofPrinter) "printer" else "filament"}.")
+            else if (motion) MotionResult(s, test, rec, slot, f)
             else ResultEntry(s, test, rec, kind, slot, name)
         }
         Spacer(Modifier.height(28.dp))
@@ -230,6 +276,92 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
             }
         }
     }
+}
+
+private fun motionForm(s: AppState, test: CalibTest) = "${test.id}:${s.printerPreset}"
+
+/** What an input shaping or cornering test runs through: a range for the corners, one per axis for the frequency, and the damping. */
+@Composable
+private fun MotionValues(test: CalibTest, v: CalibValues, f: CalibFacts, key: Any, set: (CalibValues) -> Unit) {
+    // RepRapFirmware shapes both axes with one frequency
+    val one = f.motion.rrf
+    @Composable
+    fun pair(content: @Composable RowScope.() -> Unit) = Row(Modifier.padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), content = content)
+    when (test) {
+        CalibTest.Cornering -> {
+            SectionLabel(if (f.motion.jd) "Junction deviation" else "Jerk")
+            val unit = if (f.motion.jd) "mm" else "mm/s"
+            pair {
+                NumberBox("From", v.start, unit, 3, key, Modifier.weight(1f)) { set(v.copy(start = it)) }
+                NumberBox("To", v.end, unit, 3, key, Modifier.weight(1f)) { set(v.copy(end = it)) }
+            }
+        }
+        CalibTest.ShaperFreq -> {
+            SectionLabel("Frequencies")
+            pair {
+                NumberBox(if (one) "From" else "X from", v.freqX, "Hz", 1, key, Modifier.weight(1f)) { set(if (one) v.copy(freqX = it, freqY = it) else v.copy(freqX = it)) }
+                NumberBox(if (one) "To" else "X to", v.freqXEnd, "Hz", 1, key, Modifier.weight(1f)) { set(if (one) v.copy(freqXEnd = it, freqYEnd = it) else v.copy(freqXEnd = it)) }
+            }
+            if (!one) pair {
+                NumberBox("Y from", v.freqY, "Hz", 1, key, Modifier.weight(1f)) { set(v.copy(freqY = it)) }
+                NumberBox("Y to", v.freqYEnd, "Hz", 1, key, Modifier.weight(1f)) { set(v.copy(freqYEnd = it)) }
+            }
+            NumberBox("Damping", v.start, "", 3, key, Modifier.fillMaxWidth(0.5f)) { set(v.copy(start = it)) }
+            Hint("A damping of 0 leaves the printer's own.")
+        }
+        else -> {
+            SectionLabel("Damping")
+            pair {
+                NumberBox("From", v.start, "", 3, key, Modifier.weight(1f)) { set(v.copy(start = it)) }
+                NumberBox("To", v.end, "", 3, key, Modifier.weight(1f)) { set(v.copy(end = it)) }
+            }
+            SectionLabel(if (one) "Frequency found" else "Frequencies found")
+            pair {
+                NumberBox(if (one) "Frequency" else "X", v.freqX, "Hz", 1, key, Modifier.weight(1f)) { set(if (one) v.copy(freqX = it, freqY = it) else v.copy(freqX = it)) }
+                if (one) Spacer(Modifier.weight(1f)) else NumberBox("Y", v.freqY, "Hz", 1, key, Modifier.weight(1f)) { set(v.copy(freqY = it)) }
+            }
+        }
+    }
+}
+
+/** [ResultEntry] for the tests about how the printer moves: one height or one for each axis, and the result goes on the printer. */
+@Composable
+private fun MotionResult(s: AppState, test: CalibTest, rec: Calib.Record, slot: Int, f: CalibFacts) {
+    var x by remember(rec) { mutableStateOf(Double.NaN) }
+    var y by remember(rec) { mutableStateOf(Double.NaN) }
+    val m = f.motion
+    val two = test.shaper && !m.rrf
+    val other = rec.printer != s.printerPreset || !Calib.suits(test, rec.values, m)
+    val unit = if (test == CalibTest.Cornering) (if (m.jd) " mm" else " mm/s") else ""
+    Text("Worked out for the test as it was sliced last: ${Calib.range(test, rec.values)}" + (if (other) ", for ${if (rec.printer != s.printerPreset) AppState.shortName(rec.printer) else "another firmware"}. Slice it for this printer to use its result here." else "$unit."),
+        Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = if (other) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+    // jerk of one printer is no junction deviation of another, nor is a frequency one printer swings at another's
+    if (other) return
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        NumberBox(if (two) "Height, X side" else "Height from the plate", x, "mm", 1, rec, if (two) Modifier.weight(1f) else Modifier.width(200.dp)) { x = it }
+        if (two) NumberBox("Height, Y side", y, "mm", 1, rec, Modifier.weight(1f)) { y = it }
+    }
+    val result = if (Calib.unsuited(test, f) == null) Calib.motionResult(test, rec, x, y, m) else null
+    if (result == null && !x.isNaN() && (!two || !y.isNaN()))
+        Text("The test is ${Calib.num(rec.height, 1)} mm tall: the height has to lie within it, above the plate.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    Spacer(Modifier.height(10.dp))
+    FilledTonalButton(onClick = {
+        result?.let { r ->
+            s.applyCalib(slot, r)
+            // the damping test is printed at what was just found, which goes into its page
+            if (test == CalibTest.ShaperFreq) {
+                val at = Calib.shaperOf(r, m)
+                val damp = CalibTest.ShaperDamp
+                if (at != null) s.calibForms[motionForm(s, damp)] =
+                    (s.calibForms[motionForm(s, damp)]?.takeIf { Calib.suits(damp, it, m) } ?: Calib.defaults(damp, f)).copy(shaper = rec.values.shaper, model = rec.values.model, freqX = at.freqX, freqY = at.freqY)
+            }
+        }
+    }, enabled = result != null) { Text(if (result == null) "Use the result" else "Use ${result.words}") }
+    Hint(when {
+        test == CalibTest.ShaperFreq -> "Hard to tell where it is weakest? Slice the test again with a narrower range around it. When it is clear, go on with the damping test: its page takes over what you use here."
+        else -> "It goes on the printer as an edit, used from the next slice on. Printer is where it can be saved as a preset."
+    })
 }
 
 /** Where the finished print turns into a setting: the reading goes in, and one tap puts what it comes to on the filament. */

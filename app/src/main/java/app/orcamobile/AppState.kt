@@ -3893,7 +3893,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      */
     fun sliceCalibration(test: CalibTest, v: CalibValues, slot: Int, facts: CalibFacts) = viewModelScope.launch {
         if (!coreReady) { toast = coreStatus; return@launch }
-        if (slot !in slots.indices || Calib.problem(test, v) != null) return@launch
+        if (slot !in slots.indices || Calib.problem(test, v, facts.motion.jd) != null) return@launch
         if (busyElsewhere()) return@launch
         infoJob?.join()
         // the progress is shown on the screen under the sheet
@@ -3994,7 +3994,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         calib?.let { job ->
             val rec = Calib.Record(job.values, job.slot, slots.getOrNull(job.slot)?.preset.orEmpty(), job.facts.type, job.facts.flow,
-                res.optDouble("calibHeight", 0.0).takeIf { it > 0 } ?: Calib.height(job.test, job.values, job.facts), if (job.test == CalibTest.Pa) job.facts.layer else 0.0)
+                res.optDouble("calibHeight", 0.0).takeIf { it > 0 } ?: Calib.height(job.test, job.values, job.facts), if (job.test == CalibTest.Pa) job.facts.layer else 0.0, printerPreset)
             calibRecords[job.test.id] = rec
             prefs.edit().putString("calib_${job.test.id}", rec.toJson().toString()).apply()
         }
@@ -4021,10 +4021,15 @@ class AppState(app: Application) : AndroidViewModel(app) {
         return r?.takeIf { it.optBoolean("ok") }?.let { CalibFacts(it) }
     }
 
-    /** Puts the result of a test on the filament in [slot], as edits on its preset: there to print with, to change, or to save as a preset. */
+    /**
+     * Puts the result of a test on the filament in [slot], or on the printer and the process where it is theirs, as edits
+     * on the preset: there to print with, to change, or to save as a preset.
+     */
     fun applyCalib(slot: Int, result: Calib.Result) {
         val f = slots.getOrNull(slot) ?: return
         f.overrides.putAll(result.edits)
+        overrides["printer"]!!.putAll(result.printer)
+        overrides["print"]!!.putAll(result.process)
         save(); markDirty()
         toast = result.said
     }

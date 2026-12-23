@@ -3112,9 +3112,11 @@ void check_fits(const DynamicPrintConfig& cfg, const Vec3d& size)
 }
 
 // Reads a test out of `req["calib"]` and writes the settings it needs into the request's overrides.
-// {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa, slot (from 1),
-//  start, end, step, resize? (temp, vfa: sized for the nozzle), linear?, pass? 1|2, monotonic? (flow),
-//  numbers? (pa_line)}
+// {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa | shaper_freq |
+//  shaper_damp | cornering, slot (from 1), start, end, step, resize? (temp, vfa: sized for the nozzle),
+//  linear?, pass? 1|2, monotonic? (flow), numbers? (pa_line),
+//  model? 0 ringing tower | 1 fast tower | 2 SCV-V2 (cornering), shaper?, freqX, freqY (shaper tests),
+//  freqEndX, freqEndY (shaper_freq, whose damping is `start`)}
 std::unique_ptr<Calibration> plan_calibration(json& req)
 {
     const json c = req.at("calib");
@@ -3512,6 +3514,105 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             mo->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
             finish(*mo, now, middle);
         };
+    } else if (test == "shaper_freq" || test == "shaper_damp" || test == "cornering") {
+        // Plater::calib_input_shaping_freq, calib_input_shaping_damp and Calib_Cornering. All three print a
+        // tower as one spiral, as fast and as hard as the printer goes, so that its corners ring.
+        const bool cornering = test == "cornering", damping = test == "shaper_damp";
+        const auto* flavor_opt = cfg.option<ConfigOptionEnum<GCodeFlavor>>("gcode_flavor");
+        const GCodeFlavor flavor = flavor_opt ? flavor_opt->value : gcfMarlinLegacy;
+        const bool jd = has_junction_deviation(cfg);
+        auto frequencies = [](double from, double to) { return from >= 0. && to <= 500. && from < to; };
+        if (cornering) {
+            if (p.start < 0. || !(p.end > p.start) || p.end > (jd ? 0.3 : 100.))
+                throw range_error(jd ? "a first value of 0 or more, and a last one above it, up to 0.3 mm." : "a first value of 0 or more, and a last one above it, up to 100 mm/s.");
+            p.mode = CalibMode::Calib_Cornering;
+        } else {
+            if (flavor != gcfKlipper && flavor != gcfRepRapFirmware && flavor != gcfMarlinFirmware)
+                throw Slic3r::RuntimeError("Input shaping can only be tested on printers with Klipper, RepRapFirmware or Marlin 2 (2.1.2 or later).");
+            p.shaper_type = c.value("shaper", std::string("Default"));
+            p.freqStartX = c.value("freqX", 0.);
+            p.freqStartY = c.value("freqY", 0.);
+            if (damping) {
+                if (p.start < 0. || p.end > 1. || !(p.end > p.start)) throw range_error("damping from 0 to 1, the first below the last.");
+                if (!(p.freqStartX > 0. && p.freqStartX <= 500. && p.freqStartY > 0. && p.freqStartY <= 500.)) throw range_error("a frequency above 0, up to 500 Hz, for each axis.");
+                p.mode = CalibMode::Calib_Input_shaping_damp;
+            } else {
+                p.freqEndX = c.value("freqEndX", 0.);
+                p.freqEndY = c.value("freqEndY", 0.);
+                // the one damping ratio of the whole tower; 0 leaves the printer's own
+                if (p.start < 0. || p.start >= 1.) throw range_error("a damping ratio from 0 to below 1.");
+                if (!frequencies(p.freqStartX, p.freqEndX) || !frequencies(p.freqStartY, p.freqEndY)) throw range_error("frequencies from 0 to 500 Hz, the first below the last.");
+                p.mode = CalibMode::Calib_Input_shaping_freq;
+            }
+        }
+        p.test_model = std::clamp(c.value("model", 0), 0, cornering ? 2 : 1);
+
+        // a limit the printer's profile keeps, for every nozzle and mode it keeps it for
+        auto limit = [&](const char* key, auto&& value) {
+            const auto* o = cfg.option<ConfigOptionFloats>(key);
+            auto* set = o && !o->values.empty() ? new ConfigOptionFloats(*o) : new ConfigOptionFloats{0.};
+            for (double& v : set->values) v = value(v);
+            printer(key, set);
+        };
+        auto corners = [&](double v) { return cornering ? p.end : std::max(v, jd ? 0.25 : flavor == gcfKlipper ? 5. : 10.); };
+        if (jd) {
+            limit("machine_max_junction_deviation", corners);
+            print("default_junction_deviation", new ConfigOptionFloat(0.));
+        } else {
+            limit("machine_max_jerk_x", corners);
+            limit("machine_max_jerk_y", corners);
+            print("default_jerk", new ConfigOptionFloat(0.));
+        }
+        // a filament that sets no pressure advance would print with whatever the printer was left at
+        const auto* pa_on = cfg.option<ConfigOptionBools>("enable_pressure_advance");
+        if (pa_on && !pa_on->values.empty() && !pa_on->get_at(fi)) {
+            filament("enable_pressure_advance", new ConfigOptionBool(true));
+            filament("pressure_advance", new ConfigOptionFloat(0.));
+            filament("adaptive_pressure_advance", new ConfigOptionBool(false));
+        }
+        // the shaper is the test's to set; corners are read without one
+        printer("input_shaping_emit", new ConfigOptionBool(cornering));
+        if (cornering) printer("input_shaping_type", new ConfigOptionEnum<InputShaperType>(InputShaperType::Disable));
+        filament("slow_down_layer_time", new ConfigOptionFloat(0.));
+        filament("slow_down_min_speed", new ConfigOptionFloat(0.));
+        filament("slow_down_for_layer_cooling", new ConfigOptionBool(false));
+        if (cornering) filament("filament_max_volumetric_speed", new ConfigOptionFloat(std::max(max_flow, 200.)));
+        else {
+            // every change of acceleration then tells Klipper to brake as hard as it speeds up
+            print("accel_to_decel_enable", new ConfigOptionBool(true));
+            print("accel_to_decel_factor", new ConfigOptionPercent(100));
+        }
+        // the desktop's 0.2 mm, which is no layer for the finest nozzles
+        if (test == "shaper_freq") print("layer_height", new ConfigOptionFloat(std::min(0.2, nozzle / 2.)));
+        print("enable_overhang_speed", new ConfigOptionBool(false));
+        print("timelapse_type", new ConfigOptionEnum<TimelapseType>(tlTraditional));
+        print("wall_loops", new ConfigOptionInt(1));
+        print("alternate_extra_wall", new ConfigOptionBool(false));
+        print("top_shell_layers", new ConfigOptionInt(0));
+        print("bottom_shell_layers", new ConfigOptionInt(1));
+        print("sparse_infill_density", new ConfigOptionPercent(0));
+        print("detect_thin_wall", new ConfigOptionBool(false));
+        print("spiral_mode", new ConfigOptionBool(true));
+        print("spiral_mode_smooth", new ConfigOptionBool(false));
+        print("enable_wrapping_detection", new ConfigOptionBool(false));
+        print("bottom_surface_pattern", new ConfigOptionEnum<InfillPattern>(ipRectilinear));
+        print("precise_z_height", new ConfigOptionBool(false));
+        const double fastest = std::min(at("machine_max_speed_x", 0), at("machine_max_speed_y", 0)), hardest = at("machine_max_acceleration_extruding", 0);
+        if (fastest > 0.) print("outer_wall_speed", new ConfigOptionFloat(fastest));
+        if (hardest > 0.) {
+            print("default_acceleration", new ConfigOptionFloat(hardest));
+            print("outer_wall_acceleration", new ConfigOptionFloat(hardest));
+        }
+        const char* file = p.test_model == 0 ? "input_shaping/ringing_tower.drc" : p.test_model == 1 ? "input_shaping/fast_tower_test.drc" : "cornering/SCV-V2.drc";
+        const char* name = cornering ? "cornering_test" : damping ? "input_shaping_damping" : "input_shaping_frequency";
+        calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig*) {
+            ModelObject* mo = add_calib_models(model, file, true).front();
+            mo->name = name;
+            mo->config.set_key_value("brim_type", new ConfigOptionEnum<BrimType>(btOuterOnly));
+            mo->config.set_key_value("brim_width", new ConfigOptionFloat(3.));
+            mo->config.set_key_value("brim_object_gap", new ConfigOptionFloat(0.));
+            finish(*mo, now, middle);
+        };
     } else
         throw Slic3r::RuntimeError("This app doesn't know the calibration test \"" + test + "\"");
     return calib;
@@ -3848,13 +3949,31 @@ FN(calibInfo)(JNIEnv* env, jobject, jstring jreq)
         double retraction = real("retraction_length", ni);
         if (const auto* o = cfg.option<ConfigOptionFloatsNullable>("filament_retraction_length"); o && fi < o->values.size() && !o->is_nil(fi)) retraction = o->values[fi];
         const BoundingBoxf bed = plate_of(cfg);
+        // how the printer moves: what the input shaping and cornering tests are about
+        auto said = [&](const char* key) { return cfg.has(key) ? cfg.opt_serialize(key) : std::string(); };
+        auto one  = [&](const char* key) { return cfg.has(key) ? cfg.opt_float(key) : 0.; };
+        auto flag = [&](const char* key) { return cfg.has(key) && cfg.opt_bool(key); };
+        const auto* jerks = cfg.option<ConfigOptionFloats>("machine_max_jerk_x");
+        const auto* jds   = cfg.option<ConfigOptionFloats>("machine_max_junction_deviation");
+        const json motion{{"flavor", said("gcode_flavor")}, {"bbl", is_bbl(cfg)}, {"jd", has_junction_deviation(cfg)},
+                          {"maxJerk", std::min(real("machine_max_jerk_x", 0), real("machine_max_jerk_y", 0))}, {"maxJd", real("machine_max_junction_deviation", 0)},
+                          // how many values the profile keeps for a limit: an edit has to have as many
+                          {"jerks", jerks ? jerks->values.size() : 1}, {"jds", jds ? jds->values.size() : 1},
+                          {"jerk", cfg.has("default_jerk") ? cfg.get_abs_value_at("default_jerk", ni) : 0.}, {"emitLimits", flag("emit_machine_limits_to_gcode")},
+                          {"speed", std::min(real("machine_max_speed_x", 0), real("machine_max_speed_y", 0))}, {"accel", real("machine_max_acceleration_extruding", 0)},
+                          {"shaperOn", flag("input_shaping_emit")}, {"shaper", said("input_shaping_type")},
+                          {"freqX", one("input_shaping_freq_x")}, {"freqY", one("input_shaping_freq_y")},
+                          {"dampX", one("input_shaping_damp_x")}, {"dampY", one("input_shaping_damp_y")},
+                          // as an edit is written, so that a line can be added to it
+                          {"startGcode", said("machine_start_gcode")}};
         return out(env, json{{"ok", true}, {"nozzle", real("nozzle_diameter", ni)}, {"layer", cfg.opt_float("layer_height")},
                              {"belt", cfg.has("belt_printer") && cfg.opt_bool("belt_printer")}, {"bowden", bowden},
                              {"bedW", bed.size().x()}, {"bedD", bed.size().y()}, {"bedH", cfg.has("printable_height") ? cfg.opt_float("printable_height") : 250.},
                              {"type", type}, {"temp", whole("nozzle_temperature", fi)},
                              {"tempLow", whole("nozzle_temperature_range_low", fi)}, {"tempHigh", whole("nozzle_temperature_range_high", fi)},
                              {"flow", real("filament_flow_ratio", fi)}, {"maxFlow", real("filament_max_volumetric_speed", fi)},
-                             {"pa", real("pressure_advance", fi)}, {"paOn", pa_on}, {"retraction", retraction}});
+                             {"pa", real("pressure_advance", fi)}, {"paOn", pa_on}, {"retraction", retraction},
+                             {"motion", motion}});
     } catch (const std::exception& e) {
         LOGE("calibInfo: %s", e.what());
         return out(env, err(e.what()));

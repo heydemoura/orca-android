@@ -17,7 +17,63 @@ enum class CalibTest(val id: String, val title: String, val about: String) {
     Pa("pa", "Pressure advance", "Corners and line ends printed with rising values, to find the one that keeps them sharp"),
     Retraction("retraction", "Retraction", "Two posts with a longer pull-back at every millimetre, to find where the strings stop"),
     MaxFlow("max_flow", "Max volumetric speed", "A wall printed faster and faster, to find how much of this filament the nozzle can melt"),
+    Cornering("cornering", "Cornering", "A tower whose corners are taken faster and faster, to find how fast this printer can turn and still keep them sharp"),
+    ShaperFreq("shaper_freq", "Input shaping, frequency", "A tower printed at top speed with a rising frequency, to find the one that stops ripples after corners"),
+    ShaperDamp("shaper_damp", "Input shaping, damping", "The same tower at the frequencies found, to find the damping that takes out what is left of the ripples"),
     Vfa("vfa", "Vertical fine artifacts", "A tower printed faster band by band, to find the speeds that leave ripples on walls"),
+    ;
+
+    /** These find a value of the printer, whichever filament they are printed with. */
+    val ofPrinter get() = this == Cornering || shaper || this == Vfa
+    /** The input shaping tests: only some firmwares know how. */
+    val shaper get() = this == ShaperFreq || this == ShaperDamp
+}
+
+/** An input shaper as a printer is told of it. A frequency or a damping of 0 is the printer's own. */
+data class Shaper(val type: String, val freqX: Double, val freqY: Double, val dampX: Double, val dampY: Double)
+
+/** How the printer moves, as its profile has it (the `motion` of OrcaCore.calibInfo). */
+class Motion(j: JSONObject) {
+    val flavor: String = j.optString("flavor")
+    val bbl = j.optBoolean("bbl")
+    /** Corners go by a junction deviation (Marlin 2) rather than by jerk. */
+    val jd = j.optBoolean("jd")
+    val maxJerk = j.optDouble("maxJerk", 0.0)
+    val maxJd = j.optDouble("maxJd", 0.0)
+    val jerks = j.optInt("jerks", 1).coerceAtLeast(1)
+    val jds = j.optInt("jds", 1).coerceAtLeast(1)
+    /** The process's own jerk; 0 leaves corners to the printer. */
+    val jerk = j.optDouble("jerk", 0.0)
+    val emitLimits = j.optBoolean("emitLimits")
+    val speed = j.optDouble("speed", 0.0)
+    val accel = j.optDouble("accel", 0.0)
+    /** The start G-code the way an edit is written: on one line, a new line as \\n. */
+    val startGcode: String = j.optString("startGcode")
+
+    val klipper get() = flavor == "klipper"
+    val rrf get() = flavor == "reprapfirmware"
+    /** Firmwares whose limits Orca writes at the top of the G-code. */
+    val limitsWritten get() = flavor == "marlin" || flavor == "marlin2" || rrf
+    val canShape get() = klipper || rrf || flavor == "marlin2"
+
+    /** The shapers this firmware has, as the desktop offers them. "Default" keeps the type the printer is set to. */
+    val shapers: List<String> get() = when (flavor) {
+        "klipper" -> listOf("Default", "ZV", "MZV", "ZVD", "EI", "2HUMP_EI", "3HUMP_EI")
+        "reprapfirmware" -> listOf("Default", "MZV", "ZVD", "ZVDD", "ZVDDD", "EI2", "EI3", "DAA")
+        "marlin2" -> listOf("ZV")
+        else -> listOf("Default")
+    }
+
+    /** The shaper the profile sets: Klipper takes it from a line of the start G-code, the others from the printer's settings. */
+    val shaper: Shaper? = if (klipper) {
+        startGcode.split("\\n").map { it.trim().substringBefore(';') }.lastOrNull { it.startsWith("SET_INPUT_SHAPER") }?.let { line ->
+            fun of(key: String) = Regex("\\b$key=([A-Za-z0-9_.]+)").find(line)?.groupValues?.get(1)
+            fun number(key: String) = of(key)?.toDoubleOrNull() ?: 0.0
+            Shaper(of("SHAPER_TYPE") ?: "Default", number("SHAPER_FREQ_X"), number("SHAPER_FREQ_Y"), number("DAMPING_RATIO_X"), number("DAMPING_RATIO_Y"))
+        }
+    } else if (j.optBoolean("shaperOn") && j.optString("shaper") != "Disable")
+        Shaper(j.optString("shaper"), j.optDouble("freqX", 0.0), j.optDouble("freqY", 0.0), j.optDouble("dampX", 0.0), j.optDouble("dampY", 0.0))
+    else null
 }
 
 /** What the engine says about the printer and the filament a test is for (see OrcaCore.calibInfo). */
@@ -38,11 +94,12 @@ class CalibFacts(j: JSONObject) {
     val pa = j.optDouble("pa", 0.0)
     val paOn = j.optBoolean("paOn")
     val retraction = j.optDouble("retraction", 0.0)
+    val motion = Motion(j.optJSONObject("motion") ?: JSONObject())
 }
 
 /** The numbers a test is made with. A test reads the ones it has a use for. */
 data class CalibValues(
-    /** Flow rate: yolo | yolo_fine | pass1 | pass2. Pressure advance: tower | line | pattern. */
+    /** Flow rate: yolo | yolo_fine | pass1 | pass2. Pressure advance: tower | line | pattern. Cornering: jerk | jd, whichever the printer goes by. */
     val method: String = "",
     val start: Double = 0.0, val end: Double = 0.0, val step: Double = 0.0,
     /** Temperature, VFA: the model and its layers sized for the nozzle rather than drawn for a 0.4 mm one. */
@@ -53,13 +110,19 @@ data class CalibValues(
     val numbers: Boolean = true,
     /** Pressure advance: the range is the one for a Bowden extruder. */
     val bowden: Boolean = false,
+    /** Input shaping, cornering: 0 the ringing tower, 1 the fast tower, 2 the SCV tower (cornering). */
+    val model: Int = 0,
+    /** Input shaping: the kind of shaper, and the frequencies in Hz: a range of them, or the one each axis keeps while damping rises. */
+    val shaper: String = "", val freqX: Double = 0.0, val freqXEnd: Double = 0.0, val freqY: Double = 0.0, val freqYEnd: Double = 0.0,
 ) {
     fun toJson(): JSONObject = JSONObject().put("method", method).put("start", start).put("end", end).put("step", step)
         .put("resize", resize).put("monotonic", monotonic).put("numbers", numbers).put("bowden", bowden)
+        .put("model", model).put("shaper", shaper).put("freqX", freqX).put("freqXEnd", freqXEnd).put("freqY", freqY).put("freqYEnd", freqYEnd)
 
     companion object {
         fun fromJson(j: JSONObject) = CalibValues(j.optString("method"), j.optDouble("start", 0.0), j.optDouble("end", 0.0), j.optDouble("step", 0.0),
-            j.optBoolean("resize", true), j.optBoolean("monotonic"), j.optBoolean("numbers", true), j.optBoolean("bowden"))
+            j.optBoolean("resize", true), j.optBoolean("monotonic"), j.optBoolean("numbers", true), j.optBoolean("bowden"),
+            j.optInt("model"), j.optString("shaper"), j.optDouble("freqX", 0.0), j.optDouble("freqXEnd", 0.0), j.optDouble("freqY", 0.0), j.optDouble("freqYEnd", 0.0))
     }
 }
 
@@ -73,18 +136,24 @@ object Calib {
         val flow: Double,
         /** How tall the test stands, and its layers: a height measured on the print is a share of this. */
         val height: Double, val layer: Double,
+        /** The printer's preset, for the tests that are about the printer. */
+        val printer: String = "",
     ) {
         fun toJson(): JSONObject = JSONObject().put("values", values.toJson()).put("slot", slot).put("preset", preset).put("material", material)
-            .put("flow", flow).put("height", height).put("layer", layer)
+            .put("flow", flow).put("height", height).put("layer", layer).put("printer", printer)
 
         companion object {
             fun fromJson(j: JSONObject) = Record(CalibValues.fromJson(j.getJSONObject("values")), j.optInt("slot"), j.optString("preset"), j.optString("material"),
-                j.optDouble("flow", 1.0), j.optDouble("height", 0.0), j.optDouble("layer", 0.2))
+                j.optDouble("flow", 1.0), j.optDouble("height", 0.0), j.optDouble("layer", 0.2), j.optString("printer"))
         }
     }
 
-    /** What a finished print says: [words] name the value, [edits] are the filament settings that hold it, [said] is the note once they are in use. */
-    class Result(val words: String, val edits: Map<String, String>, val said: String)
+    /**
+     * What a finished print says: [words] name the value, [edits] are the filament settings that hold it, [printer] and
+     * [process] those of the other two where it isn't the filament's to hold; [said] is the note once they are in use.
+     */
+    class Result(val words: String, val edits: Map<String, String>, val said: String,
+                 val printer: Map<String, String> = emptyMap(), val process: Map<String, String> = emptyMap())
 
     fun methods(test: CalibTest): List<Method> = when (test) {
         CalibTest.Flow -> listOf(
@@ -140,6 +209,20 @@ object Calib {
         CalibTest.Retraction -> CalibValues(start = 0.0, end = 2.0, step = 0.1)
         CalibTest.MaxFlow -> CalibValues(start = 5.0, end = 20.0, step = 0.5)
         CalibTest.Vfa -> CalibValues(start = 40.0, end = 200.0, step = 10.0)
+        CalibTest.Cornering -> if (f.motion.jd) CalibValues("jd", end = 0.25) else CalibValues("jerk", start = 1.0, end = 15.0)
+        CalibTest.ShaperFreq -> CalibValues(start = 0.15, shaper = f.motion.shapers.first(), freqX = 15.0, freqXEnd = 110.0, freqY = 15.0, freqYEnd = 110.0)
+        // the frequencies found before, where there are any
+        CalibTest.ShaperDamp -> f.motion.shaper.let { on ->
+            CalibValues(end = 0.4, shaper = on?.type?.takeIf { it in f.motion.shapers } ?: f.motion.shapers.first(),
+                freqX = on?.freqX?.takeIf { it > 0 } ?: 30.0, freqY = (if (f.motion.rrf) on?.freqX else on?.freqY)?.takeIf { it > 0 } ?: 30.0)
+        }
+    }
+
+    /** Whether values made for one firmware mean the same to the one the printer has now: its profile can be changed under them. */
+    fun suits(test: CalibTest, v: CalibValues, m: Motion): Boolean = when (test) {
+        CalibTest.Cornering -> v.method == if (m.jd) "jd" else "jerk"
+        CalibTest.ShaperFreq, CalibTest.ShaperDamp -> v.shaper in m.shapers && (!m.rrf || v.freqX == v.freqY && v.freqXEnd == v.freqYEnd)
+        else -> true
     }
 
     /** The same values for another way of running the test: a range only changes where the two ways don't share one. */
@@ -151,8 +234,14 @@ object Calib {
     fun withExtruder(v: CalibValues, bowden: Boolean): CalibValues = paRange(v.method, bowden).let { (a, b, c) -> v.copy(start = a, end = b, step = c, bowden = bowden) }
 
     /** Why these values make no test, or null when they do. The engine checks the same. */
-    fun problem(test: CalibTest, v: CalibValues): String? {
-        val used = when (test) { CalibTest.Flow -> emptyList(); CalibTest.Temp -> listOf(v.start, v.end); else -> listOf(v.start, v.end, v.step) }
+    fun problem(test: CalibTest, v: CalibValues, jd: Boolean): String? {
+        val used = when (test) {
+            CalibTest.Flow -> emptyList()
+            CalibTest.Temp, CalibTest.Cornering -> listOf(v.start, v.end)
+            CalibTest.ShaperFreq -> listOf(v.start, v.freqX, v.freqXEnd, v.freqY, v.freqYEnd)
+            CalibTest.ShaperDamp -> listOf(v.start, v.end, v.freqX, v.freqY)
+            else -> listOf(v.start, v.end, v.step)
+        }
         if (used.any { it.isNaN() || it.isInfinite() }) return "Every value needs a number."
         return when (test) {
             CalibTest.Temp -> when {
@@ -186,7 +275,47 @@ object Calib {
                 v.end < v.start + v.step -> "The last speed has to be at least one step above the first."
                 else -> null
             }
+            CalibTest.Cornering -> when {
+                v.start < 0 -> "The first value can't be below 0."
+                v.end <= v.start -> "The last value has to be above the first."
+                jd && v.end > 0.3 -> "Junction deviation goes up to 0.3 mm."
+                !jd && v.end > 100 -> "Jerk goes up to 100 mm/s here."
+                else -> null
+            }
+            CalibTest.ShaperFreq -> when {
+                v.freqX < 0 || v.freqY < 0 -> "A frequency can't be below 0."
+                v.freqXEnd > 500 || v.freqYEnd > 500 -> "Frequencies go up to 500 Hz."
+                v.freqXEnd <= v.freqX || v.freqYEnd <= v.freqY -> "The last frequency has to be above the first."
+                v.start < 0 || v.start >= 1 -> "The damping lies between 0 and 1."
+                else -> null
+            }
+            CalibTest.ShaperDamp -> when {
+                v.start < 0 || v.end > 1 -> "The damping lies between 0 and 1."
+                v.end <= v.start -> "The last value has to be above the first."
+                v.freqX <= 0 || v.freqY <= 0 -> "The frequency has to be above 0."
+                v.freqX > 500 || v.freqY > 500 -> "Frequencies go up to 500 Hz."
+                else -> null
+            }
         }
+    }
+
+    /** Why this printer can't print the test at all, or null. */
+    fun unsuited(test: CalibTest, f: CalibFacts): String? = when {
+        f.belt -> "The calibration tests aren't adapted to belt printers in this app yet."
+        test.shaper && f.motion.bbl -> "Bambu Lab printers measure this by themselves when they are calibrated."
+        test.shaper && !f.motion.canShape -> "This needs a printer with Klipper, RepRapFirmware or Marlin 2 (2.1.2 or later). Its profile says \"${f.motion.flavor}\": if that is out of date, the G-code flavour can be changed under Printer."
+        else -> null
+    }
+
+    /** What to know before printing a test, beyond what it is: these ask more of a printer than a normal print. */
+    fun cautions(test: CalibTest, v: CalibValues, f: CalibFacts): List<String> = buildList {
+        if (test != CalibTest.Cornering && !test.shaper) return@buildList
+        val m = f.motion
+        add("It prints as hard as the profile lets the printer go" + (if (m.speed > 0 && m.accel > 0) ": up to ${num(m.speed, 0)} mm/s and ${num(m.accel, 0)} mm/s²" else "") + ". Stay near it, and stop it if the printer loses its place.")
+        if (test == CalibTest.Cornering && !m.jd && v.end > 20) add("Values above 20 mm/s may make the motors skip and the layers shift.")
+        if (test == CalibTest.Cornering && m.jd && v.end > 0.25) add("Values above 0.25 mm may make the motors skip and the layers shift.")
+        if (f.maxFlow > 0 && f.maxFlow < 10) add("This filament melts too slowly for the speed the test needs (${num(f.maxFlow, 1)} mm³/s). Use one that manages 10 mm³/s or more, best a glossy one that isn't see-through.")
+        add("Restart the printer afterwards: until then it keeps the values the test ended with.")
     }
 
     /** How many values a test with a first, a last and a step prints. */
@@ -200,7 +329,17 @@ object Calib {
         CalibTest.MaxFlow -> (v.end - v.start + 1) / v.step
         CalibTest.Vfa -> steps(v) * vfaBand(v, f)
         CalibTest.Flow -> 0.0
+        CalibTest.Cornering, CalibTest.ShaperFreq, CalibTest.ShaperDamp -> TOWERS.getOrElse(v.model) { TOWERS[0] }.tall
     }
+
+    /** The towers of the input shaping and cornering tests, as Orca has them: always the same size. */
+    class Tower(val label: String, val tall: Double, val about: String)
+    val TOWERS = listOf(
+        Tower("Ringing tower", 60.0, "The one Orca recommends."),
+        Tower("Fast tower", 60.0, "A smaller one, for printers whose ripples are easy to see."),
+        Tower("SCV tower", 100.0, "One corner after another, made for this test."),
+    )
+    fun towers(test: CalibTest): List<Tower> = when { test.shaper -> TOWERS.take(2); test == CalibTest.Cornering -> TOWERS; else -> emptyList() }
 
     /** One speed of the VFA tower is a band this high: 25 layers when it is sized for the nozzle. */
     fun vfaBand(v: CalibValues, f: CalibFacts) = if (v.resize) 25 * f.nozzle / 2 else 5.0
@@ -219,6 +358,9 @@ object Calib {
             CalibTest.Retraction -> "${steps(v)} lengths, one for every millimetre. The posts are $tall mm tall."
             CalibTest.MaxFlow -> "${num(v.step)} mm³/s faster with every millimetre. The wall is $tall mm tall."
             CalibTest.Vfa -> "${steps(v)} bands of ${num(vfaBand(v, f), 1)} mm, each ${num(v.step)} mm/s faster. The tower is $tall mm tall."
+            CalibTest.Cornering -> "The value rises evenly from the plate to the top. The tower is $tall mm tall."
+            CalibTest.ShaperFreq -> "The frequency rises evenly from the plate to the top. The tower is $tall mm tall."
+            CalibTest.ShaperDamp -> "The damping rises evenly from the plate to the top. The tower is $tall mm tall."
         }
     }
 
@@ -233,6 +375,11 @@ object Calib {
             CalibTest.Retraction -> j.put("test", "retraction").put("start", v.start).put("end", v.end).put("step", v.step)
             CalibTest.MaxFlow -> j.put("test", "max_flow").put("start", v.start).put("end", v.end).put("step", v.step)
             CalibTest.Vfa -> j.put("test", "vfa").put("start", v.start).put("end", v.end).put("step", v.step).put("resize", v.resize)
+            CalibTest.Cornering -> j.put("test", "cornering").put("start", v.start).put("end", v.end).put("model", v.model)
+            CalibTest.ShaperFreq -> j.put("test", "shaper_freq").put("start", v.start).put("model", v.model).put("shaper", v.shaper)
+                .put("freqX", v.freqX).put("freqEndX", v.freqXEnd).put("freqY", v.freqY).put("freqEndY", v.freqYEnd)
+            CalibTest.ShaperDamp -> j.put("test", "shaper_damp").put("start", v.start).put("end", v.end).put("model", v.model).put("shaper", v.shaper)
+                .put("freqX", v.freqX).put("freqY", v.freqY)
         }
         return j
     }
@@ -247,6 +394,9 @@ object Calib {
             CalibTest.Retraction -> "retraction_$range"
             CalibTest.MaxFlow -> "max_flow_$range"
             CalibTest.Vfa -> "vfa_$range"
+            CalibTest.Cornering -> "cornering_$range"
+            CalibTest.ShaperFreq -> "input_shaping_frequency_${v.shaper}_${num(minOf(v.freqX, v.freqY))}-${num(maxOf(v.freqXEnd, v.freqYEnd))}"
+            CalibTest.ShaperDamp -> "input_shaping_damping_${v.shaper}_$range"
         } + ".gcode"
     }
 
@@ -258,7 +408,13 @@ object Calib {
         CalibTest.Retraction -> "${num(v.start)} to ${num(v.end)} mm"
         CalibTest.MaxFlow -> "${num(v.start)} to ${num(v.end)} mm³/s"
         CalibTest.Vfa -> "${num(v.start)} to ${num(v.end)} mm/s"
+        CalibTest.Cornering -> "${num(v.start)} to ${num(v.end)}"
+        CalibTest.ShaperFreq -> if (v.freqX == v.freqY && v.freqXEnd == v.freqYEnd) "${shaperName(v.shaper)}, ${num(v.freqX)} to ${num(v.freqXEnd)} Hz"
+            else "${shaperName(v.shaper)}, X ${num(v.freqX)} to ${num(v.freqXEnd)} Hz, Y ${num(v.freqY)} to ${num(v.freqYEnd)} Hz"
+        CalibTest.ShaperDamp -> "${shaperName(v.shaper)}, damping ${num(v.start)} to ${num(v.end)} at ${if (v.freqX == v.freqY) "${num(v.freqX)} Hz" else "X ${num(v.freqX)} and Y ${num(v.freqY)} Hz"}"
     }
+
+    fun shaperName(type: String) = when (type) { "", "Default" -> "Printer's own type"; "2HUMP_EI" -> "2-hump EI"; "3HUMP_EI" -> "3-hump EI"; else -> type }
 
     /**
      * The tests that are read by picking one of the printed pieces: what is written on each, and what it stands for.
@@ -278,11 +434,12 @@ object Calib {
         }
     }
 
-    /** What the reading is: "height" in mm up from the plate, "value" as printed beside the piece, "choice" one of [choices], or "" for a test that leaves no number. */
+    /** What the reading is: "heights" for one on the X side and one on the Y side, "height" in mm up from the plate, "value" as printed beside the piece, "choice" one of [choices], or "" for a test that leaves no number. */
     fun reading(test: CalibTest, v: CalibValues): String = when (test) {
         CalibTest.Temp, CalibTest.Flow -> "choice"
         CalibTest.Pa -> if (v.method == "tower") "height" else "value"
-        CalibTest.Retraction, CalibTest.MaxFlow -> "height"
+        CalibTest.Retraction, CalibTest.MaxFlow, CalibTest.Cornering -> "height"
+        CalibTest.ShaperFreq, CalibTest.ShaperDamp -> "heights"
         CalibTest.Vfa -> ""
     }
 
@@ -322,7 +479,76 @@ object Calib {
                 val speed = v.start + reading * v.step
                 Result("${num(speed, 1)} mm³/s", mapOf("filament_max_volumetric_speed" to num(speed, 1)), "$name melts up to ${num(speed, 1)} mm³/s now.")
             }
-            CalibTest.Vfa -> null
+            CalibTest.Vfa, CalibTest.Cornering, CalibTest.ShaperFreq, CalibTest.ShaperDamp -> null
         }
+    }
+
+    /** The value a tower had at the height [at], where it rises evenly from [from] at the plate to [to] at the top. */
+    private fun rising(r: Record, at: Double, from: Double, to: Double): Double? =
+        if (at.isNaN() || at < 0 || r.height <= 0 || at > r.height + 0.5) null else from + (to - from) * (at / r.height).coerceAtMost(1.0)
+
+    /**
+     * What the heights read off an input shaping or cornering test come to on the printer [m] is about: [x] on the side
+     * that shows the X axis and [y] on the other, or [x] alone where there is one height to read. Null when they lie
+     * outside the test.
+     */
+    fun motionResult(test: CalibTest, r: Record, x: Double, y: Double, m: Motion): Result? {
+        val v = r.values
+        // firmwares that take these from the G-code only do where the profile's limits are written into it
+        val written = if (m.limitsWritten && !m.emitLimits) mapOf("emit_machine_limits_to_gcode" to "1") else emptyMap()
+        when (test) {
+            CalibTest.Cornering -> {
+                val value = rising(r, x, v.start, v.end) ?: return null
+                fun all(n: Int, text: String) = List(n) { text }.joinToString(",")
+                if (m.jd) {
+                    val text = num(value, 3)
+                    if (text == "0") return null
+                    return Result("$text mm", emptyMap(), "The printer's junction deviation is limited to $text mm now.", written + ("machine_max_junction_deviation" to all(m.jds, text)))
+                }
+                val text = num(value, 1)
+                if (text == "0") return null
+                // the limit caps what the process asks for; where that asks for nothing, nothing would reach the printer
+                val process = if (!m.limitsWritten && m.jerk <= 0) mapOf("default_jerk" to text) else emptyMap()
+                return Result("$text mm/s", emptyMap(), "The printer's jerk is limited to $text mm/s now" + (if (process.isEmpty()) "." else ", and the process asks for it."),
+                    written + all(m.jerks, text).let { mapOf("machine_max_jerk_x" to it, "machine_max_jerk_y" to it) }, process)
+            }
+            CalibTest.ShaperFreq, CalibTest.ShaperDamp -> {
+                val freq = test == CalibTest.ShaperFreq
+                val a = (if (freq) rising(r, x, v.freqX, v.freqXEnd) else rising(r, x, v.start, v.end)) ?: return null
+                val b = if (m.rrf) a else (if (freq) rising(r, y, v.freqY, v.freqYEnd) else rising(r, y, v.start, v.end)) ?: return null
+                if (freq && (a <= 0 || b <= 0)) return null
+                val shaper = if (freq) Shaper(v.shaper, a, b, v.start, v.start) else Shaper(v.shaper, v.freqX, v.freqY, a, b)
+                val d = if (freq) 1 else 3
+                val unit = if (freq) " Hz" else ""
+                val words = if (m.rrf) "${num(a, d)}$unit" else "X ${num(a, d)}, Y ${num(b, d)}$unit"
+                return Result(words, emptyMap(), (if (freq) "Input shaping is set to $words now" else "Input shaping has a damping of $words now") +
+                    (if (m.klipper) ", by a line in the printer's start G-code." else "."), written + shaping(shaper, m))
+            }
+            else -> return null
+        }
+    }
+
+    /** The shaper a result of [motionResult] sets on the printer. */
+    fun shaperOf(r: Result, m: Motion): Shaper? = if (m.klipper) r.printer["machine_start_gcode"]?.let { Motion(JSONObject().put("flavor", m.flavor).put("startGcode", it)).shaper }
+        else r.printer["input_shaping_freq_x"]?.toDoubleOrNull()?.let { x -> Shaper(r.printer["input_shaping_type"].orEmpty(), x, r.printer["input_shaping_freq_y"]?.toDoubleOrNull() ?: x, 0.0, 0.0) }
+
+    private const val OURS = "; from the input shaping test"
+
+    /** The printer settings that make it use [s]. Orca has settings for it that Klipper isn't told of: there it is a command at the end of the start G-code. */
+    fun shaping(s: Shaper, m: Motion): Map<String, String> {
+        if (!m.klipper) return mapOf("input_shaping_emit" to "1", "input_shaping_type" to s.type.ifEmpty { "Default" },
+            "input_shaping_freq_x" to num(s.freqX, 1), "input_shaping_freq_y" to num(s.freqY, 1), "input_shaping_damp_x" to num(s.dampX, 3), "input_shaping_damp_y" to num(s.dampY, 3))
+        val line = buildString {
+            append("SET_INPUT_SHAPER")
+            if (s.type.isNotEmpty() && s.type != "Default") append(" SHAPER_TYPE=${s.type}")
+            for ((axis, freq, damp) in listOf(Triple("X", s.freqX, s.dampX), Triple("Y", s.freqY, s.dampY))) {
+                if (freq > 0) append(" SHAPER_FREQ_$axis=${num(freq, 1)}")
+                if (damp > 0) append(" DAMPING_RATIO_$axis=${num(damp, 3)}")
+            }
+            append(" $OURS")
+        }
+        // the line an earlier result left goes; one the user wrote stays, and the last one is the one that counts
+        val before = m.startGcode.split("\\n").filterNot { it.startsWith("SET_INPUT_SHAPER") && it.trimEnd().endsWith(OURS) }.dropLastWhile { it.isBlank() }
+        return mapOf("machine_start_gcode" to (before + line).joinToString("\\n"))
     }
 }

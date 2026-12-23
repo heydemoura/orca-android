@@ -327,6 +327,16 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   the print shows (the block, the tile, a height measured from the plate, or the number beside the best line)
   into the setting's value, and one tap puts it on that filament as an edit, to be saved as a preset like any
   other edit.
+  Three more tests are about the printer: cornering (jerk, or junction deviation on a Marlin 2 that uses it) and
+  the two of input shaping, frequency and damping, for Klipper, RepRapFirmware and Marlin 2; other firmwares are
+  told why not. Each prints one of Orca's towers as a spiral at the profile's top speed and acceleration, with the
+  value rising from the plate to the top, and the page says so before it is printed. They are read with a ruler:
+  the height on the X side and on the Y side (one height for corners, and on RepRapFirmware, which shapes both
+  axes alike) becomes the value printed there. The result goes on the printer: as its limits for corners (and as
+  the process's jerk where the process sets none and the firmware is not sent the limits), as its input shaping
+  settings on Marlin 2 and RepRapFirmware, and on Klipper, which Orca does not send those settings to, as a
+  `SET_INPUT_SHAPER` line at the end of the start G-code that the next result replaces. What the frequency test
+  found is filled in on the damping page.
 
 ## Building
 
@@ -397,10 +407,9 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   read setting by setting for any printer, but changed only with a printer it suits chosen.
 * Long jobs: a slice does not outlive the app being swiped away, and one that Android ends for memory is lost
   (said at the next start, not resumed).
-* Calibration: input shaping (frequency and damping), cornering (junction deviation and jerk), the
-  pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the page). The
-  values a page opens with are the last ones sliced, also after a change of printer ("Back to Orca's values"
-  brings that printer's).
+* Calibration: the pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the
+  page). The values a filament test's page opens with are the last ones sliced, also after a change of printer
+  ("Back to Orca's values" brings that printer's).
 * The printer's page: values for a Duet's macro, a console for OctoPrint (it gives its answers only to its own page),
   a second camera (the first one is shown), WebRTC through Janus, and PrusaLink with a user name and password (it takes
   the API key).
@@ -502,6 +511,13 @@ gives (a block, a tile, a height, a number) was compared with the G-code at that
 next slice of the plate. A pattern too wide for the plate and a tower too tall were refused, the first leaving
 the earlier result in place, and a test's G-code was sent to the simulator. None of the tests has been
 printed: what to look for on each is taken from the desktop's guides.
+Input shaping and cornering were checked the same way for Klipper (K1 Max), Marlin 2 with junction deviation
+(Ender-3 V3 SE) and that profile set to RepRapFirmware: the value on every layer from the first to the last, one range for
+each axis, the damping and the shaper on the second layer, the profile's top speed and acceleration. A height read
+off each came to the value the G-code has there, and the next slice of the plate carried it: the start G-code line on
+Klipper, `M593`, the junction deviation and the jerk elsewhere. Which side shows which axis was read off the letters on the
+towers. Older Marlin and Bambu Lab printers are told why the shaping tests aren't for them, and values kept from
+before a change of firmware are dropped rather than sent. Not tried on a printer.
 Backups were checked on the VM by emptying the app and bringing one in: projects, model files, the font and the presets'
 settings were the same as before, compared outside the app. The same backup opened again offers nothing. Backups made
 awkward on purpose were opened too: cut short, from a newer version, not a backup, with a damaged model, a project or
