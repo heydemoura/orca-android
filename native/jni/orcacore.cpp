@@ -63,6 +63,7 @@
 #include "libslic3r/Triangulation.hpp"
 #include "libslic3r/Emboss.hpp"
 #include "libslic3r/NSVGUtils.hpp"
+#include "libslic3r/Measure.hpp"
 
 using json = nlohmann::json;
 using namespace Slic3r;
@@ -6334,6 +6335,225 @@ extern "C" JNIEXPORT jfloatArray JNICALL Java_app_orcamobile_core_OrcaCore_autoO
     } catch (const std::exception& e) {
         LOGE("autoOrient: %s", e.what());
         return nullptr;
+    }
+}
+
+// ---------------------------------------------------------------- measuring
+//
+// What was tapped on a model, by Orca's own measuring (Measure.hpp): a corner, a straight or round edge or a face, and how far
+// and at what angle two of them are. It is worked out afresh for every question; only the meshes stay ready for the next one.
+
+struct MeasuredPart {
+    indexed_triangle_set its;                      // sized and turned as in the view
+    std::vector<Vec3i32> neighbours;
+    AABBTreeIndirect::Tree3f tree;
+    std::unique_ptr<Measure::Measuring> facts;
+};
+struct MeasuredModel { std::string key; std::vector<MeasuredPart> parts; };
+
+std::vector<std::shared_ptr<MeasuredModel>> g_measured;   // the last used comes last
+
+std::shared_ptr<MeasuredModel> measured_model(const json& pick)
+{
+    auto& ready = g_measured;
+    const std::string key = pick.at("key").get<std::string>();
+    for (size_t i = 0; i < ready.size(); ++i)
+        if (ready[i]->key == key) { std::rotate(ready.begin() + i, ready.begin() + i + 1, ready.end()); return ready.back(); }
+    Model model; FileCache files;
+    ModelObject* mo = add_plate_object(model, pick.at("object"), 1, files);
+    Transform3d turn = Transform3d::Identity();
+    for (int i = 0; i < 9; ++i) turn.linear()(i / 3, i % 3) = pick.at("m").at(i).get<double>();
+    auto made = std::make_shared<MeasuredModel>();
+    made->key = key;
+    size_t triangles = 0;
+    for (const ModelVolume* v : mo->volumes) if (v->is_model_part()) triangles += v->mesh().its.indices.size();
+    if (triangles > 1500000) throw Slic3r::RuntimeError("This model has too many triangles to be measured on a phone");
+    for (const ModelVolume* v : mo->volumes) {
+        if (!v->is_model_part()) continue;
+        const Transform3d t = turn * v->get_matrix();
+        MeasuredPart p;
+        p.its = v->mesh().its;
+        its_transform(p.its, t, t.linear().determinant() < 0);
+        its_merge_vertices(p.its);
+        if (p.its.indices.empty()) continue;
+        p.neighbours = its_face_neighbors(p.its);
+        p.tree  = AABBTreeIndirect::build_aabb_tree_over_indexed_triangle_set(p.its.vertices, p.its.indices);
+        p.facts = std::make_unique<Measure::Measuring>(p.its);
+        made->parts.push_back(std::move(p));
+    }
+    if (ready.size() >= 3) ready.erase(ready.begin());
+    ready.push_back(made);
+    return made;
+}
+
+struct Picked {
+    Measure::SurfaceFeature feature{Vec3d::Zero()};   // in the view
+    double area = 0;
+    std::vector<Vec3d> triangles;                     // of a face, for the view to light up
+};
+
+// What lies under a finger at `at`, that comes down within `near` mm of where it was meant.
+Picked picked_feature(const MeasuredModel& model, const Vec3d& at, const Vec3d& place, double near)
+{
+    using namespace Measure;
+    const MeasuredPart* part = nullptr;
+    size_t face = 0; double best = std::numeric_limits<double>::max();
+    for (const MeasuredPart& p : model.parts) {
+        size_t f = 0; Vec3f on;
+        const double d = AABBTreeIndirect::squared_distance_to_indexed_triangle_set(p.its.vertices, p.its.indices, p.tree, Vec3f(at.cast<float>()), f, on);
+        if (d >= 0 && d < best) { best = d; face = f; part = &p; }
+    }
+    if (!part) throw Slic3r::RuntimeError("There is nothing to measure here");
+    const Transform3d still = Transform3d::Identity();
+    auto plane_of = [&](size_t f) { return part->facts->get_feature(f, at, still, true); };
+    const std::optional<SurfaceFeature> plane = plane_of(face);
+    if (!plane) throw Slic3r::RuntimeError("There is nothing to measure here");
+    const int number = int(plane->get_value());
+    const std::vector<SurfaceFeature>& own = part->facts->get_plane_features(number);
+    // sorted, and with some of them in it twice
+    std::vector<int> facets = part->facts->get_plane_triangle_indices(number);
+    facets.erase(std::unique(facets.begin(), facets.end()), facets.end());
+
+    std::optional<SurfaceFeature> found;
+    // The wall of a hole or a post is made of narrow strips. Their edges mean nothing: the circle they end at does.
+    if (facets.size() <= 64) {
+        std::set<int> beside;
+        for (int f : facets) for (int k = 0; k < 3; ++k) {
+            const int n = part->neighbours[f][k];
+            if (n < 0) continue;
+            if (const auto q = plane_of(n)) if (int(q->get_value()) != number) beside.insert(int(q->get_value()));
+        }
+        double nearest = std::numeric_limits<double>::max();
+        for (int q : beside)
+            for (const SurfaceFeature& c : part->facts->get_plane_features(q)) {
+                if (c.get_type() != SurfaceFeatureType::Circle) continue;
+                const auto [middle, radius, normal] = c.get_circle();
+                auto on_it = [&, m = middle, r = radius, n = normal](const Vec3d& p) {
+                    const Vec3d d = p - m;
+                    return std::abs(d.dot(n)) < 0.02 + 0.002 * r && std::abs(d.norm() - r) < 0.01 + 0.01 * r;
+                };
+                for (const SurfaceFeature& e : own) {
+                    if (e.get_type() != SurfaceFeatureType::Edge) continue;
+                    const auto [a, b] = e.get_edge();
+                    if (!on_it(a) || !on_it(b) || (b - a).norm() > 0.8 * radius) continue;
+                    const double d = std::abs((at - middle).dot(normal));
+                    if (d < nearest) { nearest = d; found = c; }
+                }
+            }
+    }
+    if (!found) {
+        double line = near, corner = near * 0.75;
+        std::optional<SurfaceFeature> point;
+        const SurfaceFeature tap(at);
+        for (const SurfaceFeature& f : own) {
+            if (f.get_type() == SurfaceFeatureType::Plane) continue;
+            const MeasurementResult r = get_measurement(f, tap);
+            if (r.distance_strict && r.distance_strict->dist < line) { line = r.distance_strict->dist; found = f; }
+            if (f.get_type() == SurfaceFeatureType::Edge)
+                for (const Vec3d& end : {f.get_pt1(), f.get_pt2()})
+                    if ((end - at).norm() < corner) { corner = (end - at).norm(); point = SurfaceFeature(end); }
+        }
+        if (point) found = point;
+    }
+    Picked out;
+    out.feature = found ? *found : *plane;
+    if (!found) {
+        const bool draw = facets.size() <= 6000;
+        for (int f : facets) {
+            const Vec3i32& i = part->its.indices[f];
+            const Vec3d a = part->its.vertices[i[0]].cast<double>(), b = part->its.vertices[i[1]].cast<double>(), c = part->its.vertices[i[2]].cast<double>();
+            out.area += (b - a).cross(c - a).norm() / 2;
+            if (draw) for (const Vec3d& p : {a, b, c}) out.triangles.push_back(p + place);
+        }
+    }
+    Transform3d t = Transform3d::Identity();
+    t.translation() = place;
+    out.feature.translate(t);
+    // an edge and a face are measured by the edges the face has
+    if (out.feature.get_type() == SurfaceFeatureType::Plane) {
+        out.feature.world_plane_features = std::make_shared<std::vector<SurfaceFeature>>(own);
+        for (SurfaceFeature& f : *out.feature.world_plane_features) f.translate(t);
+    }
+    return out;
+}
+
+// Where two straight pieces come nearest to each other. Orca looks at their ends only, and two that cross are near in between.
+Measure::DistAndPoints between_edges(const std::pair<Vec3d, Vec3d>& a, const std::pair<Vec3d, Vec3d>& b)
+{
+    const Vec3d u = a.second - a.first, v = b.second - b.first, w = a.first - b.first;
+    const double uu = u.dot(u), uv = u.dot(v), vv = v.dot(v), uw = u.dot(w), vw = v.dot(w), k = uu * vv - uv * uv;
+    auto in = [](double x) { return std::clamp(x, 0., 1.); };
+    double s = k > 1e-9 * uu * vv ? in((uv * vw - vv * uw) / k) : 0.;
+    double t = vv > 0 ? in((uv * s + vw) / vv) : 0.;
+    s = uu > 0 ? in((uv * t - uw) / uu) : 0.;
+    const Vec3d p = a.first + s * u, q = b.first + t * v;
+    return {(q - p).norm(), p, q};
+}
+
+// Request: {picks:[{key, object: a plate object without its shapes, m[9], t[3]: what takes its mesh into the view, at[3]: the
+// spot in the view, near: how far beside a finger may be, in mm}, and maybe a second one]}; `key` stands for object and m.
+// Answer: {features:[{type: point|edge|circle|plane, a[3], b[3], length?, radius?, area?, triangles?}…], distance?:{d, from, to},
+// middles?:{the same, from the middle of a circle}, angle?: degrees, across?: between two edges that don't meet in one plane}.
+// With no picks what is kept ready is let go.
+FN(measure)(JNIEnv* env, jobject, jstring jreq)
+{
+    try {
+        using namespace Measure;
+        const json req = json::parse(jstr(env, jreq));
+        auto vec = [](const json& j) { return Vec3d(j.at(0).get<double>(), j.at(1).get<double>(), j.at(2).get<double>()); };
+        auto arr = [](const Vec3d& v) { return json::array({v.x(), v.y(), v.z()}); };
+        if (req.at("picks").empty()) { g_measured.clear(); return out(env, json{{"ok", true}}); }
+        std::vector<Picked> found;
+        for (const json& p : req.at("picks")) {
+            const Vec3d place = vec(p.at("t"));
+            found.push_back(picked_feature(*measured_model(p), vec(p.at("at")) - place, place, p.value("near", 1.)));
+        }
+        json features = json::array();
+        for (const Picked& p : found) {
+            const SurfaceFeature& f = p.feature;
+            json j{{"a", arr(f.get_pt1())}, {"b", arr(f.get_pt2())}};
+            switch (f.get_type()) {
+            case SurfaceFeatureType::Point: j["type"] = "point"; break;
+            case SurfaceFeatureType::Edge: j["type"] = "edge"; j["length"] = (f.get_pt2() - f.get_pt1()).norm(); break;
+            case SurfaceFeatureType::Circle: j["type"] = "circle"; j["radius"] = f.get_value(); break;
+            default:
+                j["type"] = "plane"; j["area"] = p.area;
+                j["triangles"] = json::array();
+                for (const Vec3d& v : p.triangles) for (int k = 0; k < 3; ++k) j["triangles"].push_back(float(v[k]));
+            }
+            features.push_back(std::move(j));
+        }
+        json said{{"ok", true}, {"features", features}};
+        if (found.size() == 2) {
+            const SurfaceFeature &a = found[0].feature, &b = found[1].feature;
+            auto put = [&](const char* name, const DistAndPoints& d) {
+                if (std::isfinite(d.dist)) said[name] = {{"d", d.dist}, {"from", arr(d.from)}, {"to", arr(d.to)}};
+            };
+            const MeasurementResult r = get_measurement(a, b);
+            std::optional<DistAndPoints> d = r.distance_strict ? r.distance_strict : r.distance_infinite;
+            const bool edges = a.get_type() == SurfaceFeatureType::Edge && b.get_type() == SurfaceFeatureType::Edge;
+            if (edges) d = between_edges(a.get_edge(), b.get_edge());
+            if (d) put("distance", *d);
+            const bool ca = a.get_type() == SurfaceFeatureType::Circle, cb = b.get_type() == SurfaceFeatureType::Circle;
+            // what people want of two holes is how far their middles are
+            if (ca || cb) {
+                SurfaceFeature ma = ca ? SurfaceFeature(std::get<0>(a.get_circle())) : a, mb = cb ? SurfaceFeature(std::get<0>(b.get_circle())) : b;
+                const MeasurementResult m = get_measurement(ma, mb);
+                if (const auto& e = m.distance_strict ? m.distance_strict : m.distance_infinite) put("middles", *e);
+            }
+            if (r.angle && std::isfinite(r.angle->angle)) {
+                said["angle"] = r.angle->angle * 180. / PI;
+                if (edges && !r.angle->coplanar) said["across"] = true;
+            } else if ((ca || a.get_type() == SurfaceFeatureType::Plane) && (cb || b.get_type() == SurfaceFeatureType::Plane)) {
+                // a circle leans as the face it is on does
+                const Vec3d n = ca ? a.get_pt2() : a.get_pt1(), m = cb ? b.get_pt2() : b.get_pt1();
+                said["angle"] = std::acos(std::clamp(std::abs(n.normalized().dot(m.normalized())), 0., 1.)) * 180. / PI;
+            }
+        }
+        return out(env, said);
+    } catch (const std::exception& e) {
+        LOGE("measure: %s", e.what());
+        return out(env, err(e.what()));
     }
 }
 

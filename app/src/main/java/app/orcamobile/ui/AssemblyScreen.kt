@@ -14,6 +14,7 @@ import androidx.compose.material.icons.automirrored.outlined.RotateRight
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.outlined.Straighten
 import androidx.compose.material.icons.outlined.JoinInner
 import androidx.compose.material.icons.outlined.OpenWith
 import androidx.compose.material.icons.outlined.Remove
@@ -35,6 +36,9 @@ import app.orcamobile.AppState
 import app.orcamobile.AssemblyItem
 import app.orcamobile.AssemblyTab
 import app.orcamobile.FaceSpot
+import app.orcamobile.MeasurePick
+import app.orcamobile.Measured
+import app.orcamobile.Measurement
 import app.orcamobile.model.Mat3
 import app.orcamobile.model.Mesh
 import app.orcamobile.model.Stance
@@ -101,7 +105,7 @@ private fun AssemblyView(s: AppState, modifier: Modifier) {
     val renderer = remember { SceneRenderer(s.assemblyCamera) }
     val items = s.assembly; val spread = s.assemblySpread; val pick = s.assemblyPick; val tab = s.assemblyTab
     val face = s.assemblyFace; val joint = s.assemblyJoint
-    val colors = s.slots.map { it.color }
+    val colors = s.slots.map { it.color }; val measured = s.measured; val measuring = s.measuring
     val shown = remember(items, spread) { drawn(items, spread) }
     AndroidView(modifier = modifier, factory = { ctx ->
         SceneView(ctx, renderer).apply {
@@ -111,7 +115,13 @@ private fun AssemblyView(s: AppState, modifier: Modifier) {
             onTap = { x, y ->
                 val t = touch(s, renderer, x, y)
                 val id = s.assemblyPick
-                if (id == null || s.assemblyTab != AssemblyTab.Join || t == null) {
+                if (s.measuring) {
+                    val dp = resources.displayMetrics.density
+                    // an edge against the sky is easily missed by a little
+                    val u = t ?: (0 until 8).firstNotNullOfOrNull { k -> touch(s, renderer, x + 9f * dp * cos(k * PI / 4).toFloat(), y + 9f * dp * sin(k * PI / 4).toFloat()) }
+                    if (u != null) measurePick(renderer, u, x, y, 12f * dp)?.let { s.measureTap(it) }
+                }
+                else if (id == null || s.assemblyTab != AssemblyTab.Join || t == null) {
                     s.assemblyPick = t?.item?.o?.id
                     if (s.assemblyPick != id) { s.assemblyFace = null; s.assemblyJoint = null }
                 } else if (s.assemblySpread > 1.001f) s.toast = "Bring Spread back to 0 to join models"
@@ -128,7 +138,8 @@ private fun AssemblyView(s: AppState, modifier: Modifier) {
             var held: Touch? = null; var plane = STILL; var moved = false
             onLongPress = { x, y ->
                 val t = touch(s, renderer, x, y)
-                if (t != null && s.assemblySpread > 1.001f) { s.toast = "Bring Spread back to 0 to move models"; false }
+                if (s.measuring) false
+                else if (t != null && s.assemblySpread > 1.001f) { s.toast = "Bring Spread back to 0 to move models"; false }
                 else {
                     held = t; moved = false
                     if (t != null) {
@@ -158,7 +169,7 @@ private fun AssemblyView(s: AppState, modifier: Modifier) {
     }, update = { v ->
         renderer.darkTheme = dark
         renderer.uncovered = side
-        renderer.centerShift = if (side) 0f else if (pick == null) 0.24f else 0.42f
+        renderer.centerShift = if (side) 0f else if (pick == null && !measuring) 0.24f else 0.42f
         val b = AssemblyItem.boxOf(items)
         renderer.alone = b?.let { FloatArray(6) { k -> val m = (b[k % 3] + b[k % 3 + 3]) / 2; m + (b[k] - m) * spread } } ?: floatArrayOf(0f, 0f, 0f, 1f, 1f, 1f)
         renderer.bedH = b?.let { (it[5] - it[2]) * spread } ?: 1f
@@ -180,9 +191,59 @@ private fun AssemblyView(s: AppState, modifier: Modifier) {
             }
         }
         renderer.objects = scene
-        renderer.marks = marks(items.firstOrNull { it.o.id == pick }.takeIf { spread <= 1.001f }, tab, face, joint, renderer.distance, dark)
+        renderer.marks = if (measuring) measuredMarks(measured, renderer.distance, dark) else marks(items.firstOrNull { it.o.id == pick }.takeIf { spread <= 1.001f }, tab, face, joint, renderer.distance, dark)
         v.requestRender()
     })
+}
+
+/** The spot under a finger as something to measure; how much the finger covers there goes with it. */
+private fun measurePick(renderer: SceneRenderer, t: Touch, x: Float, y: Float, reach: Float): MeasurePick? {
+    val inv = Mat3.inverse(t.item.linear) ?: return null
+    val (a, b) = renderer.ray(x, y) ?: return null
+    val (c, d) = renderer.ray(x + reach, y) ?: return null
+    val k = run { val v = FloatArray(3) { b[it] - a[it] }; val l = v[0] * v[0] + v[1] * v[1] + v[2] * v[2]; ((t.at[0] - a[0]) * v[0] + (t.at[1] - a[1]) * v[1] + (t.at[2] - a[2]) * v[2]) / l }
+    val near = sqrt((0..2).sumOf { i -> ((c[i] + (d[i] - c[i]) * k) - (a[i] + (b[i] - a[i]) * k)).toDouble().let { it * it } }).toFloat()
+    val o = t.item.stance.t
+    return MeasurePick(t.item.o.id, Mat3.apply(inv, t.at[0] - o[0], t.at[1] - o[1], t.at[2] - o[2]), near)
+}
+
+private val FIRST = floatArrayOf(0.98f, 0.62f, 0.16f); private val SECOND = floatArrayOf(0.35f, 0.66f, 1f)
+private fun thingColor(i: Int) = (if (i == 0) FIRST else SECOND).let { Color(it[0], it[1], it[2]) }
+
+/** A line from [a] to [b] as thick as can be seen: two bands that cross. */
+private fun band(a: FloatArray, b: FloatArray, w: Float, color: FloatArray): SceneMark {
+    val d = FloatArray(3) { b[it] - a[it] }; val l = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).coerceAtLeast(1e-6f)
+    val u = (if (abs(d[2]) < 0.9f * l) floatArrayOf(-d[1], d[0], 0f) else floatArrayOf(0f, -d[2], d[1])).let { u -> val n = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]); FloatArray(3) { u[it] / n * w } }
+    val v = floatArrayOf((d[1] * u[2] - d[2] * u[1]) / l, (d[2] * u[0] - d[0] * u[2]) / l, (d[0] * u[1] - d[1] * u[0]) / l)
+    val out = ArrayList<Float>(36)
+    for (s in listOf(u, v)) for ((p, g) in listOf(a to 1f, a to -1f, b to 1f, b to 1f, a to -1f, b to -1f)) for (i in 0..2) out.add(p[i] + g * s[i])
+    return SceneMark(out.toFloatArray(), color, false, loose = true)
+}
+
+/** What was measured, lit up, and the way between the two. */
+private fun measuredMarks(m: Measurement?, distance: Float, dark: Boolean): List<SceneMark> {
+    if (m == null) return emptyList()
+    val out = ArrayList<SceneMark>(); val w = distance * 0.0022f
+    fun line(a: FloatArray, b: FloatArray, c: FloatArray, w: Float) { repeat(2) { out += band(a, b, w, c) }; out += SceneMark(a + b, c, false) }
+    fun dot(p: FloatArray, c: FloatArray) { for (i in 0..2) { val r = w * 1.9f; line(FloatArray(3) { p[it] - if (it == i) r else 0f }, FloatArray(3) { p[it] + if (it == i) r else 0f }, c, w * 1.5f) } }
+    m.things.forEachIndexed { i, t ->
+        val c = if (i == 0) FIRST else SECOND
+        when (t.type) {
+            "point" -> dot(t.a, c)
+            "edge" -> line(t.a, t.b, c, w)
+            "circle" -> {
+                val n = t.b
+                val u = (if (abs(n[2]) < 0.9f) floatArrayOf(-n[1], n[0], 0f) else floatArrayOf(0f, -n[2], n[1])).let { u -> val l = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]); FloatArray(3) { u[it] / l } }
+                val v = floatArrayOf(n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0])
+                fun at(k: Int): FloatArray { val g = 2 * PI * k / 48; return FloatArray(3) { t.a[it] + t.radius * (cos(g).toFloat() * u[it] + sin(g).toFloat() * v[it]) } }
+                for (k in 0 until 48) line(at(k), at(k + 1), c, w)
+                dot(t.a, c)
+            }
+            else -> if (t.triangles.isNotEmpty()) out += SceneMark(t.triangles, c, false, loose = true) else dot(t.b, c)
+        }
+    }
+    (m.middles ?: m.distance)?.takeIf { it.d > 1e-3f }?.let { line(it.from, it.to, if (dark) floatArrayOf(1f, 1f, 1f) else floatArrayOf(0.1f, 0.12f, 0.13f), w * 0.8f); dot(it.from, FIRST); dot(it.to, SECOND) }
+    return out
 }
 
 /** The directions a picked model is moved along or turned about, or the faces it is joined by. */
@@ -205,7 +266,7 @@ private fun marks(a: AssemblyItem?, tab: AssemblyTab, face: FaceSpot?, joint: Fa
 /** The models of all plates put together: to see how they fit, and to put them so. Nothing about the print changes. */
 @Composable
 fun AssemblyScreen(s: AppState) {
-    BackHandler { if (s.assemblyPick != null) { s.assemblyPick = null; s.assemblyFace = null; s.assemblyJoint = null } else s.closeAssembly() }
+    BackHandler { if (s.measuring && s.measured != null) s.setMeasure(true) else if (s.measuring) s.setMeasure(false) else if (s.assemblyPick != null) { s.assemblyPick = null; s.assemblyFace = null; s.assemblyJoint = null } else s.closeAssembly() }
     val side = sideways()
     val picked = s.assembly.firstOrNull { it.o.id == s.assemblyPick }
     Box(Modifier.fillMaxSize()) {
@@ -218,11 +279,12 @@ fun AssemblyScreen(s: AppState) {
                 Text((if (s.assembly.size == 1) "1 model" else "${s.assembly.size} models") + if (plates > 1) " from $plates plates" else "",
                     style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            IconToggleButton(s.measuring, { s.setMeasure(it) }) { Icon(Icons.Outlined.Straighten, "Measure") }
             IconButton(onClick = { s.undoAssembly() }, enabled = s.assemblyUndoable) { Icon(Icons.AutoMirrored.Outlined.Undo, "Undo") }
             IconButton(onClick = { s.resetAssembly() }, enabled = s.assembly.any { it.own }) { Icon(Icons.Outlined.Restore, "Back to how they stand on the plates") }
         } }
         if (!side) { TopScrim(); head(Modifier.windowInsetsPadding(WindowInsets.statusBars)) }
-        val panel: @Composable ColumnScope.() -> Unit = { if (picked == null) Together(s) else Picked(s, picked) }
+        val panel: @Composable ColumnScope.() -> Unit = { if (s.measuring) Measures(s, s.measured) else if (picked == null) Together(s) else Picked(s, picked) }
         if (side) SidePanel {
             head(Modifier)
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 16.dp), content = panel)
@@ -230,6 +292,67 @@ fun AssemblyScreen(s: AppState) {
             val cap = (LocalConfiguration.current.screenHeightDp * 0.5f).dp
             Column(Modifier.windowInsetsPadding(WindowInsets.navigationBars).heightIn(max = cap).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 14.dp, bottom = 16.dp), content = panel)
         }
+    }
+}
+
+/** What was tapped to be measured, and how far apart the two are. */
+@Composable
+private fun Measures(s: AppState, m: Measurement?) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Measure", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        IconButton(onClick = { s.setMeasure(false) }) { Icon(Icons.Filled.Close, "Stop measuring") }
+    }
+    if (m == null) { Hint("Tap a corner, an edge, the rim or wall of a hole, or a face. Tap a second one, on this model or another, for how far apart they are. Pinch closer for small things."); return }
+    fun mm(v: Float) = "%.2f mm".format(java.util.Locale.ENGLISH, v)
+    if (m.things.size == 2) {
+        val round = m.things.any { it.type == "circle" }
+        val bothRound = m.things.all { it.type == "circle" }
+        val way = m.middles ?: m.distance
+        if (way != null) {
+            Value(if (bothRound) "Middle to middle" else if (m.middles != null) "From the middle" else "Distance", mm(way.d), true)
+            val d = FloatArray(3) { abs(way.to[it] - way.from[it]) }
+            if (way.d > 0.005f && d.count { it > 0.005f } > 1) Row(Modifier.padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                listOf("X", "Y", "Z").forEachIndexed { i, a -> Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(8.dp).clip(CircleShape).background(axisColor(i))); Spacer(Modifier.width(6.dp))
+                    Text("$a ${"%.2f".format(java.util.Locale.ENGLISH, d[i])}", style = MaterialTheme.typography.bodyMedium)
+                } }
+            }
+        }
+        if (round && m.middles != null) m.distance?.let { Value(if (bothRound) "Rim to rim" else "From the rim", mm(it.d), false) }
+        m.angle?.let { a ->
+            // two faces: the corner they make can be read from either side
+            val both = m.things.all { it.type == "plane" } && abs(a - 90f) > 0.05f
+            if (a < 0.05f) Value("Angle", "Parallel", way == null)
+            else Value(if (m.across) "Angle, passing each other" else "Angle", if (both) "${deg(a)} / ${deg(180f - a)}" else deg(a), way == null)
+        }
+    }
+    m.things.forEachIndexed { i, t ->
+        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(10.dp).clip(CircleShape).background(thingColor(i))); Spacer(Modifier.width(12.dp))
+            Text(told(t), Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            IconButton(onClick = { s.measureDrop(i) }) { Icon(Icons.Filled.Close, "Leave out ${told(t)}", Modifier.size(20.dp)) }
+        }
+    }
+    Hint(if (m.things.size == 1) "Tap a second one for how far apart they are." else "Another tap takes the place of the second.")
+}
+
+private fun deg(v: Float) = "%.1f°".format(java.util.Locale.ENGLISH, v)
+
+private fun told(t: Measured): String {
+    fun n(v: Float) = "%.2f".format(java.util.Locale.ENGLISH, v)
+    return when (t.type) {
+        "point" -> "Corner"
+        "edge" -> "Edge, ${n(t.length)} mm long"
+        "circle" -> "Circle, Ø ${n(t.radius * 2)} mm"
+        else -> "Face, ${n(t.area)} mm²"
+    }
+}
+
+@Composable
+private fun Value(name: String, value: String, big: Boolean) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, style = if (big) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
     }
 }
 

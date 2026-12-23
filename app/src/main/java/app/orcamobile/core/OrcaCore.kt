@@ -166,6 +166,13 @@ object OrcaCore {
      */
     external fun autoOrient(paths: String, pick: Int, xf: FloatArray): FloatArray?
 
+    /**
+     * What was tapped on one or two models of the assembly view, by Orca's own measuring, and how far apart they are.
+     * Request: {picks:[{key, object, m[9], t[3], at[3], near}…]}, see `measure` in orcacore.cpp. Returns {ok, features:[{type:
+     * point|edge|circle|plane, …}], distance?, middles?, angle?, across?}. No picks: what it keeps ready is let go.
+     */
+    external fun measure(requestJson: String): String
+
     // ---- painting on a model: one at a time, kept loaded in the engine between calls ----
     /**
      * Starts painting on a plate object: its entry of a slice request plus `filaments` (how many slots there are).

@@ -2308,6 +2308,50 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Where the picked model was joined last, and which way the face there looks: what it is turned about and moved off. */
     var assemblyJoint by mutableStateOf<FaceSpot?>(null)
 
+    // ---- measuring in the assembly view
+    /** Whether a tap measures instead of picking a model. */
+    var measuring by mutableStateOf(false); private set
+    private var measurePicks = emptyList<MeasurePick>()
+    var measured by mutableStateOf<Measurement?>(null); private set
+    private var measureJob: Job? = null
+
+    fun setMeasure(on: Boolean) {
+        measuring = on
+        measureJob?.cancel(); measurePicks = emptyList(); measured = null
+        if (on) { spreadAssembly(1f); assemblyPick = null; assemblyFace = null; assemblyJoint = null }
+        else viewModelScope.launch(engine) { runCatching { OrcaCore.measure("{\"picks\":[]}") } }
+    }
+
+    /** One more thing to measure; the third takes the place of the second. */
+    fun measureTap(p: MeasurePick) = measureAgain(measurePicks.take(1) + p)
+    fun measureDrop(i: Int) = measureAgain(measurePicks.filterIndexed { k, _ -> k != i })
+
+    /** Measures [picks] where their models are now. What can't be measured leaves things as they were. */
+    private fun measureAgain(picks: List<MeasurePick> = measurePicks) {
+        measureJob?.cancel()
+        val on = picks.mapNotNull { p -> assembly.firstOrNull { it.o.id == p.id }?.let { p to it } }
+        if (on.isEmpty()) { measurePicks = emptyList(); measured = null; return }
+        val req = JSONObject().put("picks", JSONArray().apply {
+            for ((p, a) in on) {
+                val at = Mat3.apply(a.linear, p.at[0], p.at[1], p.at[2])
+                put(JSONObject().put("key", meshKey(a.o.sources, a.o.pick) + a.linear.joinToString(",")).put("m", numbers(a.linear)).put("t", numbers(a.stance.t)).put("near", p.near.toDouble())
+                    .put("at", numbers(FloatArray(3) { at[it] + a.stance.t[it] }))
+                    .put("object", JSONObject().put("name", a.o.name).put("path", a.o.sources.first()).put("paths", JSONArray(a.o.sources)).put("object", a.o.pick).put("extras", JSONArray())))
+            }
+        }).toString()
+        measureJob = viewModelScope.launch {
+            // a big model takes a moment the first time
+            val slow = launch { delay(400); if (busy == null) busy = "Measuring" }
+            val r = try { withContext(engine) { JSONObject(OrcaCore.measure(req)) } } finally { slow.cancel(); if (busy == "Measuring") busy = null }
+            if (!r.optBoolean("ok")) { toast = r.optString("error"); return@launch }
+            fun way(k: String) = r.optJSONObject(k)?.let { MeasuredWay(it.getDouble("d").toFloat(), floats(it.getJSONArray("from")), floats(it.getJSONArray("to"))) }
+            measurePicks = on.map { it.first }
+            measured = Measurement(r.getJSONArray("features").let { f -> List(f.length()) { i -> f.getJSONObject(i).let { j ->
+                Measured(j.getString("type"), floats(j.getJSONArray("a")), floats(j.getJSONArray("b")), j.optDouble("length", 0.0).toFloat(), j.optDouble("radius", 0.0).toFloat(), j.optDouble("area", 0.0).toFloat(), j.optJSONArray("triangles")?.let { floats(it) } ?: FloatArray(0))
+            } } }, way("distance"), way("middles"), if (r.has("angle")) r.getDouble("angle").toFloat() else null, r.optBoolean("across"))
+        }
+    }
+
     private fun numbers(a: FloatArray) = JSONArray().apply { a.forEach { put(it.toDouble()) } }
     private fun floats(a: JSONArray) = FloatArray(a.length()) { a.optDouble(it, 0.0).toFloat() }
 
@@ -2331,7 +2375,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         return Stance(st.r, FloatArray(3) { st.t[it] + d[it] })
     }
 
-    fun openAssembly() {
+    fun openAssembly(measure: Boolean = false) {
         if (!mayLeavePlate()) return
         viewModelScope.launch {
             busy = "Putting it together"
@@ -2350,12 +2394,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 if (left > 0) toast = if (left == 1) "One model is too big to be shown here with the others" else "$left models are too big to be shown here with the others"
                 frameAssembly()
                 screen = Screen.Assembly
+                setMeasure(measure)
             } finally { busy = null }
         }
     }
 
     fun closeAssembly() {
         if (screen == Screen.Assembly) screen = Screen.Plate
+        if (measuring) setMeasure(false)
         assembly = emptyList(); assemblyPast.clear(); assemblyPick = null; assemblyFace = null; assemblyJoint = null
         if (!platesAround) around.clear()
     }
@@ -2380,7 +2426,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun undoAssembly() {
         assembly = assemblyPast.removeLastOrNull() ?: return
         assemblyFace = null; assemblyJoint = null
-        saveAssembly()
+        saveAssembly(); if (measuring) measureAgain()
     }
 
     /** Everything back to how it stands on the plates. */
@@ -2388,7 +2434,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         assemblyStep()
         assembly = assembly.map { it.asPlaced() }
         assemblySpread = 1f; assemblyFace = null; assemblyJoint = null
-        saveAssembly(); frameAssembly()
+        saveAssembly(); frameAssembly(); if (measuring) measureAgain()
     }
 
     /** Joins the picked model to another one: its face [mine] comes to lie on [other], middle on middle. */

@@ -324,6 +324,7 @@ fun TopBar(s: AppState) {
                     enabled = s.coreReady && s.printerPreset.isNotEmpty() && s.modelsTotal > 0, onClick = { menu = false; s.sliceAll() })
                 DropdownMenuItem(text = { Text("Plates") }, leadingIcon = { Icon(Icons.Outlined.Dashboard, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.sheet = Sheet.Plates })
                 DropdownMenuItem(text = { Text("Assembly") }, leadingIcon = { Icon(Icons.Outlined.ViewInAr, null) }, enabled = s.coreReady && s.plateReady && s.modelsTotal > 0, onClick = { menu = false; s.openAssembly() })
+                DropdownMenuItem(text = { Text("Measure") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.plateReady && s.modelsTotal > 0, onClick = { menu = false; s.openAssembly(measure = true) })
                 DropdownMenuItem(text = { Text("Add a plate") }, leadingIcon = { Icon(Icons.Outlined.LibraryAdd, null) }, enabled = s.coreReady, onClick = { menu = false; s.addPlate() })
                 DropdownMenuItem(text = { Text("Calibration") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.printerPreset.isNotEmpty(),
                     onClick = { menu = false; s.openCalibration() })

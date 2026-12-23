@@ -10,6 +10,18 @@ enum class AssemblyTab(val label: String) { Move("Move"), Turn("Turn"), Join("Jo
 /** A spot on model [id] in the assembly view: the middle of a face of it, and which way that looks. */
 class FaceSpot(val id: Long, val at: FloatArray, val normal: FloatArray)
 
+/** A spot that was tapped to be measured: on model [id], [at] in the frame of its mesh, and how much a finger covers there in mm. */
+class MeasurePick(val id: Long, val at: FloatArray, val near: Float)
+
+/** What was measured: "point", "edge", "circle" or "plane", its place in the view and its size. */
+class Measured(val type: String, val a: FloatArray, val b: FloatArray, val length: Float, val radius: Float, val area: Float, val triangles: FloatArray)
+
+/** How far two things are from each other, and where. */
+class MeasuredWay(val d: Float, val from: FloatArray, val to: FloatArray)
+
+/** One or two things measured. [distance] is the shortest way, [middles] the one from the middle of what is round. [across]: the angle is that of two edges that pass each other. */
+class Measurement(val things: List<Measured>, val distance: MeasuredWay?, val middles: MeasuredWay?, val angle: Float?, val across: Boolean)
+
 /**
  * One model in the assembly view: the [index]-th of plate [plate] (its id). [placed] is where it is there as long as nobody
  * has moved anything, [own] whether it has a place of its own by now.

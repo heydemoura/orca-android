@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Creality Print on stock firmware, and ElegooLink. Bambu Lab printing is new and **has not been tried on a real Bambu Lab printer yet**.
-* A few desktop tools (belt printers and measuring in the assembly view, among others). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (belt printers and the desktop's account sync, among others). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -89,6 +89,10 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   turned about that spot or moved off it. Undo, and a button that puts everything back to how it stands on the plates. The pieces of a cut, and of
   a model taken apart, are in their place there from the start. None of it changes the plates or the print, no plate has to be
   sliced again for it, and it travels in the project's 3MF file the way the desktop keeps it, both ways (`Assembly.kt`, `AssemblyScreen.kt`).
+* **Measure** (More, or the ruler in the assembly view): tap a corner, an edge, the rim or wall of a hole, or a face for its
+  length, diameter or area; tap a second one, on the same model or another, for the distance between them, along X, Y
+  and Z too, and the angle. Two holes are measured from middle to middle and from rim to rim. It is Orca's own measuring
+  (`Measure.hpp`, called from `measure` in `native/jni/orcacore.cpp`), on the models as they are sized and put together.
 * **Slice all plates** (More): every plate that isn't sliced yet, one after the other, with what came of each on one
   list and all of them uploaded with one button (never started). A plate stays sliced until it or a setting changes.
   A plate with a model that doesn't fit the printer isn't sliced, as on the desktop.
@@ -427,7 +431,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 * The top piece of a cut at an angle stands another way than before, and layers are always level: it loses the layer
   heights that were drawn or set for a height range (said after the cut).
 * The assembly view shows and moves whole models: the parts of one model can be spread apart there, not put elsewhere.
-  Measuring there is missing too.
+  Text and drawings raised on a model can't be measured, nor can a model of more than 1.5 million triangles.
 * Text and drawings: text inside an SVG has to be turned into paths first. A gradient prints in the one colour in its middle, and a
   drawing in its colours lies flat: it can't follow a round surface. In a 3MF they travel as shapes, each colour as one of
   its own: the words can't be changed after opening it.

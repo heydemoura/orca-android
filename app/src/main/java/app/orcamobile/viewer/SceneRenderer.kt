@@ -71,9 +71,10 @@ class SceneTower(val box: FloatArray, val brim: Float, val selected: Boolean)
  */
 class ScenePlate(val x: Float, val y: Float, val name: String, val current: Boolean, val target: Boolean = false)
 
-/** Growable pos+colour vertex list for the few lines and faces drawn on top of the plate. */
-class SceneMark(val points: FloatArray, val color: FloatArray, val filled: Boolean)
+/** A shape drawn on top of the models: its outline, [filled] or not. [loose]: the points are triangles by themselves, drawn without a line round them. */
+class SceneMark(val points: FloatArray, val color: FloatArray, val filled: Boolean, val loose: Boolean = false)
 
+/** Growable pos+colour vertex list for the few lines and faces drawn on top of the plate. */
 private class Verts {
     var a = FloatArray(1536); var n = 0
     fun put(x: Float, y: Float, z: Float, c: FloatArray, shade: Float = 1f) {
@@ -737,6 +738,7 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         }
         fun put(m: SceneMark) {
             val p = m.points; val n = p.size / 3
+            if (m.loose) { for (k in 0 until n) faces.put(p[k * 3], p[k * 3 + 1], p[k * 3 + 2], m.color); return }
             for (i in 0 until n) {
                 val j = (i + 1) % n
                 edges.line(p[i * 3], p[i * 3 + 1], p[i * 3 + 2], p[j * 3], p[j * 3 + 1], p[j * 3 + 2], m.color)
