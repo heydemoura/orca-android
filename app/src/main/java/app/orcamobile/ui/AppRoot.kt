@@ -103,6 +103,7 @@ fun AppRoot(s: AppState) {
     Sheets(s, snackbar)
     s.sliceProblem?.let { SliceProblemDialog(s, it) }
     if (s.pendingFiles.size > 1) JoinFilesDialog(s)
+    s.pendingProject?.let { PendingProjectDialog(s, it) }
     s.pendingDrawing?.let { DrawingDialog(s, it) }
     s.importReport?.let { ImportReportDialog(s, it) }
     s.backupReport?.let { BackupReportDialog(s, it) }

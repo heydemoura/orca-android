@@ -328,6 +328,9 @@ data class ArtDraft(
 /** How many of the backups it made by itself the app keeps. */
 const val AUTO_KEPT = 5
 
+/** A project from the desktop that was opened while there are models here: beside them or in their place is for the person to say. */
+class ProjectFile(val file: File, val name: String)
+
 /** A drawing in several colours that was opened to become a model: in one piece or in its colours is for the person to say. */
 class DrawingOffer(val file: File, val name: String, val inks: List<Int>)
 
@@ -573,6 +576,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         private set
     /** Several files picked at once, waiting for the answer to "separate models, or the parts of one?". */
     var pendingFiles by mutableStateOf<List<Uri>>(emptyList())
+    var pendingProject by mutableStateOf<ProjectFile?>(null)
     /** A drawing that comes in several colours, while the app asks what to make of it. */
     var pendingDrawing by mutableStateOf<DrawingOffer?>(null)
     /** Where the prime tower goes, or null when this plate prints none. */
@@ -1488,14 +1492,35 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val inks = inksOf(dst)
                 if (inks.size > 1) { pendingDrawing?.file?.delete(); pendingDrawing = DrawingOffer(dst, name.substringBeforeLast('.'), inks); return@launch }
             }
+            if (modelsTotal > 0 && busy == null && name.endsWith(".3mf", true) && isProject(dst)) { pendingProject?.file?.delete(); pendingProject = ProjectFile(dst, name); return@launch }
+            takeIn(dst, name)
+        } catch (e: Exception) { toast = "Couldn't open that file" }
+    }
+
+    /** Whether a 3MF file is a project of OrcaSlicer or Bambu Studio, with settings and plates of its own. */
+    private suspend fun isProject(f: File) = withContext(Dispatchers.IO) { runCatching { java.util.zip.ZipFile(f).use { it.getEntry("Metadata/project_settings.config") != null } }.getOrDefault(false) }
+
+    /** What was asked about [pendingProject] is said: it opens as a project of its own ([alone]), or its models join those here. Null drops it. */
+    fun openPending(alone: Boolean?) {
+        val p = pendingProject ?: return
+        pendingProject = null
+        if (alone == null) { p.file.delete(); return }
+        if (alone) {
+            if (!mayLeavePlate()) { p.file.delete(); return }
+            newProject()
+        }
+        viewModelScope.launch { try { takeIn(p.file, p.name) } catch (e: Exception) { toast = "Couldn't open that file" } }
+    }
+
+    /** Puts what is in the app's own copy [dst] of a file called [name] on the plate. */
+    private suspend fun takeIn(dst: File, name: String) {
             var ready: Readied? = null
             val added = try { ready = readied(dst, name); addModelFiles(ready.files, name.substringBeforeLast('.'), ready.names) }
-            catch (e: Exception) { dst.delete(); ready?.files?.forEach { it.delete() }; toast = (e as? UnreadableFile)?.message ?: unreadable(name); return@launch }
+            catch (e: Exception) { dst.delete(); ready?.files?.forEach { it.delete() }; toast = (e as? UnreadableFile)?.message ?: unreadable(name); return }
             if (name.endsWith(".3mf", true)) offerProject(dst, name.substringBeforeLast('.'), added)
             // The dialog about the project's settings says what its models brought along; without one, a note does.
             if (projectOffer == null && toast == null && added.own.any)
                 toast = "${if (added.models == 1) "This model" else "These models"} came with ${added.own.words(added.models)}. Select ${if (added.models == 1) "it" else "one"} and tap the sliders to see them."
-        } catch (e: Exception) { toast = "Couldn't open that file" }
     }
 
     // ---------------- the settings a 3MF project was saved with ----------------

@@ -13,6 +13,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.orcamobile.AppState
 import app.orcamobile.ProjectFilament
+import app.orcamobile.ProjectFile
 import app.orcamobile.ProjectOffer
 import app.orcamobile.ProjectPart
 import org.json.JSONObject
@@ -186,5 +187,19 @@ fun ProjectOfferDialog(s: AppState, o: ProjectOffer) {
         },
         confirmButton = { TextButton(enabled = useProcess || useFilaments, onClick = { s.applyProject(o, useProcess, useFilaments) }) { Text(if (both && !(useProcess && useFilaments)) "Use what is ticked" else "Use them") } },
         dismissButton = { TextButton(onClick = close) { Text("Not now") } },
+    )
+}
+
+/** A project was opened while there are models on the plates: whether it takes their place or joins them. */
+@Composable
+fun PendingProjectDialog(s: AppState, p: ProjectFile) {
+    val here = s.project
+    AlertDialog(
+        onDismissRequest = { s.openPending(null) },
+        title = { Text("Open ${p.name.substringBeforeLast('.')}?") },
+        text = { Text("It is a project with settings and plates of its own. " + if (here != null) "Opened by itself, it takes the place of “${here.name}”, which stays saved among your projects."
+            else "Opened by itself, it takes the place of what is on the plates now. That isn't saved as a project and would be gone.") },
+        confirmButton = { TextButton(onClick = { s.openPending(true) }) { Text("Open it by itself") } },
+        dismissButton = { TextButton(onClick = { s.openPending(false) }) { Text("Add to these plates") } },
     )
 }

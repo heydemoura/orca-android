@@ -447,7 +447,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   A project's 3MF file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
-* Several plates: plates from a file are always added after the ones there. A model moved to a
+* Several plates: a project from a file opens by itself, or its plates are added after the ones there. A model moved to a
   plate with no room left stands in its middle until that plate is shown, also in an export.
 * Presets: the bed model and texture that come in a printer bundle, and the desktop's account sync. A preset can be
   read setting by setting for any printer, but changed only with a printer it suits chosen.
