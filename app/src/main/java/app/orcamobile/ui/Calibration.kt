@@ -190,6 +190,9 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
     val wrong = Calib.problem(test, v, f)
     val tall = if (wrong == null) Calib.height(test, v, f) else 0.0
     val tooTall = tall > f.bedH + 0.01
+    // a batch on several plates goes on with the next one that wasn't sliced yet
+    val more = rec != null && slot == rec.slot && rec.goesOn(v, filament.preset, s.printerPreset, f)
+    var part by remember(rec) { mutableIntStateOf(if (rec == null) 0 else (1..rec.parts).map { (rec.part + it) % rec.parts }.firstOrNull { it !in rec.made } ?: rec.part) }
     val canSlice = wrong == null && !tooTall && unsuited == null && s.coreReady
 
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp)) {
@@ -236,7 +239,7 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
             }
         }
         if (test == CalibTest.Pa && v.method == "pattern") {
-            AppSwitchRow("Several speeds and accelerations", "One pattern for each pair of them, on one plate. The result is a table: the printer then uses the value that suits how fast it is printing.", v.batch) {
+            AppSwitchRow("Several speeds and accelerations", "One pattern for each pair of them, on as many plates as they take. The result is a table: the printer then uses the value that suits how fast it is printing.", v.batch) {
                 set(if (it && v.speeds.isEmpty()) Calib.batchDefaults(v, f) else v.copy(batch = it), fields = true)
             }
             if (v.batch) {
@@ -265,6 +268,8 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
         if (test == CalibTest.Pa && v.method == "line")
             AppSwitchRow("Write the values", "Every other line gets its value printed beside it.", v.numbers) { set(v.copy(numbers = it)) }
 
+        if (more) BatchPlates(rec!!, part) { part = it }
+
         for (c in if (unsuited == null && wrong == null) Calib.cautions(test, v, f) else emptyList()) Hint(c)
 
         SectionLabel("Reading the print")
@@ -286,8 +291,8 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
                 OutlinedButton(onClick = { s.sheet = Sheet.None; s.showPreview() }, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)) {
                     Icon(Icons.Outlined.Visibility, null); Spacer(Modifier.width(6.dp)); Text("Preview")
                 }
-            Button(onClick = { s.sliceCalibration(test, v, slot, f) }, Modifier.weight(1f), enabled = canSlice, contentPadding = PaddingValues(vertical = 14.dp)) {
-                Icon(Icons.Filled.ContentCut, null); Spacer(Modifier.width(8.dp)); Text("Slice the test")
+            Button(onClick = { s.sliceCalibration(test, v, slot, f, if (more) part else null) }, Modifier.weight(1f), enabled = canSlice, contentPadding = PaddingValues(vertical = 14.dp)) {
+                Icon(Icons.Filled.ContentCut, null); Spacer(Modifier.width(8.dp)); Text(if (more) "Slice plate ${part + 1} of ${rec!!.parts}" else "Slice the test")
             }
         }
     }
@@ -437,20 +442,33 @@ private fun ListBox(label: String, values: List<Double>, key: Any, onChange: (Li
     )
 }
 
+/** The plates a batch of patterns takes, each a print of its own, to pick the one to slice. */
+@Composable
+private fun BatchPlates(rec: Calib.Record, part: Int, onPick: (Int) -> Unit) {
+    SectionLabel("Plates")
+    Choices((0 until rec.parts).map { "$it" to (if (it in rec.made) "Plate ${it + 1}, sliced" else "Plate ${it + 1}") }, "$part") { onPick(it.toInt()) }
+    val first = part * rec.perPlate; val here = rec.patterns.drop(first).take(rec.perPlate)
+    fun list(of: List<Double>) = of.distinct().joinToString(", ") { Calib.num(it, 0) }
+    Text("The ${rec.patterns.size} patterns take ${rec.parts} plates, each a print of its own. This one has ${here.size}: ${list(here.map { it.speed })} mm/s at ${list(here.map { it.accel })} mm/s².",
+        Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
 /** [ResultEntry] for a batch of patterns: a value for each, as they stand on the plate, and what they come to together. */
 @Composable
 private fun BatchResult(s: AppState, test: CalibTest, rec: Calib.Record, slot: Int, name: String, f: CalibFacts) {
     val other = rec.preset.isNotEmpty() && rec.preset != s.slots[slot].preset
     Text("Worked out for the test as it was sliced last: ${Calib.range(test, rec.values)}" + (if (other) ", for ${AppState.shortName(rec.preset)}." else "."),
         Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = if (other) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
-    for ((accel, row) in rec.patterns.withIndex().groupBy { it.value.accel }) {
-        SectionLabel("${Calib.num(accel, 0)} mm/s²")
+    val several = rec.parts > 1
+    var cleared by remember { mutableIntStateOf(0) }
+    for ((at, row) in rec.patterns.withIndex().groupBy { (if (several) it.index / rec.perPlate else 0) to it.value.accel }) {
+        SectionLabel((if (several) "Plate ${at.first + 1} · " else "") + "${Calib.num(at.second, 0)} mm/s²")
         for ((i, p) in row) Row(Modifier.padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("${Calib.num(p.flow, 2)} mm³/s", style = MaterialTheme.typography.bodyLarge)
                 Text("printed at ${Calib.num(p.speed, 0)} mm/s", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            NumberBox("Value", s.calibReadings[i] ?: Double.NaN, "", 4, rec, Modifier.width(150.dp)) { s.calibReadings[i] = it }
+            NumberBox("Value", s.calibReadings[i] ?: Double.NaN, "", 4, rec to cleared, Modifier.width(150.dp)) { s.readPattern(i, it) }
         }
     }
     val readings = rec.patterns.indices.map { s.calibReadings[it] ?: Double.NaN }
@@ -460,6 +478,7 @@ private fun BatchResult(s: AppState, test: CalibTest, rec: Calib.Record, slot: I
     FilledTonalButton(onClick = { result?.let { s.applyCalib(slot, it) } }, enabled = result != null) {
         Text(if (result == null) "Use the result" else if (s.slots.size > 1) "Use ${result.words} for filament ${slot + 1}" else "Use ${result.words}")
     }
+    if (several && s.calibReadings.isNotEmpty()) TextButton(onClick = { s.forgetReadings(); cleared++ }) { Text("Clear the values") }
     Hint("A pattern that can't be read may stay empty. The result goes on the filament as an edit: Orca calls it adaptive pressure advance.")
 }
 

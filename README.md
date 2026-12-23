@@ -342,9 +342,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   into the setting's value, and one tap puts it on that filament as an edit, to be saved as a preset like any
   other edit.
   The pressure advance pattern also comes in a batch: one pattern for each pair of several speeds and accelerations,
-  all on one plate, starting from those the process prints with. Each has its flow and acceleration printed on it. The
+  starting from those the process prints with. Each has its flow and acceleration printed on it. The
   values read off them become Orca's adaptive pressure advance table on the filament; patterns that can't be read may
-  stay empty. A batch the plate has no room for is refused with the number of patterns that fit.
+  stay empty. A batch the plate has no room for is spread over several, whole accelerations to a plate where they fit:
+  each plate is sliced as a print of its own from the page of the test, and what is read off all of them goes into one
+  table. Readings are kept while the app is closed.
   Three more tests are about the printer: cornering (jerk, or junction deviation on a Marlin 2 that uses it) and
   the two of input shaping, frequency and damping, for Klipper, RepRapFirmware and Marlin 2; other firmwares are
   told why not. Each prints one of Orca's towers as a spiral at the profile's top speed and acceleration, with the
@@ -423,7 +425,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   read setting by setting for any printer, but changed only with a printer it suits chosen.
 * Long jobs: a slice does not outlive the app being swiped away, and one that Android ends for memory is lost
   (said at the next start, not resumed).
-* Calibration: belt printers (said on the page), and a batch of patterns spread over several plates. The
+* Calibration: belt printers (said on the page). The
   values a filament test's page opens with are the last ones sliced, also after a change of printer ("Back to Orca's
   values" brings that printer's).
 * The notification when a print ends: the printer is asked every ten minutes at most, oftener near the end, and only
@@ -534,7 +536,9 @@ before a change of firmware are dropped rather than sent. Not tried on a printer
 A pressure advance batch was checked pattern by pattern in the G-code on square plates (300, 256 with a blocked corner,
 and 220 mm) and a round one: where each stands, its speed, its acceleration, its flow and all its values. Values typed in for
 three of six patterns became a table, and the next slice of the plate changed its pressure advance along with the speed.
-A single result afterwards switches the table off. Too many patterns for the plate are refused with how many fit.
+A single result afterwards switches the table off. A batch of 20 patterns became plates of 12 and 8, and one of 26 two plates
+of 13, each with the right speeds and accelerations in its G-code; a value typed in for the first plate was still there after
+the app was closed and the second plate sliced.
 Backups were checked on the VM by emptying the app and bringing one in: projects, model files, the font and the presets'
 settings were the same as before, compared outside the app. The same backup opened again offers nothing. Backups made
 awkward on purpose were opened too: cut short, from a newer version, not a backup, with a damaged model, a project or

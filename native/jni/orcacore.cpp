@@ -3020,6 +3020,8 @@ struct Calibration {
     // a pattern for every speed at every acceleration: what each is printed with, in the order they stand on the plate
     struct Batch { double speed, accel, flow; };
     std::vector<Batch> batch;
+    // a batch with more patterns than the plate takes: `per_plate` to a print, of which this is number `part` from 0
+    size_t part = 0, parts = 1, per_plate = 0;
     std::vector<std::string> notes;   // what the user should know about the test as it was made
 };
 
@@ -3117,6 +3119,7 @@ void check_fits(const DynamicPrintConfig& cfg, const Vec3d& size)
 
 // Room for `count` pieces of w × h on the plate, in rows read from the back left: `per_row` to a row where
 // that fits, so that a row is one acceleration, or else as many as do. The whole stands in the middle.
+// Fewer than `count` come back where the plate has no room for them all: whole rows of `per_row`, if one fits.
 std::vector<Vec2d> grid_on_plate(const DynamicPrintConfig& cfg, double w, double h, size_t count, size_t per_row)
 {
     const BoundingBoxf bed = plate_of(cfg);
@@ -3148,19 +3151,22 @@ std::vector<Vec2d> grid_on_plate(const DynamicPrintConfig& cfg, double w, double
     };
     std::vector<size_t> tries{per_row};
     for (size_t cols = most_cols; cols > 0; --cols) if (cols != per_row) tries.push_back(cols);
-    for (size_t cols : tries) if (auto at = lay(cols, count); !at.empty()) return at;
+    auto best = [&](size_t n) {
+        for (size_t cols : tries) if (auto at = lay(cols, n); !at.empty()) return at;
+        return std::vector<Vec2d>();
+    };
+    if (auto at = best(count); !at.empty()) return at;
     for (size_t cols = 1; cols <= most_cols; ++cols) for (size_t n = std::min(count, cols * most_rows); n > room; --n) if (!lay(cols, n).empty()) room = n;
-    char text[260];
-    snprintf(text, sizeof text, "These are %d patterns of %.0f × %.0f mm, and the plate has room for %d. Fewer speeds or accelerations, or fewer values in the range, make it fit.",
-             int(count), w, h, int(room));
-    throw Slic3r::RuntimeError(text);
+    if (room > per_row) room -= room % per_row;
+    for (; room > 0; --room) if (auto at = best(room); !at.empty()) return at;
+    return {};
 }
 
 // Reads a test out of `req["calib"]` and writes the settings it needs into the request's overrides.
 // {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa | shaper_freq |
 //  shaper_damp | cornering, slot (from 1), start, end, step, resize? (temp, vfa: sized for the nozzle),
 //  linear?, pass? 1|2, monotonic? (flow), numbers? (pa_line),
-//  speeds?, accels? [mm/s…], [mm/s²…] (pa_pattern: one for each pair),
+//  speeds?, accels? [mm/s…], [mm/s²…] (pa_pattern: one for each pair), part? (which plate of them, from 0),
 //  model? 0 ringing tower | 1 fast tower | 2 SCV-V2 (cornering), shaper?, freqX, freqY (shaper tests),
 //  freqEndX, freqEndY (shaper_freq, whose damping is `start`)}
 std::unique_ptr<Calibration> plan_calibration(json& req)
@@ -3413,6 +3419,7 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             };
             std::vector<double> speeds = list("speeds"), accels = list("accels");
             if (speeds.size() * accels.size() > 100) throw range_error("fewer speeds and accelerations.");
+            const size_t part = size_t(std::max(0, c.value("part", 0)));
             // the highest one decides, as each pattern is drawn with its own (Plater::_calib_pa_pattern)
             if (!accels.empty()) accel = *std::max_element(accels.begin(), accels.end());
             print("outer_wall_acceleration", new ConfigOptionFloat(accel));
@@ -3449,9 +3456,25 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
                 self->pattern = std::make_unique<CalibPressureAdvancePattern>(self->params, *one, bbl, *handle, Vec3d::Zero());
                 CalibPressureAdvancePattern& pattern = *self->pattern;
                 const Vec3d cell(pattern.print_size_x() + 4., pattern.print_size_y() + 4., pattern.max_layer_z());
-                const size_t count = speeds.size() * accels.size();
-                if (count == 1) check_fits(now, cell);
-                const std::vector<Vec2d> places = count == 1 ? std::vector<Vec2d>{middle} : grid_on_plate(now, cell.x(), cell.y(), count, speeds.size());
+                const size_t every = speeds.size() * accels.size();
+                if (every == 1) check_fits(now, cell);
+                std::vector<Vec2d> places = every == 1 ? std::vector<Vec2d>{middle} : grid_on_plate(now, cell.x(), cell.y(), every, speeds.size());
+                if (places.empty()) {
+                    check_fits(now, cell);
+                    throw Slic3r::RuntimeError("The plate has no room for a pattern of this size. Fewer values in the range make it smaller.");
+                }
+                self->per_plate = places.size();
+                self->parts = (every + self->per_plate - 1) / self->per_plate;
+                self->part = std::min(part, self->parts - 1);
+                const size_t first = self->part * self->per_plate, count = std::min(self->per_plate, every - first);
+                if (count < places.size()) places = grid_on_plate(now, cell.x(), cell.y(), count, speeds.size());
+                if (places.size() < count) throw Slic3r::RuntimeError("The plate has no room for the last patterns of this batch. Fewer speeds or accelerations make it fit.");
+                if (self->parts > 1) {
+                    char text[200];
+                    snprintf(text, sizeof text, "This is plate %d of %d of the batch, with patterns %d to %d of %d. The others are sliced from the page of the test.",
+                             int(self->part + 1), int(self->parts), int(first + 1), int(first + count), int(every));
+                    self->notes.push_back(text);
+                }
                 handle->clear_volumes();
                 handle->add_volume(make_cube(pattern.handle_xy_size(), pattern.handle_xy_size(), pattern.max_layer_z()));
                 const Vec3d off = pattern.handle_pos_offset();
@@ -3459,15 +3482,19 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
                 CustomGCode::Info all;
                 for (size_t i = 0; i < count; ++i) {
                     ModelObject& mo = *model.objects[i];
-                    const double speed = speeds[i % speeds.size()], hard = accels[i / speeds.size()];
-                    if (count > 1) {
+                    const double speed = speeds[(first + i) % speeds.size()], hard = accels[(first + i) / speeds.size()];
+                    if (every > 1) {
                         mo.name = "pa_pattern_" + std::to_string(int(speed)) + "_" + std::to_string(int(hard));
                         mo.config.set_key_value("outer_wall_speed", new ConfigOptionFloatsNullable(1, speed));
                         mo.config.set_key_value("outer_wall_acceleration", new ConfigOptionFloatsNullable(1, hard));
                     }
                     place_calib(mo, Vec2d(places[i].x() + off.x(), places[i].y() + off.y()));
                     CustomGCode::Info own = pattern.generate_custom_gcodes(*one, bbl, mo, Vec3d::Zero());
-                    self->batch.push_back({speed, hard, pattern.flow_val()});
+                    // the whole batch is told, so that one table comes of all its plates: the plastic goes with the speed
+                    if (i == 0) for (size_t k = 0; k < every; ++k) {
+                        const double fast = speeds[k % speeds.size()];
+                        self->batch.push_back({fast, accels[k / speeds.size()], pattern.flow_val() * fast / speed});
+                    }
                     // layer by layer, one pattern after the other (Plater::_calib_pa_pattern_gen_gcode)
                     if (i == 0) all = std::move(own);
                     else for (size_t l = 0; l < all.gcodes.size() && l < own.gcodes.size(); ++l) all.gcodes[l].extra += own.gcodes[l].extra;
@@ -3978,6 +4005,7 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
                       {"toolChanges", ps.total_toolchanges}};
         if (calib) result["calibHeight"] = calib_height;
         if (calib && calib->batch.size() > 1) {
+            result["part"] = calib->part; result["parts"] = calib->parts; result["perPlate"] = calib->per_plate;
             result["patterns"] = json::array();
             for (const auto& b : calib->batch) result["patterns"].push_back({{"speed", b.speed}, {"accel", b.accel}, {"flow", b.flow}});
         }

@@ -162,14 +162,26 @@ object Calib {
         val printer: String = "",
         /** Pressure advance in a batch: its patterns, in the order they stand on the plate. */
         val patterns: List<Pattern> = emptyList(),
+        /** Such a batch may take several plates of [perPlate] patterns each: the one sliced last, from 0, and all that were. */
+        val part: Int = 0, val perPlate: Int = 0, val made: Set<Int> = emptySet(),
     ) {
+        /** How many plates the batch takes. */
+        val parts: Int get() = if (perPlate <= 0 || patterns.isEmpty()) 1 else (patterns.size + perPlate - 1) / perPlate
+
+        /** Whether [v] sliced now, for a filament with [preset], would be more of the same batch: what is read off the two then goes into one table. */
+        fun goesOn(v: CalibValues, preset: String, printer: String, f: CalibFacts) = parts > 1 && v.toJson().toString() == values.toJson().toString() &&
+            preset == this.preset && printer == this.printer && f.type == material && f.layer == layer && kotlin.math.abs(f.flow - flow) < 1e-6
+
+        fun sliced(parts: Set<Int>) = Record(values, slot, preset, material, flow, height, layer, printer, patterns, part, perPlate, parts)
+
         fun toJson(): JSONObject = JSONObject().put("values", values.toJson()).put("slot", slot).put("preset", preset).put("material", material)
             .put("flow", flow).put("height", height).put("layer", layer).put("printer", printer)
-            .put("patterns", JSONArray(patterns.map { it.toJson() }))
+            .put("patterns", JSONArray(patterns.map { it.toJson() })).put("part", part).put("perPlate", perPlate).put("made", JSONArray(made))
 
         companion object {
             fun fromJson(j: JSONObject) = Record(CalibValues.fromJson(j.getJSONObject("values")), j.optInt("slot"), j.optString("preset"), j.optString("material"),
-                j.optDouble("flow", 1.0), j.optDouble("height", 0.0), j.optDouble("layer", 0.2), j.optString("printer"), Pattern.list(j.optJSONArray("patterns")))
+                j.optDouble("flow", 1.0), j.optDouble("height", 0.0), j.optDouble("layer", 0.2), j.optString("printer"), Pattern.list(j.optJSONArray("patterns")),
+                j.optInt("part"), j.optInt("perPlate"), j.optJSONArray("made")?.let { a -> (0 until a.length()).map { a.optInt(it) }.toSet() }.orEmpty())
         }
     }
 
@@ -307,7 +319,7 @@ object Calib {
                 v.accels.min() <= v.speeds.max() -> "Accelerations have to be higher than the speeds. Are the two lists swapped?"
                 f.motion.speed > 0 && v.speeds.max() > f.motion.speed -> "The printer's profile goes up to ${num(f.motion.speed, 0)} mm/s."
                 f.motion.accel > 0 && v.accels.max() > f.motion.accel -> "The printer's profile goes up to ${num(f.motion.accel, 0)} mm/s²."
-                v.speeds.size * v.accels.size > 100 -> "That is more patterns than a plate takes."
+                v.speeds.size * v.accels.size > 100 -> "That is more than the 100 patterns a batch can have."
                 else -> null
             }
             CalibTest.Retraction -> when {
@@ -425,14 +437,14 @@ object Calib {
     }
 
     /** The test as the engine takes it; [slot] counts from 0. */
-    fun request(test: CalibTest, v: CalibValues, slot: Int): JSONObject {
+    fun request(test: CalibTest, v: CalibValues, slot: Int, part: Int = 0): JSONObject {
         val j = JSONObject().put("slot", slot + 1)
         when (test) {
             CalibTest.Temp -> j.put("test", "temp").put("start", v.start).put("end", v.end).put("resize", v.resize)
             CalibTest.Flow -> j.put("test", "flow").put("linear", v.method.startsWith("yolo")).put("pass", if (v.method == "yolo_fine" || v.method == "pass2") 2 else 1)
                 .put("monotonic", v.monotonic)
             CalibTest.Pa -> j.put("test", "pa_${v.method}").put("start", v.start).put("end", v.end).put("step", v.step).put("numbers", v.numbers)
-                .apply { if (batched(v)) put("speeds", JSONArray(v.speeds)).put("accels", JSONArray(v.accels)) }
+                .apply { if (batched(v)) put("speeds", JSONArray(v.speeds)).put("accels", JSONArray(v.accels)).put("part", part) }
             CalibTest.Retraction -> j.put("test", "retraction").put("start", v.start).put("end", v.end).put("step", v.step)
             CalibTest.MaxFlow -> j.put("test", "max_flow").put("start", v.start).put("end", v.end).put("step", v.step)
             CalibTest.Vfa -> j.put("test", "vfa").put("start", v.start).put("end", v.end).put("step", v.step).put("resize", v.resize)
@@ -460,6 +472,9 @@ object Calib {
             CalibTest.ShaperDamp -> "input_shaping_damping_${v.shaper}_$range"
         } + ".gcode"
     }
+
+    /** [name] for one plate of a batch that takes several. */
+    fun partName(name: String, part: Int, parts: Int) = if (parts > 1) "${name.removeSuffix(".gcode")}_plate_${part + 1}_of_$parts.gcode" else name
 
     /** The values in a few words, to say which test a result belongs to. */
     fun range(test: CalibTest, v: CalibValues): String = when (test) {

@@ -622,6 +622,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
     val calibForms = mutableStateMapOf<String, CalibValues>()
     /** The values read off a batch of patterns so far, by the pattern's place: filled in one by one, with the page closed in between. */
     val calibReadings = mutableStateMapOf<Int, Double>()
+
+    /** Notes down what was read off pattern [i]: the plates of a batch take days to print, so it outlives the app. */
+    fun readPattern(i: Int, value: Double) { if (value.isNaN()) calibReadings.remove(i) else calibReadings[i] = value; keepReadings() }
+    fun forgetReadings() { calibReadings.clear(); keepReadings() }
+    private fun keepReadings() = prefs.edit().putString("calib_readings", JSONObject().apply { for ((i, x) in calibReadings) if (x.isFinite()) put("$i", x) }.toString()).apply()
+
     /** Each test as it was last sliced, by [CalibTest.id]: what its result is worked out from. Persisted. */
     val calibRecords = mutableStateMapOf<String, Calib.Record>()
     /** The test the G-code in the preview is, or null when that is the plate's or a file's. */
@@ -691,6 +697,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         projectId = prefs.getString("project_id", null)?.takeIf { id -> projects.any { it.id == id } }
         projectWritten = projectId?.let { store.state(it) }
         for (t in CalibTest.entries) prefs.getString("calib_${t.id}", null)?.let { saved -> runCatching { calibRecords[t.id] = Calib.Record.fromJson(JSONObject(saved)) } }
+        runCatching { JSONObject(prefs.getString("calib_readings", null) ?: "{}").let { j -> for (i in j.keys()) calibReadings[i.toInt()] = j.getDouble(i) } }
         // nothing refers to the G-code of an earlier run: it only fills the cache, more so when it was left half-written
         outDir.listFiles()?.forEach { it.deleteRecursively() }
         for (d in listOf("projects", "backup", "backup-in")) File(app.cacheDir, d).deleteRecursively()
@@ -4042,21 +4049,22 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /** A calibration test being sliced: enough to note down what its result will be worked out from. */
-    private class CalibJob(val test: CalibTest, val values: CalibValues, val slot: Int, val facts: CalibFacts)
+    private class CalibJob(val test: CalibTest, val values: CalibValues, val slot: Int, val facts: CalibFacts, val more: Boolean = false)
 
     /**
      * Slices a calibration test for the filament in [slot]. The plate is left as it is: the test is a print of its own,
-     * made from the settings in use plus what the test changes for itself.
+     * made from the settings in use plus what the test changes for itself. [part] is another plate of the batch that was
+     * sliced last, whose readings stay; without it the test starts afresh.
      */
-    fun sliceCalibration(test: CalibTest, v: CalibValues, slot: Int, facts: CalibFacts) = viewModelScope.launch {
+    fun sliceCalibration(test: CalibTest, v: CalibValues, slot: Int, facts: CalibFacts, part: Int? = null) = viewModelScope.launch {
         if (!coreReady) { toast = coreStatus; return@launch }
         if (slot !in slots.indices || Calib.problem(test, v, facts) != null) return@launch
         if (busyElsewhere()) return@launch
         infoJob?.join()
         // the progress is shown on the screen under the sheet
         sheet = Sheet.None
-        val req = configJson().put("mixTemps", mixTemps).put("calib", Calib.request(test, v, slot))
-        runSlice(req, Calib.fileName(test, v), CalibJob(test, v, slot, facts))
+        val req = configJson().put("mixTemps", mixTemps).put("calib", Calib.request(test, v, slot, part ?: 0))
+        runSlice(req, Calib.fileName(test, v), CalibJob(test, v, slot, facts, part != null))
     }
 
     /**
@@ -4075,7 +4083,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val plateId = if (calib == null) plates.getOrNull(plateAt)?.id else null
         // each plate has a folder of its own, a test another
         val home = File(outDir, plateId?.let { "plate$it" } ?: "test")
-        val out = File(home, name)
+        var out = File(home, name)
         req.put("output", made.absolutePath)
         if (isBbl) req.put("package", Bambu.shellOf(made).absolutePath)
         val colors = slots.map { it.color }
@@ -4130,6 +4138,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val kept = results.filterKeys { it != plateId }.values.mapNotNullTo(HashSet()) { it.file.parentFile }
         outDir.listFiles()?.forEach { if (it != fresh && it !in kept) it.deleteRecursively() }
         home.mkdirs()
+        // only the engine knows how many plates a batch of patterns takes
+        if (calib != null) out = File(home, Calib.partName(name, res.optInt("part"), res.optInt("parts", 1)))
         if (!made.renameTo(out)) { made.copyTo(out, overwrite = true); made.delete() }
         Bambu.shellOf(made).let { if (it.exists()) it.renameTo(Bambu.shellOf(out)) }
         fresh.deleteRecursively()
@@ -4151,8 +4161,13 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         calib?.let { job ->
             val rec = Calib.Record(job.values, job.slot, slots.getOrNull(job.slot)?.preset.orEmpty(), job.facts.type, job.facts.flow,
-                res.optDouble("calibHeight", 0.0).takeIf { it > 0 } ?: Calib.height(job.test, job.values, job.facts), if (job.test == CalibTest.Pa) job.facts.layer else 0.0, printerPreset, Calib.Pattern.list(res.optJSONArray("patterns")))
-            if (job.test == CalibTest.Pa) calibReadings.clear()
+                res.optDouble("calibHeight", 0.0).takeIf { it > 0 } ?: Calib.height(job.test, job.values, job.facts), if (job.test == CalibTest.Pa) job.facts.layer else 0.0, printerPreset, Calib.Pattern.list(res.optJSONArray("patterns")),
+                res.optInt("part"), res.optInt("perPlate")).let { now ->
+                    // another plate of the same batch, unless the plate has come to hold more of them or fewer since
+                    val before = calibRecords[job.test.id]?.takeIf { job.more && it.perPlate == now.perPlate && it.patterns.size == now.patterns.size }
+                    if (job.test == CalibTest.Pa && before == null) forgetReadings()
+                    now.sliced(before?.made.orEmpty() + now.part)
+                }
             calibRecords[job.test.id] = rec
             prefs.edit().putString("calib_${job.test.id}", rec.toJson().toString()).apply()
         }
