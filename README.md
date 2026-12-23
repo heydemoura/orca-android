@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.44.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.45.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -44,7 +44,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink, Duet, and Bambu Lab printers in LAN Only and Developer Mode, over the local network. |
-| Printer page | Status, progress, pause, resume, cancel, the files on the printer and a notification when a print ends, for all five. Temperatures, fan, speed and moving the head on all but PrusaLink; flow and emergency stop on Klipper, OctoPrint and Duet; the camera for all, except the bigger Bambu Lab printers; the spools in an AMS; macros with their values on Klipper and Duet; the console on Klipper, OctoPrint and Duet; the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer, and the print followed in the notifications until it ends, for all five. Temperatures, fan, speed and moving the head on all but PrusaLink; flow and emergency stop on Klipper, OctoPrint and Duet; the camera for all, except the bigger Bambu Lab printers; the spools in an AMS; macros with their values on Klipper and Duet; the console on Klipper, OctoPrint and Duet; the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
@@ -333,9 +333,12 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
     plate that prints with one filament). Spools are added and edited on Spoolman's own page.
   * **Print history** (Klipper): the last 50 prints, how each ended, how long it took and the filament it used.
   * **Files on the printer**: the G-code it holds, newest first, to start again or delete.
-  * **"Tell me when it ends"** (`PrintWatch.kt`): a notification when the print ends, pauses or fails, also with the
-    app closed. No service stays running: the phone looks when the print should be done and every ten minutes at
-    most, so a pause can be told up to about ten minutes late, and only on the printer's own network.
+  * **Followed in the notifications** (`PrintLive.kt`, `PrintWatch.kt`): how far the print is, how long it still takes,
+    when it should be done, the layer and the plate's picture, also with the app closed; a tap opens the printer's page. On
+    Android 16 it asks to be a Live Update (lock screen, chip in the status bar); whether it is shown as one is up to the phone. The
+    printer is asked every ten seconds while the screen is on and hardly at all while it is off. "Hide" takes it
+    away for that print. A notification says when the print ends, pauses or fails: for that the phone looks every ten minutes
+    at most while it sleeps, so it can come up to about ten minutes late. All of it only on the printer's own network.
 * **The printer's filaments**: a Creality CFS, a Happy Hare MMU or filament lanes (AFC and others that keep
   `lane_data`) are read the way the desktop reads them, with the material and colour of each place. "Use them
   on the plate" (on the printer's page, and "From the printer" in the filament sheet) makes each place the
@@ -595,6 +598,11 @@ three of six patterns became a table, and the next slice of the plate changed it
 A single result afterwards switches the table off. A batch of 20 patterns became plates of 12 and 8, and one of 26 two plates
 of 13, each with the right speeds and accelerations in its G-code; a value typed in for the first plate was still there after
 the app was closed and the second plate sliced.
+Following a print in the notifications (0.45.0) was checked on the VM (Android 13) with a simulated Klipper printer: sent with the
+phone put away and the screen off before the upload was through, paused and resumed, the printer off and back, the app swiped
+away and updated meanwhile, hidden, switched off, and a tap with another printer connected by then. That Android 16 takes the
+notification for a Live Update was checked with that version's own classes (Robolectric), not on a phone.
+
 Belt printers (0.44.0) were checked in the G-code with the profiles of an IdeaFormer IR3 V2 and a Printcepts BabyBelt Pro: turned
 back to the belt, two cubes and every test stand where the preview shows them, past the line the printer purges at the start
 of the belt. The temperature blocks have a temperature each, the flow tiles their flow, and pressure advance, cornering,

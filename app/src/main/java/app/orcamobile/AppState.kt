@@ -1274,7 +1274,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun saveHost(h: HostConfig) {
         // what was sent went to the printer it was sent to
         if (h.url != host.url || h.type != host.type) { results.values.forEach { it.sent = null }; sendStatus = null }
-        host = h; save()
+        host = h; watching = null; save()
     }
 
     private fun save() {
@@ -4944,6 +4944,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val where = printerAddress
         noteJob("send", f.name)
         Work.begin(app, "Sending ${f.name}", "To $where")
+        if (startPrint) PrintLive.expect(app, f.name.removeSuffix(".gcode"))
         try {
             val sent = withContext(Dispatchers.IO) {
                 val whole = asSent(f)
@@ -4956,10 +4957,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 PrintHost.Sent.Uploaded, PrintHost.Sent.NotStarted -> "Uploaded to $where"
             }
             result?.sent = sendStatus
-            if (sent == PrintHost.Sent.Started) PrintWatch.begin(app, host, f.name)
+            if (sent == PrintHost.Sent.Started) PrintWatch.begin(app, host, f.name, fresh = true)
             val late = "The file is on the printer, but the print didn't start. Check that the printer is ready, then start it from there."
             if (sent == PrintHost.Sent.NotStarted) toast = late
-            Work.end(app, "${f.name} is on the printer", if (sent == PrintHost.Sent.NotStarted) late else sendStatus.orEmpty())
+            // the print's own progress says the same, and goes on saying it
+            if (sent == PrintHost.Sent.Started && PrintWatch.shows(app)) Work.end(app)
+            else Work.end(app, "${f.name} is on the printer", if (sent == PrintHost.Sent.NotStarted) late else sendStatus.orEmpty())
         } catch (e: Exception) {
             sendStatus = null
             toast = e.message ?: "Upload failed"
@@ -5015,9 +5018,16 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------------- the printer itself ----------------
+    /** The printer whose page is open, where that isn't the one in use: a print is followed on the printer it was sent to. */
+    var watching by mutableStateOf<HostConfig?>(null)
+        private set
+    val pageHost: HostConfig get() = watching ?: host
+
     /** The page that shows what the printer is doing; without a printer, the connection settings. */
-    fun openDevice() {
-        if (!canWatch) { sheet = Sheet.Connection; return }
+    fun openDevice(of: HostConfig? = null) {
+        watching = of?.takeIf { it.configured && it.toJson().toString() != host.toJson().toString() }
+        if (watching == null && !canWatch) { sheet = Sheet.Connection; return }
+        if (of != null) sheet = Sheet.None
         if (screen != Screen.Device) deviceBack = screen
         screen = Screen.Device
     }

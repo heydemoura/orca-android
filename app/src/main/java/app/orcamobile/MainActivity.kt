@@ -40,6 +40,8 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         Work.onScreen = true
         WorkService.seen(this)
+        // Android lets the progress of a print be followed again from here on, if it had stopped that
+        PrintWatch.resume(this)
     }
 
     override fun onStop() {
@@ -57,7 +59,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIntent(i: Intent?) {
-        if (i?.action == WorkService.OPEN_PRINTER) { state.openDevice(); return }
+        if (i?.action == WorkService.OPEN_PRINTER) { state.openDevice(PrintWatch.host(this)); return }
         val uri: Uri? = when (i?.action) {
             Intent.ACTION_VIEW -> i.data
             Intent.ACTION_SEND -> @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_STREAM)

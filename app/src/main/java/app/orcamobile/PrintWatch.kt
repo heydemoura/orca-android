@@ -1,6 +1,7 @@
 package app.orcamobile
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -12,13 +13,14 @@ import app.orcamobile.net.HostConfig
 import app.orcamobile.net.HostType
 import app.orcamobile.net.Printer
 import app.orcamobile.net.PrinterStatus
+import app.orcamobile.net.JobFile
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
 /**
- * Says when a print ends, with the app closed. A print takes hours, and Android doesn't let an app stay awake for
- * them; it does let it look in now and then. So the printer is asked when the print should be over by its own count,
- * and every few minutes until then, for a print that stops early. Between two looks nothing runs.
+ * Says when a print ends, with the app closed. While it runs [PrintLive] shows how far it is; but a print takes hours,
+ * and nothing keeps the phone awake for them. Android does let an app look in now and then. So the printer is asked when the print should be over by its own count,
+ * and every few minutes until then, for a print that stops early.
  *
  * Android may put a look off by some minutes while the phone sleeps: the notification can come that much late.
  */
@@ -26,38 +28,61 @@ object PrintWatch {
     private const val FIRST = 60_000L
     /** The longest the printer is left alone: how late a print that failed or waits for filament is told, at most (Android adds its own). */
     private const val LONGEST = 10 * 60_000L
-    /** Looks in a row without an answer before it gives up: an hour of a printer that is off or a phone out of the house. */
-    private const val MISSES = 12
+    /** How long the printer may stay silent before it gives up: it is off, or the phone out of the house. */
+    private const val SILENCE = 60 * 60_000L
+    /** How long a print that was just sent may take to show up. Until then the printer still tells of the one before. */
+    private const val GRACE = 90_000L
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("print_watch", Context.MODE_PRIVATE)
 
-    /** The user wants to hear about prints. Kept for the next ones too. */
-    fun wanted(ctx: Context) = prefs(ctx).getBoolean("wanted", false)
+    /** Prints are followed in the notifications: unless it was switched off, wherever the app may show any. */
+    fun wanted(ctx: Context) = prefs(ctx).getBoolean("wanted", true) && ctx.getSystemService(NotificationManager::class.java).areNotificationsEnabled()
 
     fun want(ctx: Context, on: Boolean) {
         prefs(ctx).edit().putBoolean("wanted", on).apply()
-        if (!on) stop(ctx)
+        if (!on) stop(ctx) else synchronized(this) { current(ctx)?.let { j -> j.remove("hidden"); write(ctx, j) } }
     }
 
-    /** Watches the print [file] on [host], if prints are to be watched. The one watched before, if any, gives way. */
-    fun begin(ctx: Context, host: HostConfig, file: String) {
+    /** A print is watched, and its progress is to be shown. */
+    fun shows(ctx: Context) = wanted(ctx) && current(ctx)?.let { !it.optBoolean("hidden") } == true
+
+    /** The progress is not to be shown for this print; how it ends is still told. */
+    fun hide(ctx: Context) {
+        synchronized(this) { current(ctx)?.let { write(ctx, it.put("hidden", true)) } }
+        PrintLive.end(ctx)
+    }
+
+    /** The printer the watched print runs on, or null. */
+    fun host(ctx: Context): HostConfig? = current(ctx)?.let { HostConfig.fromJson(it.optJSONObject("host")) }
+
+    fun watchedName(ctx: Context): String? = current(ctx)?.let { bare(it.optString("file")) }
+    private fun bare(file: String) = file.substringAfterLast('/').removeSuffix(".3mf").removeSuffix(".gcode")
+
+    /** Watches the print [file] on [host], if prints are to be watched. The one watched before, if any, gives way. [fresh]: it has just been started
+     * from here, so it isn't the one watched already, whatever its name; without, it was only seen on the printer. */
+    fun begin(ctx: Context, host: HostConfig, file: String, fresh: Boolean = false) {
         if (!wanted(ctx) || file.isEmpty()) return
         val now = current(ctx)
-        if (now != null && now.optString("file") == file && now.optJSONObject("host")?.toString() == host.toJson().toString()) return
-        prefs(ctx).edit().putString("job", JSONObject().put("host", host.toJson()).put("file", file).put("began", System.currentTimeMillis()).toString()).apply()
+        if (!fresh && now != null && now.optString("file") == file && now.optJSONObject("host")?.toString() == host.toJson().toString()) { PrintLive.start(ctx); return }
+        synchronized(this) { write(ctx, JSONObject().put("host", host.toJson()).put("file", file).put("began", System.currentTimeMillis())) }
         schedule(ctx, FIRST)
+        WorkService.untellPrint(ctx)   // of the print before
+        PrintLive.start(ctx)
     }
 
     /** The print was ended by hand from this phone: there is nothing left to tell. */
     fun forget(ctx: Context) = stop(ctx)
 
     /** An update of the app or a restart of the phone takes the next look off Android's list: it is put back. */
-    fun resume(ctx: Context) { if (current(ctx) != null) schedule(ctx, FIRST) }
+    fun resume(ctx: Context) { if (current(ctx) != null) { schedule(ctx, FIRST); PrintLive.start(ctx) } }
 
     private fun current(ctx: Context): JSONObject? = prefs(ctx).getString("job", null)?.let { runCatching { JSONObject(it) }.getOrNull() }
 
+    private fun write(ctx: Context, job: JSONObject) = prefs(ctx).edit().putString("job", job.toString()).apply()
+
     private fun stop(ctx: Context) {
-        prefs(ctx).edit().remove("job").apply()
+        synchronized(this) { prefs(ctx).edit().remove("job").apply() }
+        PrintLive.end(ctx)
         ctx.getSystemService(AlarmManager::class.java).cancel(intent(ctx))
     }
 
@@ -66,10 +91,16 @@ object PrintWatch {
     private fun schedule(ctx: Context, inMs: Long) =
         ctx.getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + inMs, intent(ctx))
 
-    /** One look at the printer. Blocking. */
-    internal fun look(ctx: Context) {
+    private val looking = Any()
+    /** The file the printer was last asked about: its picture and the slicer's estimate don't change. */
+    private var known: JobFile? = null
+
+    /** One look at the printer. Blocking. Both the alarm and [PrintLive] come here; one at a time, so nothing is told twice. */
+    internal fun look(ctx: Context) = synchronized(looking) { lookNow(ctx) }
+
+    private fun lookNow(ctx: Context) {
         val job = current(ctx) ?: return
-        val file = job.optString("file"); val name = file.substringAfterLast('/').removeSuffix(".3mf").removeSuffix(".gcode")
+        val file = job.optString("file"); val name = bare(file)
         val host = HostConfig.fromJson(job.optJSONObject("host"))
         BambuKeys.init(ctx)
         val moon = Printer.of(host)
@@ -77,15 +108,24 @@ object PrintWatch {
         // PrusaLink names the file on the printer without its folder
         fun same(a: String) = a == file || (host.type == HostType.PrusaLink && a == file.substringAfterLast('/')) || (host.type == HostType.Bambu && a == Bambu.title(file))
         // it was switched off, or another print took its place, while the printer was being asked
-        if (current(ctx)?.toString() != job.toString()) return
-        fun keep(change: JSONObject.() -> Unit) { prefs(ctx).edit().putString("job", job.apply(change).toString()).apply() }
+        fun which(j: JSONObject?) = j?.let { it.optString("file") to it.optLong("began") }
+        if (which(current(ctx)) != which(job)) return
+        // written on what is there by now: it may have been hidden meanwhile
+        fun keep(change: JSONObject.() -> Unit) { synchronized(this) { current(ctx)?.takeIf { which(it) == which(job) }?.let { write(ctx, it.apply(change)) } } }
+        val now = System.currentTimeMillis()
         fun over(title: String, text: String) { stop(ctx); WorkService.tellPrint(ctx, title, text) }
         when {
             st == null -> {
-                val misses = job.optInt("misses") + 1
-                if (misses >= MISSES) over("The printer doesn't answer", "How $name ended isn't known: ${moon.address} hasn't answered for a while.")
-                else { keep { put("misses", misses) }; schedule(ctx, 5 * 60_000L) }
+                val since = job.optLong("silent").takeIf { it > 0 } ?: now
+                if (now - since >= SILENCE) over("The printer doesn't answer", "How $name ended isn't known: ${moon.address} hasn't answered for a while.")
+                else {
+                    keep { put("silent", since) }; schedule(ctx, 5 * 60_000L)
+                    // one answer that got lost is no news
+                    if (job.has("silent")) PrintLive.lost(ctx, name)
+                }
             }
+            // just sent: the printer may still tell of the print before, even of this same file
+            !st.active && !job.optBoolean("seen") && st.ready && now - job.optLong("began") in 0 until GRACE -> schedule(ctx, FIRST)
             // a printer stops by itself when something is wrong with the machine; while it starts there is no telling yet
             st.health == "startup" -> schedule(ctx, FIRST)
             !st.ready -> over("The printer has stopped", (st.stopped?.title?.let { "$it. " } ?: "") + "It happened while $name was printing.")
@@ -99,16 +139,29 @@ object PrintWatch {
             st.paused -> {
                 // a pause waits for someone (a filament that ran out, a change by hand): said once each time
                 if (!job.optBoolean("paused")) WorkService.tellPrint(ctx, "$name is paused", st.jobMessage.ifEmpty { "The printer is waiting. It may need filament." })
-                keep { put("paused", true); put("seen", true); put("misses", 0) }
+                keep { put("paused", true); put("seen", true); remove("silent") }
+                PrintLive.show(ctx, name, st, null, about(moon, file)?.picture)
                 schedule(ctx, LONGEST)
             }
             else -> {
-                if (!job.has("estimate")) moon.file(file)?.estimate?.let { e -> job.put("estimate", e) }
-                keep { put("paused", false); put("seen", true); put("misses", 0) }
-                schedule(ctx, next(st, job.optDouble("estimate", Double.NaN).takeIf { !it.isNaN() }))
+                if (job.optBoolean("paused")) WorkService.untellPrint(ctx)   // somebody saw to it
+                val about = about(moon, st.file.ifEmpty { file })
+                keep { put("paused", false); put("seen", true); remove("silent") }
+                schedule(ctx, next(st, about?.estimate))
+                PrintLive.show(ctx, name, st, remaining(st, about?.estimate), about?.picture)
             }
         }
     }
+
+    private var askedAgain = 0
+    /** A file that has just arrived is read by the printer a moment later, so one without a picture is asked for a few times. */
+    private fun about(moon: Printer, file: String): JobFile? {
+        val key = moon.address + " " + file
+        if (knownAs != key) { knownAs = key; known = null; askedAgain = 0 }
+        if (known?.picture == null && askedAgain < 6) { askedAgain++; runCatching { moon.file(file) }.getOrNull()?.let { known = it } }
+        return known
+    }
+    private var knownAs = ""
 
     /** When to look again: when the print should be done, or in [LONGEST]. */
     private fun next(st: PrinterStatus, estimate: Double?): Long {
@@ -144,6 +197,7 @@ object PrintWatch {
 class PrintWatchReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent?) {
         if (intent?.action == Intent.ACTION_BOOT_COMPLETED || intent?.action == Intent.ACTION_MY_PACKAGE_REPLACED) { PrintWatch.resume(ctx); return }
+        if (PrintLive.isHide(intent)) { PrintWatch.hide(ctx); return }
         val done = goAsync()
         thread(name = "print-watch") { try { PrintWatch.look(ctx.applicationContext) } catch (e: Exception) { PrintWatch.resume(ctx.applicationContext) } finally { done.finish() } }
     }

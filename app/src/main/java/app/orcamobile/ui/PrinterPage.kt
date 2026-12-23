@@ -88,8 +88,8 @@ import kotlin.math.roundToInt
 fun PrinterScreen(s: AppState) {
     BackHandler { s.closeDevice() }
     // the connection was taken away from here
-    LaunchedEffect(s.canWatch) { if (!s.canWatch) s.closeDevice() }
-    val moon = remember(s.host) { Printer.of(s.host) }
+    LaunchedEffect(s.pageHost.configured) { if (!s.pageHost.configured) s.closeDevice() }
+    val moon = remember(s.pageHost) { Printer.of(s.pageHost) }
     var answer by remember(moon) { mutableStateOf<Result<PrinterStatus>?>(null) }
     var file by remember(moon) { mutableStateOf<JobFile?>(null) }
     var box by remember(moon) { mutableStateOf<FilamentBox?>(null) }
@@ -111,10 +111,11 @@ fun PrinterScreen(s: AppState) {
     var shelfAsked by remember(moon) { mutableIntStateOf(0) }
     var choosing by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    // whether the end of a print is told with a notification (see PrintWatch)
+    // whether prints are followed in the notifications (see PrintWatch, PrintLive)
     var told by remember { mutableStateOf(PrintWatch.wanted(context)) }
+    var allowed by remember { mutableIntStateOf(0) }
     val mayNotify = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
-        if (!ok) { told = false; PrintWatch.want(context, false); s.toast = "Notifications are off for this app. They can be allowed in Android's settings." }
+        if (ok) allowed++ else { told = false; PrintWatch.want(context, false); s.toast = "Notifications are off for this app. They can be allowed in Android's settings." }
     }
     fun tellMe(on: Boolean) {
         told = on; PrintWatch.want(context, on)
@@ -146,7 +147,7 @@ fun PrinterScreen(s: AppState) {
     val ready = st?.ready == true
     // a print started from anywhere is watched once it has been seen here
     val watched = st?.takeIf { it.active }?.file.orEmpty()
-    LaunchedEffect(watched, told) { if (told && watched.isNotEmpty()) PrintWatch.begin(context.applicationContext, s.host, watched) }
+    LaunchedEffect(watched, told, allowed) { if (told && watched.isNotEmpty()) PrintWatch.begin(context.applicationContext, s.pageHost, watched) }
     LaunchedEffect(moon, ready, boxAsked) {
         if (!ready) return@LaunchedEffect
         while (true) {
@@ -262,7 +263,7 @@ fun PrinterScreen(s: AppState) {
     }
     if (files) RemoteFilesSheet(moon, busy = st?.active == true, ready = st?.ready == true, onClose = { files = false }) { f ->
         files = false
-        command("start") { moon.start(f.path); PrintWatch.begin(context.applicationContext, s.host, f.name) }
+        command("start") { moon.start(f.path); PrintWatch.begin(context.applicationContext, s.pageHost, f.name, fresh = true) }
     }
     if (macros) MacrosSheet(moon, printing = st?.active == true, onClose = { macros = false }) { m, values -> macros = false; letRun(m.name) { moon.run(m, values) } }
     if (past) HistorySheet(moon) { past = false }
@@ -397,8 +398,8 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
         }
         Row(Modifier.padding(top = 8.dp).fillMaxWidth().clip(RoundedCornerShape(4.dp)).toggleable(told, role = Role.Switch, onValueChange = onTell).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Tell me when it ends", style = MaterialTheme.typography.bodyMedium)
-                Text("Or pauses, or fails. Also with the app closed, on this Wi-Fi.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                Text("Follow it in the notifications", style = MaterialTheme.typography.bodyMedium)
+                Text("How far it is, and when it ends, pauses or fails. Also with the app closed, on this Wi-Fi.", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
             Spacer(Modifier.width(12.dp))
             Switch(told, null)
