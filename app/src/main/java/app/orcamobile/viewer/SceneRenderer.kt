@@ -210,6 +210,8 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
     @Volatile var tower: SceneTower? = null
     /** All plates, when the view shows them all; empty: the one on screen alone. */
     @Volatile var plates: List<ScenePlate> = emptyList()
+    /** No plate at all: the models alone, which fill this box (minx, miny, minz, maxx, maxy, maxz). */
+    @Volatile var alone: FloatArray? = null
     /** On the plates beside the one on screen: their prime towers, and the footprints of models there was no memory for. */
     @Volatile var otherTowers: List<SceneTower> = emptyList()
     @Volatile var footprints: List<SceneMark> = emptyList()
@@ -418,6 +420,7 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
 
     /** Frame the whole plate: on a portrait phone the width is what limits how close the camera can get. */
     fun fitBed() {
+        alone?.let { cam.frame(it); cam.fitted = distance; return }
         val r = ground()
         val bedW = r[2] - r[0]; val bedD = r[3] - r[1]
         targetX = (r[0] + r[2]) / 2; targetY = (r[1] + r[3]) / 2; targetZ = 0f
@@ -434,6 +437,7 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
 
     /** The ground there is to see: the plate, or all of them with their names. minX, minY, maxX, maxY. */
     private fun ground(): FloatArray {
+        alone?.let { return floatArrayOf(min(it[0], targetX), min(it[1], targetY), max(it[3], targetX), max(it[4], targetY)) }
         val all = plates
         if (all.size < 2) return floatArrayOf(0f, 0f, bedW, bedD)
         return floatArrayOf(all.minOf { it.x }, all.minOf { it.y } - bedD * NAME_DEPTH, all.maxOf { it.x } + bedW, all.maxOf { it.y } + bedD)
@@ -457,7 +461,7 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         Matrix.setLookAtM(view, 0, ex, ey, ez, targetX, targetY, targetZ, 0f, 0f, 1f)
         synchronized(vpLock) { Matrix.multiplyMM(vp, 0, proj, 0, view, 0) }
 
-        drawGrid()
+        if (alone == null) drawGrid()
         if (showToolpaths) drawToolpaths() else { drawMeshes(); drawOverlays() }
     }
 

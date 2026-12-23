@@ -218,7 +218,7 @@ private fun RotateTool(s: AppState) {
 
 /** Which of the plate's axes to turn around, and six steps to turn by: for a model, and for a shape made for one. */
 @Composable
-fun TurnSteps(axis: Char, onAxis: (Char) -> Unit, onTurn: (Float) -> Unit) {
+fun TurnSteps(axis: Char, onAxis: (Char) -> Unit, level: String = "Z spins it on the plate", onTurn: (Float) -> Unit) {
     SectionLabel("Turn around")
     Row(verticalAlignment = Alignment.CenterVertically) {
         SingleChoiceSegmentedButtonRow {
@@ -227,7 +227,7 @@ fun TurnSteps(axis: Char, onAxis: (Char) -> Unit, onTurn: (Float) -> Unit) {
             }
         }
         Spacer(Modifier.width(12.dp))
-        Text(if (axis == 'z') "Z spins it on the plate" else "${axis.uppercase()} tips it over", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(if (axis == 'z') level else "${axis.uppercase()} tips it over", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     Spacer(Modifier.height(6.dp))
     // six steps in one row, each a full-height touch target even on a narrow phone

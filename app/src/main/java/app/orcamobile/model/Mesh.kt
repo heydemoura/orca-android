@@ -35,6 +35,62 @@ class Mesh(val triangles: FloatArray, val runs: IntArray = intArrayOf(0, 0, tria
     /** Floats per vertex of [toVertexData]: position and normal, plus the group where there is more than one. */
     val stride: Int get() = if (groups.size > 1) 7 else 6
 
+    /** Each part of the model by its number as a mesh of its own, everything staying where it is; just the whole when there is one part. */
+    val pieces: List<Pair<Int, Mesh>> by lazy {
+        val parts = (0 until runs.size / 3).map { runs[it * 3] }.distinct()
+        if (parts.size < 2) listOf((parts.firstOrNull() ?: 0) to this)
+        else parts.map { part ->
+            var count = 0
+            for (i in 0 until runs.size / 3) if (runs[i * 3] == part) count += runs[i * 3 + 2]
+            val out = FloatArray(count * 9); val own = ArrayList<Int>()
+            var from = 0; var to = 0
+            for (i in 0 until runs.size / 3) {
+                val n = min(runs[i * 3 + 2] * 9, triangles.size - from)
+                if (runs[i * 3] == part) { triangles.copyInto(out, to, from, from + n); to += n; own += listOf(part, runs[i * 3 + 1], runs[i * 3 + 2]) }
+                from += n
+            }
+            part to Mesh(out, own.toIntArray())
+        }
+    }
+
+    /**
+     * The middle of the flat face triangle [t] is part of: all that joins up with it on the same plane, by its area. A
+     * ring has its middle in its hole.
+     */
+    fun faceMiddle(t: Int): FloatArray {
+        val v = triangles
+        fun normal(i: Int): FloatArray {
+            val b = i * 9
+            val ax = v[b + 3] - v[b]; val ay = v[b + 4] - v[b + 1]; val az = v[b + 5] - v[b + 2]
+            val cx = v[b + 6] - v[b]; val cy = v[b + 7] - v[b + 1]; val cz = v[b + 8] - v[b + 2]
+            return floatArrayOf(ay * cz - az * cy, az * cx - ax * cz, ax * cy - ay * cx)
+        }
+        val n = normal(t).let { n -> val l = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).coerceAtLeast(1e-12f); FloatArray(3) { n[it] / l } }
+        val d = n[0] * v[t * 9] + n[1] * v[t * 9 + 1] + n[2] * v[t * 9 + 2]
+        // every corner of a triangle that lies on the plane, and those that share one with a triangle already taken
+        fun key(x: Float, by: Long) = Math.round(x * 1000.0) * by
+        fun corner(i: Int, c: Int): Long {
+            val b = i * 9 + c * 3
+            return key(v[b], 73856093L) xor key(v[b + 1], 19349663L).rotateLeft(7) xor key(v[b + 2], 83492791L).rotateLeft(14)
+        }
+        val at = HashMap<Long, ArrayList<Int>>()
+        for (i in 0 until triangleCount) {
+            var on = true
+            for (c in 0..2) { val b = i * 9 + c * 3; if (abs(n[0] * v[b] + n[1] * v[b + 1] + n[2] * v[b + 2] - d) > 0.01f) { on = false; break } }
+            if (on) for (c in 0..2) at.getOrPut(corner(i, c)) { ArrayList() }.add(i)
+        }
+        val seen = hashSetOf(t); val next = ArrayDeque(listOf(t))
+        val sum = DoubleArray(3); var area = 0.0
+        while (next.isNotEmpty()) {
+            val i = next.removeFirst(); val m = normal(i)
+            val a = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).toDouble()
+            area += a
+            for (k in 0..2) sum[k] += a * (v[i * 9 + k] + v[i * 9 + 3 + k] + v[i * 9 + 6 + k]) / 3
+            for (c in 0..2) at[corner(i, c)]?.forEach { if (seen.add(it)) next.add(it) }
+        }
+        return if (area < 1e-12) floatArrayOf(v[t * 9], v[t * 9 + 1], v[t * 9 + 2]) else FloatArray(3) { (sum[it] / area).toFloat() }
+    }
+
     /** The part of the model triangle [t] belongs to. */
     fun partOf(t: Int): Int {
         var i = 0; var end = 0
@@ -775,6 +831,13 @@ data class HeightRange(val from: Float, val to: Float, val settings: Map<String,
 }
 
 /**
+ * Where a model is in the assembly view, where all of a project's models can be put together: [r] is how it is turned there
+ * (a row-major rotation) and [t] where the middle of its mesh is, in mm. Its size is the one it has on its plate
+ * (see [PlacedObject.stretch]); how it is turned there makes no difference.
+ */
+class Stance(val r: FloatArray, val t: FloatArray)
+
+/**
  * An object placed on the plate. The mesh is centred on its bounding-box centre; the plate transform is
  * translate(x, y, drop-to-bed) · xf, exactly what the slicer applies (see orcacore.cpp).
  */
@@ -818,7 +881,12 @@ data class PlacedObject(
     val extras: List<ModelExtra> = emptyList(),
     /** Stretches of its height with settings of their own, bottom up. */
     val ranges: List<HeightRange> = emptyList(),
+    /** Where it is in the assembly view; null: as it stands on its plate. */
+    val stance: Stance? = null,
 ) {
+    /** What was done to its mesh before it was turned: its size, and mirroring. */
+    val stretch: FloatArray get() = Mat3.mulRaw(Mat3.transpose(Mat3.rotationOf(xf)), xf)
+
     fun settingsOf(part: Int): Map<String, String> = partSettings.getOrElse(part) { emptyMap() }
 
     /** Something about how it prints is its own: settings, a modifier or another unprinted volume in use, a height range. */

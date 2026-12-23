@@ -39,7 +39,7 @@ import kotlin.math.sqrt
 
 private val vertexCache = WeakHashMap<Mesh, FloatArray>()
 
-private fun vertexData(m: Mesh): FloatArray = synchronized(vertexCache) { vertexCache.getOrPut(m) { m.toVertexData() } }
+internal fun vertexData(m: Mesh): FloatArray = synchronized(vertexCache) { vertexCache.getOrPut(m) { m.toVertexData() } }
 
 /** What the see-through shapes of a model are drawn in (ARGB), by what they are to it. */
 private fun ghostColor(kind: String, dark: Boolean): Int = when (kind) {
@@ -311,24 +311,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                     box = worldBox(o, bed),
                 )
             } + objs.flatMap { o ->
-                // Text and drawings look like what they will be: raised ones solid in the colour of their filament, engraved
-                // ones dark and level with the face they are cut into.
-                o.extras.mapIndexedNotNull { k, e ->
-                    if (e.shape.onFace != true || !(e.on || o.id == sel && s.sheet == Sheet.Shape && k == s.shapeIndex)) return@mapIndexedNotNull null
-                    val bent = e.shape.skin?.let { if (e.kind == "part") it.solid else it.level }
-                    val data = MadeShape.vertexData(bent ?: e.shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
-                    val slot = (e.settings["extruder"]?.toIntOrNull() ?: 0) - 1
-                    val color = SceneRenderer.displayColor(colors.getOrElse(if (slot >= 0) slot else o.filament) { colors.first() }, dark)
-                    var shape: MadeShape = bent ?: e.shape
-                    if (e.kind != "part") {
-                        if (bent == null) shape = shape.artSized(o.xf, 2, max(0.1f, shape.size(o.xf)[2] - ART_SINK + 0.05f), "part")
-                        val lift = color.average() < 0.3
-                        for (c in 0..2) color[c] = if (lift) color[c] + 0.3f else color[c] * 0.35f
-                    }
-                    val w = Mat3.mulRaw(o.xf, shape.m)
-                    SceneObject(extraId(o, k), data, shapeMatrix(o, shape, bed).also { it[12] += dx; it[13] += dy }, false, palette = color,
-                        normal = Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, mirrored = Mat3.det(w) < 0f)
-                }
+                artObjects(o, o.xf, floatArrayOf(o.x - bed.originX + dx, o.y - bed.originY + dy, o.lift), colors, dark, if (o.id == sel && s.sheet == Sheet.Shape) s.shapeIndex else -1)
             }
             val others = if (!all) emptyList() else s.plates.indices.filter { it != s.plateAt }.mapNotNull { i -> beside[s.plates[i].id]?.let { s.plateOffset(i) to it } }
             renderer.objects = scene(objs) + others.flatMap { (at, p) -> scene(p.objects, at[0], at[1]) }
@@ -406,8 +389,8 @@ private fun localRay(s: AppState, renderer: SceneRenderer, o: PlacedObject, sx: 
  * What the filament tool is pointing at ([part], or the painted colour [paint]) is washed with the accent, so it
  * can be told from the rest of the model; its filament colour is in the tool's own row meanwhile.
  */
-private fun palette(o: PlacedObject, colors: List<Int>, dark: Boolean, part: Int?, paint: Int?): FloatArray {
-    val groups = o.mesh.groups
+internal fun palette(o: PlacedObject, colors: List<Int>, dark: Boolean, part: Int?, paint: Int?, mesh: Mesh = o.mesh): FloatArray {
+    val groups = mesh.groups
     val out = FloatArray(groups.size * 3)
     val accent = SceneRenderer.accentColor(dark)
     for ((i, g) in groups.withIndex()) {
@@ -430,8 +413,33 @@ private fun modelMatrix(o: PlacedObject, ox: Float, oy: Float): FloatArray {
     )
 }
 
+/**
+ * The text and drawings on a model whose mesh [xf] and then [at] take into the view. They look like what they will be: raised
+ * ones solid in the colour of their filament, engraved ones dark and level with the face they are cut into. The one in
+ * hand ([held]) shows even while it is switched off.
+ */
+internal fun artObjects(o: PlacedObject, xf: FloatArray, at: FloatArray, colors: List<Int>, dark: Boolean, held: Int = -1): List<SceneObject> = o.extras.mapIndexedNotNull { k, e ->
+    if (!e.shape.onFace || !(e.on || k == held)) return@mapIndexedNotNull null
+    val bent = e.shape.skin?.let { if (e.kind == "part") it.solid else it.level }
+    val data = MadeShape.vertexData(bent ?: e.shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
+    val slot = (e.settings["extruder"]?.toIntOrNull() ?: 0) - 1
+    val color = SceneRenderer.displayColor(colors.getOrElse(if (slot >= 0) slot else o.filament) { colors.first() }, dark)
+    var shape: MadeShape = bent ?: e.shape
+    if (e.kind != "part") {
+        if (bent == null) shape = shape.artSized(xf, 2, max(0.1f, shape.size(xf)[2] - ART_SINK + 0.05f), "part")
+        val lift = color.average() < 0.3
+        for (c in 0..2) color[c] = if (lift) color[c] + 0.3f else color[c] * 0.35f
+    }
+    val w = Mat3.mulRaw(xf, shape.m); val p = shape.place(xf)
+    SceneObject(extraId(o, k), data, placeMatrix(w, floatArrayOf(at[0] + p[0], at[1] + p[1], at[2] + p[2])), false, palette = color,
+        normal = Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, mirrored = Mat3.det(w) < 0f)
+}
+
+/** Column-major 4×4: [m], then moved by [t]. */
+internal fun placeMatrix(m: FloatArray, t: FloatArray) = floatArrayOf(m[0], m[3], m[6], 0f, m[1], m[4], m[7], 0f, m[2], m[5], m[8], 0f, t[0], t[1], t[2], 1f)
+
 /** What the renderer knows the [k]-th extra of a model by. */
-private fun extraId(o: PlacedObject, k: Int) = -(o.id * 4096 + k) - 1
+internal fun extraId(o: PlacedObject, k: Int) = -(o.id * 4096 + k) - 1
 
 /** One unit of a made shape's form, brought into its model's frame and from there onto the plate (column-major 4×4). */
 private fun shapeMatrix(o: PlacedObject, shape: MadeShape, bed: Bed): FloatArray {
@@ -624,7 +632,7 @@ private fun placeArt(s: AppState, renderer: SceneRenderer, sx: Float, sy: Float)
 }
 
 /** Which way the face of a [hit] looks on the plate, as a unit vector towards the camera. */
-private fun faceNormal(inv: FloatArray, hit: FloatArray, near: FloatArray, far: FloatArray): FloatArray? {
+internal fun faceNormal(inv: FloatArray, hit: FloatArray, near: FloatArray, far: FloatArray): FloatArray? {
     // Normals go through the inverse transpose, which keeps them square to a face that was stretched. Then towards
     // the camera, whichever way the mesh happens to be wound.
     var n = Mat3.applyT(inv, hit[1], hit[2], hit[3])

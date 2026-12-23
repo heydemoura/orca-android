@@ -719,6 +719,10 @@ struct FileFacts {
     // it (its linear part), and which of the model's objects it is in
     std::vector<std::pair<Matrix3d, size_t>> extras;
     std::vector<size_t> file_of;   // which of the model's files each of those objects is from
+    // how it stands in the assembly view, from the frame of the model's mesh; only what the file says of a single object
+    bool        assembled = false;
+    Transform3d stance = Transform3d::Identity();
+    bool        stance_as_placed = false;   // the same as it stands on its plate: nobody has put it together
 };
 
 // ---------------------------------------------------------------- settings of a model's own
@@ -940,7 +944,19 @@ ModelObject* merge_objects(Model& model, const std::vector<const ModelObject*>& 
     }
     if (mo->name.empty()) mo->name = fallback_name;
     mo->add_instance();
-    if (facts) facts->origin = mo->raw_mesh_bounding_box().center();
+    if (facts) {
+        facts->origin = mo->raw_mesh_bounding_box().center();
+        ModelInstance* first = sources.size() == 1 && !sources[0]->instances.empty() ? sources[0]->instances.front() : nullptr;
+        if (first && first->is_assemble_initialized()) {
+            const Transform3d it = first->get_matrix(), as = first->get_assemble_transformation().get_matrix();
+            const Transform3d t = as * it.inverse();
+            if (t.matrix().allFinite() && std::abs(t.linear().determinant()) > 1e-9) {
+                facts->assembled = true;
+                facts->stance_as_placed = (as.matrix() - it.matrix()).cwiseAbs().maxCoeff() < 1e-3;
+                facts->stance = t * Eigen::Translation3d(facts->origin);
+            }
+        }
+    }
     mo->center_around_origin(false);
     return mo;
 }
@@ -1059,7 +1075,7 @@ void add_made_shape(ModelObject& mo, const json& given, size_t filaments)
 
 // One plate object from its request entry:
 // {path | paths[], object?, name, x, y, xf[9], filament, parts?:[slot…], paint?:[slot…],
-//  config?:{}, partConfig?:[{}…], extras?:[{use, config?:{}}…], shapes?:[{…}…], ranges?:[{from, to, config?:{}}…]}.
+//  stance?:{m[9], t[3]} (where it goes in the assembly view, from the frame of its mesh), config?:{}, partConfig?:[{}…], extras?:[{use, config?:{}}…], shapes?:[{…}…], ranges?:[{from, to, config?:{}}…]}.
 // `object` picks one model out of a file that holds several (see load_merged).
 // The instance is translate(x, y) · xf, then dropped onto the bed: the same transform the viewer shows.
 // `filament` is the slot of the model (1-based); `parts` gives its printable parts their own, in file
@@ -1093,6 +1109,16 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
     t.translation() = Vec3d(o.value("x", 0.0), o.value("y", 0.0), 0.0);
     mo->instances.front()->set_transformation(Geometry::Transformation(t));
     mo->ensure_on_bed();
+    // where it goes in the assembly view: nothing that is printed, but a project saved from here has it
+    if (o.contains("stance") && o["stance"].is_object()) {
+        const json& st = o["stance"];
+        Transform3d as = Transform3d::Identity();
+        if (st.contains("m") && st["m"].is_array() && st["m"].size() == 9 && st.contains("t") && st["t"].is_array() && st["t"].size() == 3) {
+            for (int i = 0; i < 9; ++i) as.linear()(i / 3, i % 3) = st["m"][i].get<double>();
+            for (int i = 0; i < 3; ++i) as.translation()(i) = st["t"][i].get<double>();
+            if (as.matrix().allFinite() && std::abs(as.linear().determinant()) > 1e-9) mo->instances.front()->set_assemble_from_transform(as);
+        }
+    }
 
     const int n = (int)filaments;
     const json& parts = list("parts");
@@ -5240,9 +5266,12 @@ static bool try_paint_pieces(const std::vector<indexed_triangle_set>& source, co
 // along that axis or direction in the object's own placed frame (xf applied, origin at the model centre). Every part of the model is cut on its
 // own, so the two sides keep their parts (and with them their filaments); each piece is written as
 // an STL with the transform baked in, all in one frame. What is painted goes into a paint file for each side.
-// Request: {path | paths[], object?, xf[9], axis 0..2 | frame[9], pos, out:"<path prefix>", joints?: as for cutJoints, with points}
+// Raised text the cut goes through is cut with the model, by the plane alone: each of `texts` is {file, m[9], at[3]} as in a made
+// shape, with `frame`, the m of the text lying flat when `m` is that of text that follows the surface.
+// Request: {path | paths[], object?, xf[9], axis 0..2 | frame[9], pos, out:"<path prefix>", joints?: as for cutJoints, with points, texts?}
 // Answer: {parts:[{side:"a"|"b", paths[], from[] (which part of the model each file came from), paint?, cx…sz}], dowel?, dowels?}:
-// the file of one dowel and how many of them the holes take.
+// the file of one dowel and how many of them the holes take; and texts:[{a?, b?}], for each text what of it is on either side:
+// {path (one unit across, as artMesh writes it), m[9], at[3], sx, sy: its size}, in the frame the pieces are in.
 FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::vector<std::string> written;
@@ -5344,6 +5373,52 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
             }
         }
         json answer = {{"ok", true}, {"parts", parts}};
+        if (req.contains("texts") && req["texts"].is_array()) {
+            json texts = json::array();
+            for (size_t k = 0; k < req["texts"].size(); ++k) {
+                const json& tx = req["texts"][k];
+                Matrix3d m, flat;
+                Vec3d at;
+                const json& lying = tx.contains("frame") ? tx["frame"] : tx.at("m");
+                for (int i = 0; i < 9; ++i) { m(i / 3, i % 3) = tx.at("m").at(i).get<double>(); flat(i / 3, i % 3) = lying.at(i).get<double>(); }
+                for (int i = 0; i < 3; ++i) at(i) = tx.at("at").at(i).get<double>();
+                TriangleMesh art;
+                if (!art.ReadSTLFile(tx.at("file").get<std::string>().c_str()) || art.empty()) throw Slic3r::RuntimeError("Couldn't read the text");
+                Transform3d place = Transform3d::Identity();
+                place.linear() = turn * xf * m;
+                place.translation() = turn * xf * at;
+                art.transform(place, place.linear().determinant() < 0.);
+                indexed_triangle_set half[2];
+                cut_mesh(art.its, z, &half[1], &half[0], true);
+                // along the text, up it and out of its face, as printed
+                Matrix3d axes = xf * flat;
+                for (int c = 0; c < 3; ++c) axes.col(c).normalize();
+                Transform3d view = Transform3d::Identity();
+                view.linear() = axes.inverse() * back;
+                json both = json::object();
+                for (int i = 0; i < 2; ++i) {
+                    its_remove_degenerate_faces(half[i]);
+                    its_compactify_vertices(half[i]);
+                    if (half[i].indices.empty()) continue;
+                    TriangleMesh piece(std::move(half[i]));
+                    piece.transform(view, view.linear().determinant() < 0.);
+                    const BoundingBoxf3 bb = piece.bounding_box();
+                    const Vec3d size = bb.size(), middle = bb.center();
+                    if (size.minCoeff() < 0.01) continue;
+                    for (Vec3f& p : piece.its.vertices) p = (p.cast<double>() - middle).cwiseQuotient(size).cast<float>();
+                    const std::string side = i == 0 ? "a" : "b", path = prefix + "_text" + std::to_string(k) + side + ".stl";
+                    if (!its_write_stl_binary(path.c_str(), "text", piece.its)) throw Slic3r::RuntimeError("Couldn't write " + path);
+                    written.push_back(path);
+                    const Matrix3d to = axes * size.asDiagonal();
+                    const Vec3d where = axes * middle;
+                    json jm = json::array();
+                    for (int n = 0; n < 9; ++n) jm.push_back(to(n / 3, n % 3));
+                    both[side] = {{"path", path}, {"m", jm}, {"at", {where.x(), where.y(), where.z()}}, {"sx", size.x()}, {"sy", size.y()}};
+                }
+                texts.push_back(both);
+            }
+            answer["texts"] = texts;
+        }
         if (joints.dowel && !joints.at.empty()) {
             const std::string path = prefix + "_dowel.stl";
             if (!its_write_stl_binary(path.c_str(), "dowel", make_dowel(joints))) throw Slic3r::RuntimeError("Couldn't write " + path);
@@ -5890,10 +5965,16 @@ bool describe_object(JNIEnv* env, jobjectArray res, jsize at, ModelObject* mo, c
     for (const ModelVolume* v : mo->volumes)
         if (v->is_model_part())
             for (int kind = 0; kind < pkCount; ++kind) marked[kind] |= !annotation(*v, kind).empty();
-    const json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
+    json info = {{"name", mo->name}, {"parts", parts}, {"runs", runs}, {"paints", paints}, {"filament", facts.filament},
                        {"origin", {facts.origin.x(), facts.origin.y(), facts.origin.z()}}, {"plate", facts.plate},
                        {"supports", marked[pkSupport]}, {"seam", marked[pkSeam]}, {"fuzzy", marked[pkFuzzy]},
                        {"settings", own_settings(mo->config, ssModel)}, {"extras", extras}, {"ranges", ranges}, {"layers", facts.layers}};
+    if (facts.assembled) {
+        json m = json::array(), t = json::array();
+        for (int i = 0; i < 9; ++i) m.push_back(facts.stance.linear()(i / 3, i % 3));
+        for (int i = 0; i < 3; ++i) t.push_back(facts.stance.translation()(i));
+        info["stance"] = {{"m", m}, {"t", t}, {"placed", facts.stance_as_placed}};
+    }
     jfloatArray tri = env->NewFloatArray((jsize)soup.size());
     if (!tri) return false;
     env->SetFloatArrayRegion(tri, 0, (jsize)soup.size(), soup.data());

@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Creality Print on stock firmware, and ElegooLink. Bambu Lab printing is new and **has not been tried on a real Bambu Lab printer yet**.
-* A few desktop tools (the assembly view, among others). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (colours in SVG drawings and belt printers, among others). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -81,7 +81,14 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   Up to 60 pieces (`splitMesh`).
 * **Pieces keep what the model had**: what is painted on a model (colours, supports, seams, fuzzy skin) stays where it
   was on the pieces of a cut and on a model taken apart (`paint_pieces`), and so do layer heights drawn by hand, height
-  ranges, and the shapes, text and drawings added in the app, each on the pieces it reaches into. The new cut face is unpainted.
+  ranges, and the shapes, text and drawings added in the app, each on the pieces it reaches into. Raised text and drawings a cut goes through are cut with the
+  model: each piece keeps its share of the letters, as a drawing from then on. The new cut face is unpainted.
+* **Assembly** (More): the models of every plate put together, off the plates. **Spread** draws them, and the parts of each,
+  apart to see how they go together. A tap picks a model: it is moved by steps along X, Y and Z or by hand (long-press and drag), turned by
+  steps, or **joined** to another by tapping a face of each: they come to lie on each other, middle on middle, and it can then be
+  turned about that spot or moved off it. Undo, and a button that puts everything back to how it stands on the plates. The pieces of a cut, and of
+  a model taken apart, are in their place there from the start. None of it changes the plates or the print, no plate has to be
+  sliced again for it, and it travels in the project's 3MF file the way the desktop keeps it, both ways (`Assembly.kt`, `AssemblyScreen.kt`).
 * **Slice all plates** (More): every plate that isn't sliced yet, one after the other, with what came of each on one
   list and all of them uploaded with one button (never started). A plate stays sliced until it or a setting changes.
   A plate with a model that doesn't fit the printer isn't sliced, as on the desktop.
@@ -408,9 +415,10 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 ## Not there yet
 
-* A cut leaves behind raised text or drawings that it goes through. The top piece of a cut at an angle stands another
+* The top piece of a cut at an angle stands another
   way than before, so it loses its height ranges and drawn layers.
-* The assembly view.
+* The assembly view shows and moves whole models: the parts of one model can be spread apart there, not put elsewhere.
+  Measuring there is missing too.
 * Text and drawings: the colours of an SVG are not
   told apart, and text inside one has to be turned into paths first. In a 3MF they travel as shapes:
   the words can't be changed after opening it.
@@ -506,6 +514,10 @@ that fits best is not known yet: 0.15 mm on every side is a guess to start from.
 Text that follows the surface was checked on the VM (0.36.0) on a tapered cup, a ball and round the corners of a box: its mesh
 is closed, and its two sides lie 0.4 mm inside and 1 mm outside the surface to within 0.03 mm. On the cup and the ball the outer
 wall in the sliced G-code moves by the 1 mm asked for, out for raised text and in for engraved.
+Cutting through raised text was checked on the VM (0.37.0) with flat text on a box, straight across and at 28° on the box turned, stretched
+and mirrored, and with text that follows a tapered cup: every half closed, their volumes adding up to the whole, and the raised wall in
+the G-code of the cup's two pieces going on from one to the other. The assembly view was checked there too: moving, dragging, turning and joining models of three plates, undo,
+a restart, and a 3MF file written and read back with every model where it was, turned, stretched and mirrored ones included. Such a file has not been opened on the desktop yet.
 Text and drawings were checked with several fonts, accented letters, letters a font lacks, and filled, outlined and broken SVG
 files: every mesh closed and of the size asked for; in the G-code of a block, the raised letters print in their own
 filament on their own layers only and the engraved ones are left out of its top. None has been printed yet.

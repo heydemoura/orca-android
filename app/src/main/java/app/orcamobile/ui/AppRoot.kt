@@ -93,6 +93,7 @@ fun AppRoot(s: AppState) {
                 Screen.Plate -> PlateScreen(s)
                 Screen.Preview -> PreviewScreen(s)
                 Screen.Device -> PrinterScreen(s)
+                Screen.Assembly -> AssemblyScreen(s)
             }
             if (s.sheet == Sheet.Shape && !side) ShapePanel(s, Modifier.align(Alignment.BottomCenter))
             if (s.slicing || s.slicingAll != null) SlicingOverlay(s)
@@ -297,6 +298,7 @@ fun TopBar(s: AppState) {
                 if (s.plates.size > 1) DropdownMenuItem(text = { Text("Slice all plates") }, leadingIcon = { Icon(Icons.Outlined.DynamicFeed, null) },
                     enabled = s.coreReady && s.printerPreset.isNotEmpty() && s.modelsTotal > 0, onClick = { menu = false; s.sliceAll() })
                 DropdownMenuItem(text = { Text("Plates") }, leadingIcon = { Icon(Icons.Outlined.Dashboard, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.sheet = Sheet.Plates })
+                DropdownMenuItem(text = { Text("Assembly") }, leadingIcon = { Icon(Icons.Outlined.ViewInAr, null) }, enabled = s.coreReady && s.plateReady && s.modelsTotal > 0, onClick = { menu = false; s.openAssembly() })
                 DropdownMenuItem(text = { Text("Add a plate") }, leadingIcon = { Icon(Icons.Outlined.LibraryAdd, null) }, enabled = s.coreReady, onClick = { menu = false; s.addPlate() })
                 DropdownMenuItem(text = { Text("Calibration") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.printerPreset.isNotEmpty(),
                     onClick = { menu = false; s.openCalibration() })

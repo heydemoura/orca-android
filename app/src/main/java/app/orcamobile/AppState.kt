@@ -30,6 +30,7 @@ import app.orcamobile.model.ART_SINK
 import app.orcamobile.model.Art
 import app.orcamobile.model.MadeShape
 import app.orcamobile.model.Skin
+import app.orcamobile.model.Stance
 import app.orcamobile.model.ModelExtra
 import app.orcamobile.model.ModelPart
 import app.orcamobile.model.NO_TRIANGLES
@@ -48,6 +49,7 @@ import app.orcamobile.net.Moonraker
 import app.orcamobile.net.PrintHost
 import app.orcamobile.net.Spool
 import app.orcamobile.viewer.Camera
+import app.orcamobile.viewer.SceneRenderer
 import app.orcamobile.viewer.LiveMesh
 import app.orcamobile.viewer.Toolpaths
 import kotlinx.coroutines.Dispatchers
@@ -196,7 +198,7 @@ class CutPose(val of: Long) {
 private val SECRET_KEYS = setOf("printhost_apikey", "printhost_password")
 private val CONNECTION_KEYS = SECRET_KEYS + setOf("print_host", "print_host_webui", "printhost_cafile", "printhost_user", "printhost_port")
 
-enum class Screen { Plate, Preview, Device }
+enum class Screen { Plate, Preview, Device, Assembly }
 /** The orders the list of projects can be in. */
 enum class ProjectSort(val label: String) { Changed("Last changed"), Name("Name"), Created("Newest"), Printer("Printer") }
 
@@ -596,6 +598,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var toolpaths by mutableStateOf<Toolpaths?>(null)
     /** The 3D view point, kept here so the plate and the preview look at the scene from the same place. */
     val camera = Camera()
+    /** That of the assembly view. */
+    val assemblyCamera = Camera()
     var stats by mutableStateOf<GcodeStats?>(null)
     /** Per-slot use of the last slice (empty for a G-code file opened from elsewhere). */
     var usage by mutableStateOf<List<FilamentUse>>(emptyList())
@@ -1377,6 +1381,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         // A file opened from another app can arrive before the saved plate is back; adding it first would save a
         // plate with only that file and lose the rest.
         boot.join()
+        // what comes in goes onto the plate
+        if (screen == Screen.Assembly) closeAssembly()
         try {
             if (isBackup(uri)) { openBackup(uri); return@launch }
             val name = displayName(uri)
@@ -1523,7 +1529,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             else floatArrayOf(0f, 0f, 0f)
             // likewise what the model had of its own; what the added file gives its own parts and modifiers comes with them
             val n = o.copy(sources = o.sources + dst.map { it.absolutePath }, mesh = m.mesh, x = o.x + d[0], y = o.y + d[1], parts = parts,
-                partSlots = List(parts.size) { o.partSlot(it) }, paints = m.paints,
+                partSlots = List(parts.size) { o.partSlot(it) }, paints = m.paints, stance = o.stance?.let { carried(o, it, d) },
                 paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, rb = m.mesh.rotatedBounds(o.xf), marks = m.marks,
                 partSettings = List(parts.size) { if (it < had) o.settingsOf(it) else m.partSettings.getOrElse(it) { emptyMap() } },
                 // the shapes on it are measured from the centre too: they move back by as much as it moved
@@ -1554,6 +1560,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
             if (models.isEmpty()) throw IllegalArgumentException("no triangles in $name")
             val numbered = ensureSlots(models.map { it.value!! }, read.colours)
             val paths = files.map { it.absolutePath }
+            // put together in the assembly view of the program that wrote the file: that comes along when it says something
+            val together = !joined && models.size > 1 && models.any { it.value?.stance != null && it.value?.stanceAsPlaced == false }
             val made = models.map { (k, loaded) ->
                 val m = loaded!!
                 // files joined by hand are named by the user's files, whatever is written inside them
@@ -1562,7 +1570,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 // what the file gives the model of its own comes with it: its settings, modifiers and height ranges
                 PlacedObject(nextId++, if (models.size == 1) name else m.name.ifBlank { "$name ${k + 1}" }, paths, if (joined || all.size == 1) -1 else k, m.mesh,
                     bed.w / 2 + bed.originX, bed.d / 2 + bed.originY, filament = own, parts = parts, partSlots = partSlots, paints = m.paints, paintSlots = paintSlots, marks = m.marks,
-                    settings = m.settings, partSettings = m.partSettings, extras = shapesOf(m), ranges = m.ranges, layers = m.layers?.let { LayerRecipe(byHand = true, hand = it) })
+                    settings = m.settings, partSettings = m.partSettings, extras = shapesOf(m), ranges = m.ranges, layers = m.layers?.let { LayerRecipe(byHand = true, hand = it) },
+                    stance = m.stance.takeIf { together })
             }
             // A project of several plates: the models of its first plate join the plate on screen, and each plate
             // after it becomes a plate of this project, laid out the way the file has it.
@@ -1652,6 +1661,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val ranges: List<HeightRange> = emptyList(), val plate: Int = -1,
         /** Layer heights drawn by hand on the desktop, as [z, layer height…]. */
         val layers: FloatArray? = null,
+        /** Where the file has it in the assembly view, and whether that is just where it stands on its plate. */
+        val stance: Stance? = null, val stanceAsPlaced: Boolean = false,
     ) {
         /** Every filament number the file names for it: its own, its parts', its painted colours, and those its settings send something to. */
         val numbers: List<Int> get() = (parts.map { it.fileSlot } + paints + filament +
@@ -1716,7 +1727,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 } } } ?: emptyList()
                 val ranges = info.optJSONArray("ranges")?.let { a -> List(a.length()) { a.getJSONObject(it).let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("settings"))) } } } ?: emptyList()
                 Loaded(info.optString("name"), mesh, parts, paints, info.optInt("filament"), origin, marks, map(info.optJSONObject("settings")), partSettings, extras,
-                    ranges.sortedBy { it.from }, info.optInt("plate", -1), handLayers(info.optJSONArray("layers")))
+                    ranges.sortedBy { it.from }, info.optInt("plate", -1), handLayers(info.optJSONArray("layers")),
+                    stanceIn(info.optJSONObject("stance")), info.optJSONObject("stance")?.optBoolean("placed") == true)
             }
             return FileRead(models, colours, (facts.optInt("profiles") - models.count { it?.layers != null }).coerceAtLeast(0), facts.optJSONArray("plates").strings(),
                 facts.optJSONArray("plateOwn")?.let { a -> List(a.length()) { k -> a.optJSONObject(k).let { o -> PlateOwn(PlateTab.settingsIn(o?.optJSONObject("config")), o?.optBoolean("locked") == true) } } } ?: emptyList())
@@ -1816,7 +1828,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     fun duplicate(id: Long) {
         val o = objects.firstOrNull { it.id == id } ?: return
-        place(o.copy(id = nextId++), near = o); selectedId = objects.last().id; persistPlate(); plateDirty()
+        // in the assembly view the copy is beside it too, not inside it
+        place(o.copy(id = nextId++, stance = null), near = o); selectedId = objects.last().id; persistPlate(); plateDirty()
     }
 
     /**
@@ -2108,9 +2121,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /**
      * What stands on a plate beside the one on screen, for the view of all plates: its models as read from [text], the
      * footprints (minX, minY, maxX, maxY) of those there was no memory for, and its prime tower as far as it is known.
-     * [ready]: that is all there is to it, and the plate can take the screen as it is, without being read again.
+     * [ready]: that is all there is to it, and the plate can take the screen as it is, without being read again. [at]: which
+     * of the models in [text] each of [objects] is.
      */
-    class Around(val text: String, val objects: List<PlacedObject>, val missing: List<FloatArray>, val tower: Tower?, val ready: Boolean) {
+    class Around(val text: String, val objects: List<PlacedObject>, val missing: List<FloatArray>, val tower: Tower?, val ready: Boolean, val at: List<Int> = objects.indices.toList()) {
         val triangles = objects.sumOf { it.mesh.triangleCount }
     }
     /** Show every plate of the project in the 3D view, side by side as the desktop does, rather than the one on screen alone. */
@@ -2139,8 +2153,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * Reads the models of the plates beside the one on screen, those that have changed since they were last read, one
      * plate after the other as long as the caller waits for it. What there is no memory for stays a footprint.
      */
-    suspend fun loadAround() {
-        if (!platesAround) { around.clear(); return }
+    suspend fun loadAround(always: Boolean = false) {
+        if (!platesAround && !always) { around.clear(); return }
         around.keys.retainAll(plates.mapTo(HashSet()) { it.id })
         if (!coreReady || !plateReady) return
         val whole = HashMap<String, List<Loaded?>>()
@@ -2153,7 +2167,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val had = around[p.id]
             if (had != null && had.text == p.objects) { room -= had.triangles; continue }
             val list = runCatching { JSONArray(p.objects) }.getOrDefault(JSONArray())
-            val read = ArrayList<PlacedObject>(); val missing = ArrayList<FloatArray>()
+            val read = ArrayList<PlacedObject>(); val missing = ArrayList<FloatArray>(); val which = ArrayList<Int>()
             var ready = true
             for (n in 0 until list.length()) {
                 val o = list.optJSONObject(n) ?: continue
@@ -2167,7 +2181,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val back = if (about > room) null else try {
                     readBack(o, whole, { key -> at[key]?.let { Loaded(it.name, it.mesh, it.parts, it.paints, 0, floatArrayOf(0f, 0f, 0f), it.marks) } })
                 } catch (e: OutOfMemoryError) { null }
-                if (back != null && back.mesh.triangleCount <= room) { read.add(back); room -= back.mesh.triangleCount; at[meshKey(back.sources, back.pick)] = back }
+                if (back != null && back.mesh.triangleCount <= room) { read.add(back); which.add(n); room -= back.mesh.triangleCount; at[meshKey(back.sources, back.pick)] = back }
                 else {
                     ready = false
                     o.optJSONArray("box")?.takeIf { it.length() == 4 }?.let { b -> missing.add(FloatArray(4) { b.optDouble(it, 0.0).toFloat() }) }
@@ -2175,7 +2189,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }
             // the project may have moved on while a file was read; then this is asked again
             if (plates.none { it.id == p.id && it.objects == p.objects } || plates.getOrNull(plateAt)?.id == p.id) continue
-            around[p.id] = Around(p.objects, read, missing, towerOn(p, had?.tower ?: tower), ready)
+            around[p.id] = Around(p.objects, read, missing, towerOn(p, had?.tower ?: tower), ready, which)
         }
     }
 
@@ -2184,6 +2198,140 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (p.slotsNamed.flatten().distinct().size < 2) return null
         val at = p.tower?.split(',')?.mapNotNull { it.toFloatOrNull() }?.takeIf { it.size == 2 } ?: return null
         return like?.copy(x = at[0], y = at[1], h = 0f)
+    }
+
+    // ---- the assembly view: the models of every plate put together, which changes nothing about what is printed
+    /** The models in the assembly view, in the order of the plates. Empty while it isn't open. */
+    var assembly by mutableStateOf<List<AssemblyItem>>(emptyList()); private set
+    private val assemblyPast = mutableStateListOf<List<AssemblyItem>>()
+    val assemblyUndoable: Boolean get() = assemblyPast.isNotEmpty()
+    var assemblyPick by mutableStateOf<Long?>(null)
+    var assemblyTab by mutableStateOf(AssemblyTab.Move)
+    /** How far the models and their parts are drawn from the middle of it all: 1 is where they are, 2 twice as far. */
+    var assemblySpread by mutableFloatStateOf(1f); private set
+    /** The camera steps back as far as things spread, and closes in again with them. */
+    fun spreadAssembly(to: Float) {
+        assemblyCamera.distance = (assemblyCamera.distance * to / assemblySpread).coerceIn(SceneRenderer.MIN_DISTANCE, assemblyCamera.limit)
+        assemblySpread = to
+    }
+    /** The face of the picked model that was tapped to be joined to another, until that one is. */
+    var assemblyFace by mutableStateOf<FaceSpot?>(null)
+    /** Where the picked model was joined last, and which way the face there looks: what it is turned about and moved off. */
+    var assemblyJoint by mutableStateOf<FaceSpot?>(null)
+
+    private fun numbers(a: FloatArray) = JSONArray().apply { a.forEach { put(it.toDouble()) } }
+    private fun floats(a: JSONArray) = FloatArray(a.length()) { a.optDouble(it, 0.0).toFloat() }
+
+    /** `r` and `t` are read back by the app; `m`, the turn and the size together, is what the engine puts into a project file. */
+    private fun stanceJson(o: PlacedObject, st: Stance) = JSONObject().put("r", numbers(st.r)).put("t", numbers(st.t)).put("m", numbers(Mat3.mulRaw(st.r, o.stretch)))
+    private fun stanceIn(j: JSONObject?): Stance? {
+        val r = (j?.optJSONArray("r") ?: j?.optJSONArray("m"))?.takeIf { it.length() == 9 } ?: return null
+        val t = j?.optJSONArray("t")?.takeIf { it.length() == 3 } ?: return null
+        return Stance(Mat3.rotationOf(floats(r)), floats(t)).takeIf { s -> (s.r + s.t).all { it.isFinite() } }
+    }
+
+    /** Where [o], which is on plate [plate], is in the assembly view as long as nobody has moved it there: as on its plate, the plates side by side. */
+    private fun placedStance(o: PlacedObject, plate: Int): Stance {
+        val at = plateOffset(plate); val first = plateOffset(0)
+        return Stance(Mat3.rotationOf(o.xf), floatArrayOf(o.x + at[0] - first[0], o.y + at[1] - first[1], o.lift))
+    }
+
+    /** The stance of a model whose middle has moved by [by], measured along the axes of the plate, for everything of it to stay where it is. */
+    private fun carried(o: PlacedObject, st: Stance, by: FloatArray): Stance {
+        val d = Mat3.apply(Mat3.mulRaw(st.r, Mat3.transpose(Mat3.rotationOf(o.xf))), by[0], by[1], by[2])
+        return Stance(st.r, FloatArray(3) { st.t[it] + d[it] })
+    }
+
+    fun openAssembly() {
+        if (!mayLeavePlate()) return
+        viewModelScope.launch {
+            busy = "Putting it together"
+            try {
+                sheet = Sheet.None; layFlatMode = false; artToPlace = null; cutPlan = null; towerSelected = false
+                loadAround(always = true)
+                var left = 0
+                val all = plates.indices.flatMap { i ->
+                    val p = plates[i]
+                    if (i == plateAt) objects.mapIndexed { k, o -> AssemblyItem(p.id, k, o, placedStance(o, i)) }
+                    else around[p.id].let { a -> left += p.count - (a?.objects?.size ?: 0); a?.objects.orEmpty().mapIndexed { k, o -> AssemblyItem(p.id, a!!.at[k], o, placedStance(o, i)) } }
+                }
+                if (all.isEmpty()) { toast = "There are no models to put together yet"; return@launch }
+                assemblyPast.clear(); assemblyPick = null; assemblyFace = null; assemblyJoint = null; assemblySpread = 1f
+                assembly = all
+                if (left > 0) toast = if (left == 1) "One model is too big to be shown here with the others" else "$left models are too big to be shown here with the others"
+                frameAssembly()
+                screen = Screen.Assembly
+            } finally { busy = null }
+        }
+    }
+
+    fun closeAssembly() {
+        if (screen == Screen.Assembly) screen = Screen.Plate
+        assembly = emptyList(); assemblyPast.clear(); assemblyPick = null; assemblyFace = null; assemblyJoint = null
+        if (!platesAround) around.clear()
+    }
+
+    /** Takes in the whole assembly, or just [one] of its models from where the camera stands. */
+    fun frameAssembly(one: AssemblyItem? = null) {
+        if (one != null) { assemblyCamera.frame(one.box, 2f); return }
+        val b = AssemblyItem.boxOf(assembly) ?: return
+        assemblyCamera.azimuth = SceneRenderer.DEFAULT_AZIMUTH; assemblyCamera.elevation = SceneRenderer.DEFAULT_ELEVATION
+        assemblyCamera.limit = max(3000f, 6 * hypot(hypot(b[3] - b[0], b[4] - b[1]), b[5] - b[2]))
+        assemblyCamera.frame(b)
+    }
+
+    /** What comes next can be undone: how it all is now is kept. */
+    fun assemblyStep() { assemblyPast.add(assembly); if (assemblyPast.size > 60) assemblyPast.removeAt(0) }
+
+    /** Moves model [id] in the assembly view. From the first time on each model keeps its place there, whatever is done on the plates. */
+    fun assemble(id: Long, f: (AssemblyItem) -> Stance) {
+        assembly = assembly.map { if (it.o.id == id) it.at(f(it)) else if (it.own) it else it.at(it.stance) }
+    }
+
+    fun undoAssembly() {
+        assembly = assemblyPast.removeLastOrNull() ?: return
+        assemblyFace = null; assemblyJoint = null
+        saveAssembly()
+    }
+
+    /** Everything back to how it stands on the plates. */
+    fun resetAssembly() {
+        assemblyStep()
+        assembly = assembly.map { it.asPlaced() }
+        assemblySpread = 1f; assemblyFace = null; assemblyJoint = null
+        saveAssembly(); frameAssembly()
+    }
+
+    /** Joins the picked model to another one: its face [mine] comes to lie on [other], middle on middle. */
+    fun joinFaces(mine: FaceSpot, other: FaceSpot) {
+        assemblyStep()
+        val n = mine.normal; val m = other.normal
+        val q = Mat3.fromTo(n[0], n[1], n[2], -m[0], -m[1], -m[2])
+        assemble(mine.id) { it.turned(q, mine.at).let { s -> Stance(s.r, FloatArray(3) { k -> s.t[k] + other.at[k] - mine.at[k] }) } }
+        assemblyFace = null; assemblyJoint = FaceSpot(mine.id, other.at, m)
+        saveAssembly()
+    }
+
+    /** Keeps the assembly as it is now with the models. No plate has to be sliced again for it. */
+    fun saveAssembly() {
+        val here = plates.getOrNull(plateAt)?.id ?: return
+        for ((plate, items) in assembly.groupBy { it.plate }) {
+            if (plate == here) {
+                for (a in items) if (objects.getOrNull(a.index)?.id == a.o.id) objects[a.index] = objects[a.index].copy(stance = a.stance.takeIf { a.own })
+                persistPlate(); continue
+            }
+            val i = plates.indexOfFirst { it.id == plate }; if (i < 0) continue
+            val list = runCatching { JSONArray(plates[i].objects) }.getOrNull() ?: continue
+            for (a in items) list.optJSONObject(a.index)?.let { j -> if (a.own) j.put("stance", stanceJson(a.o, a.stance)) else j.remove("stance") }
+            val text = list.toString()
+            if (text == plates[i].objects) continue
+            around[plate]?.takeIf { it.text == plates[i].objects }?.let { p ->
+                val by = items.associateBy { it.o.id }
+                around[plate] = Around(text, p.objects.map { o -> by[o.id]?.let { a -> o.copy(stance = a.stance.takeIf { a.own }) } ?: o }, p.missing, p.tower, p.ready, p.at)
+            }
+            plates[i] = plates[i].copy(objects = text)
+        }
+        savePlates()
     }
 
     /** Shows another plate of the project. The one on screen stays as it is, to come back to. */
@@ -2340,7 +2488,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (i == plateAt) parkPlate()
         val p = plates[i]
         reordered {
-            plates.add(i + 1, p.copy(id = nextPlateId++, name = if (p.name.isBlank()) "" else "${p.name} - Copy".take(40)))
+            val list = runCatching { JSONArray(p.objects).also { a -> for (k in 0 until a.length()) a.optJSONObject(k)?.remove("stance") }.toString() }.getOrDefault(p.objects)
+            plates.add(i + 1, p.copy(id = nextPlateId++, objects = list, name = if (p.name.isBlank()) "" else "${p.name} - Copy".take(40)))
             if (i < plateAt) plateAt++
         }
         // the one on screen has its models there, not in its text
@@ -2559,17 +2708,28 @@ class AppState(app: Application) : AndroidViewModel(app) {
         try {
             val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
             val req = cutRequest(o, cut).put("out", prefix)
+            // raised text and drawings the cut goes through are cut with the model
+            val through = o.extras.indices.filter { k -> o.extras[k].let { e -> e.kind == "part" && e.shape.looks.art != null && cut.sides(o, e.shape).let { it.first && it.second } } }
+            if (through.isNotEmpty()) req.put("texts", JSONArray().apply {
+                for (k in through) o.extras[k].shape.let { sh ->
+                    val l = sh.looks
+                    put(JSONObject().put("file", l.art!!.file).put("m", numbers(l.m)).put("at", numbers(floatArrayOf(l.x, l.y, l.z))).put("frame", numbers(sh.m)))
+                }
+            })
             if (joints != null && joints.at.isNotEmpty()) req.put("joints", jointJson(joints.plan, joints.at))
             val r = withContext(engine) { JSONObject(OrcaCore.cutMesh(req.toString())) }
             if (!r.optBoolean("ok")) { toast = r.optString("error", "The cut didn't work"); return@launch }
             val sides = r.getJSONArray("parts")
+            val texts = r.optJSONArray("texts")
+            val stands = o.stance ?: placedStance(o, plateAt)
             val names = when (cut.axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
             val made = ArrayList<PlacedObject>()
             for (i in 0 until sides.length()) {
                 val p = sides.getJSONObject(i); val low = p.getString("side") == "a"
                 // the last file of a side is what was painted on it
                 val files = (p.getJSONArray("paths").strings() + listOfNotNull(p.optString("paint").ifEmpty { null })).map { File(it) }
-                if (if (low) !keepLow else !keepHigh) { files.forEach { it.delete() }; continue }
+                val halves = through.indices.map { texts?.optJSONObject(it)?.optJSONObject(p.getString("side")) }
+                if (if (low) !keepLow else !keepHigh) { (files + halves.mapNotNull { it?.let { h -> File(h.getString("path")) } }).forEach { it.delete() }; continue }
                 // every part of the model was cut on its own: each side keeps the parts it got a piece of, with their filaments
                 val from = p.getJSONArray("from").let { a -> List(a.length()) { a.getInt(it) } }
                 val m = withContext(engine) { loadModel(files) }
@@ -2577,13 +2737,19 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val parts = m.parts.mapIndexed { k, part -> part.copy(name = o.parts.getOrNull(from.getOrElse(k) { -1 })?.name ?: part.name) }
                 // The pieces keep the settings of the model and of its parts. What goes by height (layers drawn by hand, height
                 // ranges) comes along at the height it was, unless the piece is put down leaning another way than it stood.
-                // The shapes on it go with the pieces they reach into; text that is raised is there once, so not when it
-                // lies across the cut.
+                // The shapes on it go with the pieces they reach into; of text that is raised each has what is on its side.
                 val c = floatArrayOf(p.getDouble("cx").toFloat(), p.getDouble("cy").toFloat(), p.getDouble("cz").toFloat())
-                val extras = o.extras.mapNotNull { e ->
+                val extras = o.extras.mapIndexedNotNull { k, e ->
                     val sh = e.shape
+                    if (k in through) {
+                        // a drawing from now on: half a text can't be written anew
+                        val h = halves[through.indexOf(k)] ?: return@mapIndexedNotNull null
+                        val to = floats(h.getJSONArray("at"))
+                        return@mapIndexedNotNull e.copy(shape = MadeShape("art", floats(h.getJSONArray("m")), to[0] - c[0], to[1] - c[1], to[2] - c[2],
+                            Art(h.getString("path"), sh.art?.name ?: e.name, (h.getDouble("sx") / h.getDouble("sy")).toFloat())))
+                    }
                     val on = cut.sides(o, sh, if (e.kind == "part") 0f else joints?.plan?.depth ?: 0f)
-                    if (!(if (low) on.first else on.second) || e.kind == "part" && on.first && on.second) return@mapNotNull null
+                    if (!(if (low) on.first else on.second)) return@mapIndexedNotNull null
                     val at = sh.place(o.xf)
                     e.copy(shape = MadeShape(sh.form, Mat3.mulRaw(o.xf, sh.m), at[0] - c[0], at[1] - c[1], at[2] - c[2], sh.art, sh.skin?.let { k ->
                         val to = sh.looks.place(o.xf); Skin(k.file, k.show, Mat3.mulRaw(o.xf, k.m), to[0] - c[0], to[1] - c[1], to[2] - c[2])
@@ -2596,7 +2762,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     filament = o.filament, layers = o.layers?.of(span), extras = extras, ranges = if (span == null) emptyList() else o.ranges.mapNotNull { it.of(span) }.sortedBy { it.from },
                     paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks, parts = if (parts.size == 1) listOf(parts[0].copy(name = name)) else parts,
                     partSlots = List(parts.size) { k -> o.partSlot(from.getOrElse(k) { -1 }) },
-                    settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) })
+                    settings = o.settings, partSettings = List(parts.size) { k -> o.settingsOf(from.getOrElse(k) { -1 }) },
+                    // in the assembly view the pieces stay together
+                    stance = carried(o, stands, c).let { Stance(Mat3.mul(it.r, Mat3.transpose(Mat3.rotationOf(o.xf))), it.t) })
                 // the upper part of a level cut stands on its cut face as it is; one cut at an angle is turned to
                 if (!low && cut.axis == 2 && (flip || cut.tilt != 0f)) {
                     var m = Mat3.axisAngle(1f, 0f, 0f, if (flip) 180f else 0f)
@@ -2667,6 +2835,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 if (from.count { it == from[i] } == 1) whole else "$whole ${from.take(i + 1).count { it == from[i] }}"
             }
             if (apart) {
+                val stands = o.stance ?: placedStance(o, plateAt)
                 val made = pieces.mapIndexed { i, p ->
                     val own = listOf(shapes[i]) + paint(p)
                     val m = withContext(engine) { loadModel(own) }
@@ -2678,7 +2847,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
                         // it stood this high in the model and is put down on the plate now
                         layers = o.layers?.of(span(o, m.mesh, at[2])), ranges = span(o, m.mesh, at[2]).let { s -> o.ranges.mapNotNull { it.of(s) } },
                         paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks,
-                        parts = listOf(ModelPart(name[i], m.mesh.triangleCount)), settings = o.settings + o.settingsOf(from[i]))
+                        parts = listOf(ModelPart(name[i], m.mesh.triangleCount)), settings = o.settings + o.settingsOf(from[i]),
+                        stance = carried(o, stands, at))
                 }
                 objects.removeAll { it.id == o.id }
                 // each stays in its place as long as it has it to itself: a lid that lay on its box is put down beside it
@@ -2696,7 +2866,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 val shift = Mat3.apply(o.xf, m.origin[0], m.origin[1], m.origin[2])
                 val n = o.copy(sources = (shapes + paint(r)).map { it.absolutePath }, pick = -1, mesh = m.mesh, x = o.x + shift[0], y = o.y + shift[1], rb = m.mesh.rotatedBounds(o.xf),
                     parts = m.parts.mapIndexed { i, p -> p.copy(name = name.getOrElse(i) { p.name }) }, partSlots = from.map { o.partSlot(it) }, paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks,
-                    partSettings = from.map { o.settingsOf(it) }, extras = o.extras.map { it.copy(shape = it.shape.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) })
+                    stance = o.stance?.let { carried(o, it, shift) }, partSettings = from.map { o.settingsOf(it) }, extras = o.extras.map { it.copy(shape = it.shape.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) })
                 objects[objects.indexOfFirst { it.id == o.id }] = n
                 toast = "${o.name} has ${n.parts.size} parts now. Each can have a filament and settings of its own."
             }
@@ -3337,6 +3507,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         .put("xf", JSONArray().apply { o.xf.forEach { put(it.toDouble()) } })
         .put("filament", o.filament.coerceIn(0, slots.size - 1) + 1)
         .apply {
+            o.stance?.let { put("stance", stanceJson(o, it)) }
             fun out(slot: Int) = if (slot in slots.indices) slot + 1 else 0
             if (o.sources.size > 1) put("paths", JSONArray(o.sources))
             if (o.pick >= 0) put("object", o.pick)
@@ -3450,7 +3621,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val ranges = o.optJSONArray("ranges")?.let { a -> (0 until a.length()).mapNotNull { k -> a.optJSONObject(k)?.let { r -> HeightRange(r.optDouble("from", 0.0).toFloat(), r.optDouble("to", 0.0).toFloat(), map(r.optJSONObject("config"))) } } } ?: emptyList()
         return PlacedObject(nextId++, o.getString("name"), files.map { it.absolutePath }, pick, m.mesh, o.getDouble("x").toFloat(), o.getDouble("y").toFloat(), xf,
             (o.optInt("filament", 1) - 1).coerceIn(0, slots.size - 1), layers, parts, partSlots, m.paints, paintSlots, marks = m.marks,
-            settings = map(o.optJSONObject("config")), partSettings = partSettings, extras = extras + shapes, ranges = ranges)
+            settings = map(o.optJSONObject("config")), partSettings = partSettings, extras = extras + shapes, ranges = ranges, stance = stanceIn(o.optJSONObject("stance")))
     }
 
     private suspend fun restorePlate() {
