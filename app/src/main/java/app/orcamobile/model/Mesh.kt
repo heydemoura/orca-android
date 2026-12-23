@@ -417,7 +417,10 @@ const val ART_SINK = 0.4f
  * model (see [Skin]), and [lift] is how much further out of that it was moved than it goes by itself (mm).
  */
 data class Art(val file: String, val name: String, val ratio: Float, val text: String? = null, val font: String = "", val gap: Float = 0f, val align: Int = 1, val bold: Boolean = false,
-               val wrap: Boolean = false, val lift: Float = 0f)
+               val wrap: Boolean = false, val lift: Float = 0f, val inks: List<Ink> = emptyList())
+
+/** One colour ([color], ARGB) of a drawing that prints in its colours: its mesh in [file], in the same frame as that of the whole drawing, and the filament [slot] it prints with (-1: the drawing's). */
+data class Ink(val file: String, val color: Int, val slot: Int = -1)
 
 /**
  * The mesh of text that follows the surface of its model, as the engine bent it: in [file], one unit across each way, put in the
@@ -443,7 +446,7 @@ class Skin(val file: String, val show: String?, val m: FloatArray, val x: Float,
 class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: Float = 0f, val z: Float = 0f, val art: Art? = null, val skin: Skin? = null) {
     /** The shape as it prints. */
     val looks: MadeShape get() = skin?.solid ?: this
-    val files: List<String> get() = listOfNotNull(art?.file) + skin?.files.orEmpty()
+    val files: List<String> get() = listOfNotNull(art?.file) + art?.inks.orEmpty().map { it.file } + skin?.files.orEmpty()
     fun with(art: Art?, skin: Skin?) = MadeShape(form, m, x, y, z, art, skin)
 
     /** Text or a drawing: it lies on a face of the model, and is set along and out of that. */
@@ -912,7 +915,9 @@ data class PlacedObject(
     }
 
     /** Every slot something of this model prints with. */
-    fun usedSlots(): Set<Int> = mesh.groups.mapTo(HashSet()) { slotOf(it[0], it[1]) }
+    fun usedSlots(): Set<Int> = mesh.groups.mapTo(HashSet()) { slotOf(it[0], it[1]) }.also { all ->
+        for (e in extras) if (e.on && e.kind == "part") { e.settings["extruder"]?.toIntOrNull()?.let { all.add(it - 1) }; e.shape.art?.inks?.forEach { if (it.slot >= 0) all.add(it.slot) } }
+    }
 
     /** Size in mm on the plate (x, y, z). */
     fun size() = floatArrayOf(rb[3] - rb[0], rb[4] - rb[1], rb[5] - rb[2])

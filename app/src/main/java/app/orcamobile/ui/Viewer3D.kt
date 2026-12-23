@@ -1,5 +1,7 @@
 package app.orcamobile.ui
 
+import app.orcamobile.model.ModelExtra
+import app.orcamobile.model.Art
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -418,10 +420,18 @@ private fun modelMatrix(o: PlacedObject, ox: Float, oy: Float): FloatArray {
  * ones solid in the colour of their filament, engraved ones dark and level with the face they are cut into. The one in
  * hand ([held]) shows even while it is switched off.
  */
-internal fun artObjects(o: PlacedObject, xf: FloatArray, at: FloatArray, colors: List<Int>, dark: Boolean, held: Int = -1): List<SceneObject> = o.extras.mapIndexedNotNull { k, e ->
-    if (!e.shape.onFace || !(e.on || k == held)) return@mapIndexedNotNull null
+internal fun artObjects(o: PlacedObject, xf: FloatArray, at: FloatArray, colors: List<Int>, dark: Boolean, held: Int = -1): List<SceneObject> = o.extras.flatMapIndexed { k, e ->
+    if (!e.shape.onFace || !(e.on || k == held)) return@flatMapIndexed emptyList()
+    val art = e.shape.art
+    // a drawing in its colours: each is a piece of its own, in the same place
+    if (e.kind == "part" && art != null && art.inks.isNotEmpty()) art.inks.mapIndexedNotNull { n, ink ->
+        artObject(o, k + 256 * n, e.copy(shape = e.shape.with(Art(ink.file, art.name, art.ratio), null), settings = if (ink.slot >= 0) mapOf("extruder" to "${ink.slot + 1}") else e.settings), xf, at, colors, dark)
+    } else listOfNotNull(artObject(o, k, e, xf, at, colors, dark))
+}
+
+private fun artObject(o: PlacedObject, id: Int, e: ModelExtra, xf: FloatArray, at: FloatArray, colors: List<Int>, dark: Boolean): SceneObject? {
     val bent = e.shape.skin?.let { if (e.kind == "part") it.solid else it.level }
-    val data = MadeShape.vertexData(bent ?: e.shape).takeIf { it.isNotEmpty() } ?: return@mapIndexedNotNull null
+    val data = MadeShape.vertexData(bent ?: e.shape).takeIf { it.isNotEmpty() } ?: return null
     val slot = (e.settings["extruder"]?.toIntOrNull() ?: 0) - 1
     val color = SceneRenderer.displayColor(colors.getOrElse(if (slot >= 0) slot else o.filament) { colors.first() }, dark)
     var shape: MadeShape = bent ?: e.shape
@@ -431,7 +441,7 @@ internal fun artObjects(o: PlacedObject, xf: FloatArray, at: FloatArray, colors:
         for (c in 0..2) color[c] = if (lift) color[c] + 0.3f else color[c] * 0.35f
     }
     val w = Mat3.mulRaw(xf, shape.m); val p = shape.place(xf)
-    SceneObject(extraId(o, k), data, placeMatrix(w, floatArrayOf(at[0] + p[0], at[1] + p[1], at[2] + p[2])), false, palette = color,
+    return SceneObject(extraId(o, id), data, placeMatrix(w, floatArrayOf(at[0] + p[0], at[1] + p[1], at[2] + p[2])), false, palette = color,
         normal = Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, mirrored = Mat3.det(w) < 0f)
 }
 
@@ -440,6 +450,9 @@ internal fun placeMatrix(m: FloatArray, t: FloatArray) = floatArrayOf(m[0], m[3]
 
 /** What the renderer knows the [k]-th extra of a model by. */
 internal fun extraId(o: PlacedObject, k: Int) = -(o.id * 4096 + k) - 1
+
+/** Whether [id] is of [o]'s extra [k], or of one of its colours. */
+internal fun isExtra(id: Long, o: PlacedObject, k: Int) = (-(id + 1) - o.id * 4096).let { it in 0L until 4096L && (it % 256).toInt() == k }
 
 /** One unit of a made shape's form, brought into its model's frame and from there onto the plate (column-major 4×4). */
 private fun shapeMatrix(o: PlacedObject, shape: MadeShape, bed: Bed): FloatArray {

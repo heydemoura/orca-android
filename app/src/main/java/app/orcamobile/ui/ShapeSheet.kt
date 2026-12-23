@@ -167,6 +167,20 @@ private fun ArtForm(s: AppState, o: PlacedObject, index: Int, e: ModelExtra) {
             Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Change the text or font")
         }
     }
+    val inks = e.shape.art?.inks.orEmpty()
+    if (inks.isNotEmpty()) {
+        SectionLabel("Its colours and their filaments")
+        inks.forEachIndexed { n, ink ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                InkDot(ink.color); Spacer(Modifier.width(12.dp))
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    s.slots.forEachIndexed { i, f -> FilterChip(ink.slot == i, { s.setInk(o, index, n, i) }, { SlotDot(i, f.color) }, Modifier.semantics { contentDescription = "Colour ${n + 1} in filament ${i + 1}" }) }
+                    FilterChip(ink.slot < 0, { s.setInk(o, index, n, -1) }, { Text("The model's") })
+                }
+            }
+        }
+        return
+    }
     e.shape?.art?.let { a -> AppSwitchRow("Follow the surface", "It bends round the model instead of lying flat.", a.wrap) { s.setWrap(o, index, it) } }
     if (e.kind != "part") { Hint("It is cut into the model."); return }
     if (s.slots.size < 2) { Hint("It prints with the filament of the model. Add a second filament to give it a colour of its own."); return }

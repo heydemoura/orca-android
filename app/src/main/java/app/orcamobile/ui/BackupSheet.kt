@@ -122,8 +122,36 @@ private fun ColumnScope.MakePage(s: AppState) {
                     Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        AutoCard(s, working)
         ListRow("Bring a backup in", "You see what is in it first", Icons.Outlined.SettingsBackupRestore) { if (s.busy == null && !s.slicing) opener.launch(arrayOf("*/*")) }
         Spacer(Modifier.navigationBarsPadding().height(24.dp))
+    }
+}
+
+/** Backups the app makes by itself: where they go and how often. */
+@Composable
+private fun AutoCard(s: AppState, working: Boolean) {
+    val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { if (it != null) s.pickAutoFolder(it) }
+    val free = !working && s.busy == null && !s.slicing
+    val on = s.autoEvery > 0 && s.autoFolder.isNotEmpty()
+    fun pick() { runCatching { folder.launch(null) }.onFailure { s.toast = "This phone has no app to pick a folder with" } }
+    Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).fillMaxWidth()) {
+        Column(Modifier.padding(vertical = 6.dp)) {
+            SwitchRow("Automatic backups", if (on) "When you leave the app and one is due" else "Into a folder you pick", on, free, 16.dp) { if (!it) s.backUpEvery(0) else if (s.autoFolder.isEmpty()) pick() else s.backUpEvery(1) }
+            if (on) Column(Modifier.padding(horizontal = 16.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((days, label) in listOf(1 to "Every day", 7 to "Every week")) FilterChip(s.autoEvery == days, { s.backUpEvery(days) }, { Text(label) })
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Folder, null, tint = MaterialTheme.colorScheme.onSurfaceVariant); Spacer(Modifier.width(12.dp))
+                    Text(s.autoFolderName(), Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { pick() }, enabled = free) { Text("Change") }
+                }
+                if (s.autoProblem.isNotEmpty()) Text(s.autoProblem, Modifier.padding(bottom = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                Text((if (s.autoAt > 0) "Up to date ${ProjectStore.ago(s.autoAt)}. " else "") + "The last ${app.orcamobile.AUTO_KEPT} are kept, without the printer's address and password.",
+                    Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 }
 

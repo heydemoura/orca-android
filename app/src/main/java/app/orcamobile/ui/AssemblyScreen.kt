@@ -176,8 +176,7 @@ private fun AssemblyView(s: AppState, modifier: Modifier) {
                 if (!e.on || !e.shape.onFace) continue
                 val p = e.shape.looks
                 val by = if (mine.size == 1) mine[0].by else mine.minByOrNull { d -> val r = d.mesh.bounds(); val q = floatArrayOf(p.x, p.y, p.z); (0..2).sumOf { i -> max(0f, max(r[i] - q[i], q[i] - r[i + 3])).toDouble().let { it * it } } }?.by ?: STILL
-                val id = extraId(a.o, k)
-                artObjects(a.o, m, FloatArray(3) { a.stance.t[it] + by[it] }, colors, dark).firstOrNull { it.id == id }?.let { scene += it }
+                artObjects(a.o, m, FloatArray(3) { a.stance.t[it] + by[it] }, colors, dark).filterTo(scene) { isExtra(it.id, a.o, k) }
             }
         }
         renderer.objects = scene

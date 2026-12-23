@@ -103,6 +103,7 @@ fun AppRoot(s: AppState) {
     Sheets(s, snackbar)
     s.sliceProblem?.let { SliceProblemDialog(s, it) }
     if (s.pendingFiles.size > 1) JoinFilesDialog(s)
+    s.pendingDrawing?.let { DrawingDialog(s, it) }
     s.importReport?.let { ImportReportDialog(s, it) }
     s.backupReport?.let { BackupReportDialog(s, it) }
     s.spoolOffer?.let { SpoolsDialog(s, it) }
@@ -135,6 +136,25 @@ private fun SliceProblemDialog(s: AppState, p: app.orcamobile.SliceProblem) {
             p.kind == "reach" && s.twoNozzles -> ({ TextButton(onClick = { s.sliceProblem = null; s.showNozzles() }) { Text("Nozzles") } })
             else -> null
         },
+    )
+}
+
+/** A drawing in several colours: one piece, or a part for each colour. */
+@Composable
+private fun DrawingDialog(s: AppState, d: app.orcamobile.DrawingOffer) {
+    var leave by remember(d) { mutableStateOf(emptySet<Int>()) }
+    val left = d.inks.size - leave.size
+    AlertDialog(
+        onDismissRequest = { s.dropDrawing() },
+        title = { Text("${d.name} has ${d.inks.size} colours") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("In its colours, each one becomes a part with a filament of its own. As one piece, it all prints in one.")
+                InkChoice(d.inks, leave) { leave = it }
+            }
+        },
+        confirmButton = { Button(onClick = { s.importDrawing(true, leave) }, enabled = left > 0) { Text("In its colours") } },
+        dismissButton = { TextButton(onClick = { s.importDrawing(false, leave) }, enabled = left > 0) { Text("One piece") } },
     )
 }
 

@@ -1,5 +1,6 @@
 package app.orcamobile
 
+import android.content.Intent
 import android.app.ActivityManager
 import android.app.Application
 import android.app.ApplicationExitInfo
@@ -28,6 +29,7 @@ import app.orcamobile.model.Mat3
 import app.orcamobile.model.Mesh
 import app.orcamobile.model.ART_SINK
 import app.orcamobile.model.Art
+import app.orcamobile.model.Ink
 import app.orcamobile.model.MadeShape
 import app.orcamobile.model.Skin
 import app.orcamobile.model.Stance
@@ -118,7 +120,11 @@ data class PlateTab(val id: Long, val name: String, val objects: String = "[]", 
     val slotsNamed: List<Set<Int>> by lazy {
         list.map { o ->
             fun ints(key: String) = o.optJSONArray(key)?.let { a -> (0 until a.length()).map { a.optInt(it) } } ?: emptyList()
-            (ints("parts") + ints("paint") + o.optInt("filament", 1)).filterTo(HashSet()) { it > 0 }
+            // raised text and drawings, and the colours of one
+            fun list(a: JSONArray?) = a?.let { (0 until it.length()).mapNotNull { k -> a.optJSONObject(k) } } ?: emptyList()
+            val raised = list(o.optJSONArray("shapes")).filter { it.optString("kind") == "part" && it.optBoolean("use", true) }
+            val named = (raised + raised.flatMap { list(it.optJSONArray("inks")) }).map { it.optJSONObject("config")?.optString("extruder")?.toIntOrNull() ?: 0 }
+            (ints("parts") + ints("paint") + named + o.optInt("filament", 1)).filterTo(HashSet()) { it > 0 }
         }
     }
 
@@ -313,7 +319,15 @@ enum class ArtUse(val label: String, val kind: String) { Raised("Raised", "part"
 data class ArtDraft(
     val on: Long?, val use: ArtUse, val text: String = "", val svg: File? = null, val name: String = "", val font: String = "", val gap: Float = 0f,
     val align: Int = 1, val bold: Boolean = false, val height: Float = 10f, val depth: Float = 1f, val edit: Int = -1, val wrap: Boolean = false,
+    /** The colours of a drawing in several, whether each is to have a filament of its own, and those that are left out. */
+    val inks: List<Int> = emptyList(), val coloured: Boolean = false, val leave: Set<Int> = emptySet(),
 )
+
+/** How many of the backups it made by itself the app keeps. */
+const val AUTO_KEPT = 5
+
+/** A drawing in several colours that was opened to become a model: in one piece or in its colours is for the person to say. */
+class DrawingOffer(val file: File, val name: String, val inks: List<Int>)
 
 /** Text or a drawing that is made and waits for a tap on the model that says where it goes; [index]: the one that moves there, or -1. */
 class ArtToPlace(val on: Long, val art: Art, val kind: String, val height: Float, val depth: Float, val index: Int = -1)
@@ -557,6 +571,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         private set
     /** Several files picked at once, waiting for the answer to "separate models, or the parts of one?". */
     var pendingFiles by mutableStateOf<List<Uri>>(emptyList())
+    /** A drawing that comes in several colours, while the app asks what to make of it. */
+    var pendingDrawing by mutableStateOf<DrawingOffer?>(null)
     /** Where the prime tower goes, or null when this plate prints none. */
     var tower by mutableStateOf<Tower?>(null)
     /** The plates of the project, in their order; never empty. The one at [plateAt] is on screen, the others are parked. */
@@ -1142,7 +1158,9 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         for (k in objects.indices) objects[k].let { o ->
             objects[k] = o.copy(filament = moved(o.filament, 0), partSlots = o.partSlots.map { if (it < 0) it else moved(it, -1) }, paintSlots = o.paintSlots.map { if (it < 0) it else moved(it, -1) },
-                settings = renumbered(o.settings), partSettings = o.partSettings.map { renumbered(it) }, extras = o.extras.map { it.copy(settings = renumbered(it.settings)) },
+                settings = renumbered(o.settings), partSettings = o.partSettings.map { renumbered(it) }, extras = o.extras.map { e ->
+                    e.copy(settings = renumbered(e.settings), shape = e.shape.art?.takeIf { it.inks.isNotEmpty() }?.let { a -> e.shape.with(a.copy(inks = a.inks.map { if (it.slot < 0) it else it.copy(slot = moved(it.slot, -1)) }), e.shape.skin) } ?: e.shape)
+                },
                 ranges = o.ranges.map { it.copy(settings = renumbered(it.settings)) })
         }
         val print = overrides["print"]!!
@@ -1343,6 +1361,63 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     private fun isSvg(name: String) = name.endsWith(".svg", true)
 
+    /** The colours a drawing comes in (ARGB), those at the bottom first; none when it can't be read. */
+    private suspend fun inksOf(svg: File): List<Int> = withContext(engine) {
+        runCatching { JSONObject(OrcaCore.artMesh(JSONObject().put("svg", svg.absolutePath).put("inks", MAX_SLOTS).put("look", true).toString())).optJSONArray("inks") }.getOrNull()
+    }?.let { a -> List(a.length()) { argb(a.getJSONObject(it).getString("colour")) } } ?: emptyList()
+
+    /** What the engine is asked for [svg] with, but for the colours in [leave]. */
+    private fun inkRequest(svg: File, out: File, leave: Set<Int>) = JSONObject().put("svg", svg.absolutePath).put("out", out.absolutePath)
+        .put("inks", MAX_SLOTS).put("leave", JSONArray().apply { leave.forEach { put(colorHex(it)) } })
+    private fun inksIn(r: JSONObject): List<Ink> = r.optJSONArray("inks")?.let { a -> List(a.length()) { a.getJSONObject(it).let { k -> Ink(k.getString("path"), argb(k.getString("colour"))) } } } ?: emptyList()
+
+    /** The slot for each of [colours]: one that is loaded in about that colour, or a new one, as long as there is room for it. */
+    private fun slotsIn(colours: List<Int>): List<Int> {
+        fun apart(a: Int, b: Int) = listOf(16, 8, 0).sumOf { ((a shr it and 255) - (b shr it and 255)).let { d -> d * d } }
+        val before = slots.size
+        val out = colours.map { c ->
+            val near = slots.indices.minBy { apart(slots[it].color, c) }
+            if (apart(slots[near].color, c) < 3000 || slots.size >= MAX_SLOTS) near
+            else { slots.add(FilamentSlot(slots[0].preset, c, slots[0].overrides.toMap())); slots.size - 1 }
+        }
+        if (slots.size > before) {
+            save(); results.clear(); refusals.clear()
+            toast = (if (slots.size - before == 1) "Filament ${slots.size} was added for a colour nothing loaded has." else "Filaments ${before + 1} to ${slots.size} were added for colours nothing loaded has.") + " Give them their material under Filament."
+        }
+        return out
+    }
+
+    fun dropDrawing() { pendingDrawing?.file?.delete(); pendingDrawing = null }
+
+    /** The drawing that was asked about becomes a model: a part for every colour when [coloured], without those in [leave]. */
+    fun importDrawing(coloured: Boolean, leave: Set<Int>) = viewModelScope.launch {
+        val d = pendingDrawing ?: return@launch
+        pendingDrawing = null
+        if (busy != null) { d.file.delete(); return@launch }
+        busy = "Opening ${d.name}"
+        val out = File(modelsDir, "${System.currentTimeMillis()}_drawing.stl")
+        var made: List<File> = listOf(out)
+        try {
+            val req = inkRequest(d.file, out, leave)
+            val r = withContext(engine) { JSONObject(OrcaCore.artMesh(plateSized(req) { JSONObject(OrcaCore.artMesh(it.toString())) }.toString())) }
+            if (!r.optBoolean("ok")) throw UnreadableFile(r.optString("error"))
+            val inks = inksIn(r)
+            made = inks.map { File(it.file) } + out
+            if (coloured && inks.size > 1) {
+                addModelFiles(inks.map { File(it.file) }, d.name, inks.indices.map { "${d.name} ${it + 1}" }, inks.map { it.color }); made = listOf(out)
+            } else { addModelFiles(listOf(out), d.name, listOf(d.name)); made = inks.map { File(it.file) } }
+        } catch (e: Exception) { toast = (e as? UnreadableFile)?.message ?: unreadable(d.name) } finally { busy = null; made.forEach { it.delete() }; d.file.delete() }
+    }
+
+    /** [req] for a drawing as a plate 2 mm thick, as wide as its file says when that is a size to print. */
+    private fun plateSized(req: JSONObject, make: (JSONObject) -> JSONObject): JSONObject {
+        val r = make(req)
+        if (!r.optBoolean("ok")) throw UnreadableFile(r.optString("error"))
+        val w = r.getDouble("w"); val h = r.getDouble("h")
+        val k = if (max(w, h) in 10.0..200.0) 1.0 else 60.0 / max(w, h)
+        return req.put("size", JSONArray().put(w * k).put(h * k).put(2.0))
+    }
+
     private fun isStep(name: String) = name.endsWith(".step", true) || name.endsWith(".stp", true)
 
     /** A file that can't be used for a reason worth telling. */
@@ -1360,11 +1435,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             // a drawing becomes a plate 2 mm thick, as wide as its file says when that is a size to print
             val out = File(copy.absolutePath.substringBeforeLast('.') + ".stl")
             val req = JSONObject().put("svg", copy.absolutePath).put("out", out.absolutePath)
-            val r = withContext(engine) { JSONObject(OrcaCore.artMesh(req.toString())) }
-            if (!r.optBoolean("ok")) throw UnreadableFile(r.optString("error"))
-            val w = r.getDouble("w"); val h = r.getDouble("h")
-            val k = if (max(w, h) in 10.0..200.0) 1.0 else 60.0 / max(w, h)
-            val made = withContext(engine) { JSONObject(OrcaCore.artMesh(req.put("size", JSONArray().put(w * k).put(h * k).put(2.0)).toString())) }
+            val made = withContext(engine) { JSONObject(OrcaCore.artMesh(plateSized(req) { JSONObject(OrcaCore.artMesh(it.toString())) }.toString())) }
             if (!made.optBoolean("ok")) throw UnreadableFile(made.optString("error"))
             return Readied(listOf(out), listOf(name.substringBeforeLast('.')))
         } finally { copy.delete() }
@@ -1411,6 +1482,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val dst = copyIn(uri, name)
+            if (isSvg(name)) {
+                val inks = inksOf(dst)
+                if (inks.size > 1) { pendingDrawing?.file?.delete(); pendingDrawing = DrawingOffer(dst, name.substringBeforeLast('.'), inks); return@launch }
+            }
             var ready: Readied? = null
             val added = try { ready = readied(dst, name); addModelFiles(ready.files, name.substringBeforeLast('.'), ready.names) }
             catch (e: Exception) { dst.delete(); ready?.files?.forEach { it.delete() }; toast = (e as? UnreadableFile)?.message ?: unreadable(name); return@launch }
@@ -1563,7 +1638,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * Puts what is in [files] on the plate. One file can hold several models (a project saved with a few objects):
      * each becomes a model of its own. Several files are one model, each file a part of it ([partNames]).
      */
-    suspend fun addModelFiles(files: List<File>, name: String, partNames: List<String>? = null): Added {
+    suspend fun addModelFiles(files: List<File>, name: String, partNames: List<String>? = null, colours: List<Int>? = null): Added {
         busy = "Opening $name"
         try {
             val joined = files.size > 1
@@ -1573,13 +1648,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
             if (models.isEmpty()) throw IllegalArgumentException("no triangles in $name")
             val numbered = ensureSlots(models.map { it.value!! }, read.colours)
             val paths = files.map { it.absolutePath }
+            val inkSlots = colours?.let { slotsIn(it) }
             // put together in the assembly view of the program that wrote the file: that comes along when it says something
             val together = !joined && models.size > 1 && models.any { it.value?.stance != null && it.value?.stanceAsPlaced == false }
             val made = models.map { (k, loaded) ->
                 val m = loaded!!
                 // files joined by hand are named by the user's files, whatever is written inside them
                 val parts = if (partNames != null && partNames.size == m.parts.size) m.parts.mapIndexed { i, p -> p.copy(name = partNames[i]) } else m.parts
-                val (own, partSlots, paintSlots) = slotsFor(m, numbered)
+                val (own, partSlots, paintSlots) = if (inkSlots != null && inkSlots.size == m.parts.size) Triple(inkSlots[0], inkSlots.map { if (it == inkSlots[0]) -1 else it }, emptyList()) else slotsFor(m, numbered)
                 // what the file gives the model of its own comes with it: its settings, modifiers and height ranges
                 PlacedObject(nextId++, if (models.size == 1) name else m.name.ifBlank { "$name ${k + 1}" }, paths, if (joined || all.size == 1) -1 else k, m.mesh,
                     bed.w / 2 + bed.originX, bed.d / 2 + bed.originY, filament = own, parts = parts, partSlots = partSlots, paints = m.paints, paintSlots = paintSlots, marks = m.marks,
@@ -2583,6 +2659,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 renumber(o.optJSONArray("parts")); renumber(o.optJSONArray("paint"))
                 config(o.optJSONObject("config")); configs(o.optJSONArray("partConfig"), false)
                 configs(o.optJSONArray("extras"), true); configs(o.optJSONArray("shapes"), true); configs(o.optJSONArray("ranges"), true)
+                o.optJSONArray("shapes")?.let { sh -> for (q in 0 until sh.length()) configs(sh.optJSONObject(q)?.optJSONArray("inks"), true) }
             }
             plates[k] = plates[k].copy(objects = a.toString()); changed = true
         }
@@ -2731,8 +2808,14 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * across Z stands on its cut face, or is turned over with [flip].
      */
     fun cutSelected(cut: CutPlan, keepLow: Boolean, keepHigh: Boolean, flip: Boolean, joints: JointSpots? = null) = viewModelScope.launch {
-        val o = selected ?: return@launch
+        val whole = selected ?: return@launch
         if (!keepLow && !keepHigh) { toast = "Keep at least one of the two parts"; return@launch }
+        // a drawing in its colours is cut colour by colour
+        val o = whole.copy(extras = whole.extras.flatMap { e ->
+            val a = e.shape.art
+            if (e.kind != "part" || a == null || a.inks.isEmpty() || !cut.sides(whole, e.shape).let { it.first && it.second }) listOf(e)
+            else a.inks.mapIndexed { n, k -> e.copy(name = "${e.name} ${n + 1}", shape = e.shape.with(Art(k.file, a.name, a.ratio), null), settings = if (k.slot >= 0) e.settings + ("extruder" to "${k.slot + 1}") else e.settings) }
+        })
         busy = "Cutting ${o.name}"
         try {
             val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
@@ -2828,7 +2911,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }
             // the sheet steps aside so the parts can be seen; the first one stays selected for whatever comes next
             selectedId = made[0].id; cutPlan = null; if (sheet == Sheet.Object) sheet = Sheet.None
-            settleTower(); persistPlate(); plateDirty(); dropUnused(o.allFiles)
+            settleTower(); persistPlate(); plateDirty(); dropUnused(whole.allFiles)
             if (flat) toast = "The top piece leans another way now, so it prints with even layer heights"
         } catch (e: Exception) {
             toast = "The cut didn't work"
@@ -3158,7 +3241,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
             artDraft?.svg?.delete()
             val copy = File(getApplication<Application>().cacheDir, "drawing.svg")
             withContext(Dispatchers.IO) { getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i -> copy.outputStream().use { i.copyTo(it) } } }
-            artDraft = ArtDraft(on, ArtUse.Raised, svg = copy, name = name.substringBeforeLast('.'), height = startHeight(on) * 2, wrap = prefs.getBoolean("art_wrap", false))
+            val inks = inksOf(copy)
+            artDraft = ArtDraft(on, ArtUse.Raised, inks = inks, coloured = inks.size > 1, svg = copy, name = name.substringBeforeLast('.'), height = startHeight(on) * 2, wrap = prefs.getBoolean("art_wrap", false))
             sheet = Sheet.Art
         } catch (e: Exception) { toast = "Couldn't read $name" }
     }
@@ -3176,14 +3260,17 @@ class AppState(app: Application) : AndroidViewModel(app) {
         if (busy != null) return@launch
         busy = "Making it"
         val out = File(modelsDir, "${System.currentTimeMillis()}_art.stl")
-        var kept = false
+        var kept = false; var inks = emptyList<Ink>()
         try {
             val name = d.svg?.let { d.name } ?: d.text.trim().lineSequence().first().take(24)
-            val req = JSONObject().put("out", out.absolutePath)
+            val req = if (d.svg != null && d.inks.size > 1) inkRequest(d.svg, out, d.leave) else JSONObject().put("out", out.absolutePath)
             if (d.svg != null) req.put("svg", d.svg.absolutePath)
             else req.put("text", d.text.trim('\n', ' ')).put("font", d.font).put("gap", d.gap.toDouble()).put("align", d.align).put("bold", if (d.bold) 0.35 else 0.0)
             var r = withContext(engine) { JSONObject(OrcaCore.artMesh(req.toString())) }
             if (!r.optBoolean("ok")) { toast = r.optString("error"); return@launch }
+            inks = inksIn(r)
+            val coloured = d.coloured && d.use == ArtUse.Raised && inks.size > 1
+            if (!coloured) { inks.forEach { File(it.file).delete() }; inks = emptyList() }
             val ratio = (r.getDouble("w") / r.getDouble("h")).toFloat()
             val missing = r.optString("missing")
             if (d.svg == null) prefs.edit().putString("art_font", d.font).apply()
@@ -3200,7 +3287,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 sheet = Sheet.None; artDraft = null
             } else {
                 val o = objects.firstOrNull { it.id == d.on } ?: return@launch
-                val art = Art(out.absolutePath, name, ratio, if (d.svg != null) null else d.text, d.font, d.gap, d.align, d.bold, d.wrap)
+                val art = Art(out.absolutePath, name, ratio, if (d.svg != null) null else d.text, d.font, d.gap, d.align, d.bold, d.wrap && !coloured, inks = inks)
                 if (d.edit < 0) prefs.edit().putBoolean("art_wrap", d.wrap).apply()
                 kept = true
                 if (d.edit >= 0) {
@@ -3219,7 +3306,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (missing.isNotEmpty()) toast = "This font doesn't have these characters: $missing"
-        } catch (e: Exception) { toast = "That didn't work" } finally { busy = null; if (!kept) out.delete() }
+        } catch (e: Exception) { toast = "That didn't work" } finally { busy = null; if (!kept) { out.delete(); inks.forEach { File(it.file).delete() } } }
     }
 
     /** Text that is on a model already gets another place on it with the next tap. */
@@ -3232,7 +3319,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     fun cancelArt() {
         val p = artToPlace ?: return
         artToPlace = null; artDraft = null
-        if (p.index < 0) dropUnused(listOf(p.art.file)) else openShape(p.index, ShapeTab.Place)
+        if (p.index < 0) dropUnused(listOf(p.art.file) + p.art.inks.map { it.file }) else openShape(p.index, ShapeTab.Place)
     }
 
     /** The tap: text goes on the face at [at] that looks along [n], both in the plate's axes and from the middle of the model. */
@@ -3241,7 +3328,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val o = objects.firstOrNull { it.id == p.on } ?: run { artToPlace = null; return }
         // it goes a little deeper into the model, or stands a little out of it, than what shows: no gap, no skin left over the cut
         val out = (p.depth - ART_SINK) / 2 * if (p.kind == "part") 1f else -1f
-        val shape = MadeShape.onFace(o.xf, floatArrayOf(p.height * p.art.ratio, p.height, p.depth + ART_SINK), at, n, out, p.art)
+        val shape = MadeShape.onFace(o.xf, floatArrayOf(p.height * p.art.ratio, p.height, p.depth + ART_SINK), at, n, out, if (p.index >= 0 || p.art.inks.isEmpty()) p.art else slotsIn(p.art.inks.map { it.color }).let { to -> p.art.copy(inks = p.art.inks.mapIndexed { i, k -> k.copy(slot = to[i]) }) })
         update(o.id) { x ->
             if (p.index in x.extras.indices) x.copy(extras = x.extras.mapIndexed { i, e -> if (i == p.index) e.copy(shape = shape) else e })
             else x.copy(extras = x.extras + ModelExtra(p.art.name, p.kind, shape))
@@ -3257,6 +3344,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
         val sh = o.extras.getOrNull(index)?.shape ?: return; val a = sh.art ?: return
         prefs.edit().putBoolean("art_wrap", on).apply()
         setShape(o.id, index, sh.with(a.copy(wrap = on, lift = 0f), null)); commitPlate()
+    }
+
+    /** Which filament the colour [ink] of the drawing at [index] prints with; -1: that of the model. */
+    fun setInk(o: PlacedObject, index: Int, ink: Int, slot: Int) {
+        val sh = o.extras.getOrNull(index)?.shape ?: return; val a = sh.art ?: return
+        setShape(o.id, index, sh.with(a.copy(inks = a.inks.mapIndexed { i, k -> if (i == ink) k.copy(slot = slot) else k }), sh.skin)); commitPlate()
     }
 
     private var wrapJob: Job? = null
@@ -3579,6 +3672,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
                             sh.art?.let { a ->
                                 put("file", a.file).put("art", JSONObject().put("name", a.name).put("ratio", a.ratio.toDouble()).put("text", a.text).put("font", a.font)
                                     .put("gap", a.gap.toDouble()).put("align", a.align).put("bold", a.bold).put("wrap", a.wrap).put("lift", a.lift.toDouble()))
+                                if (a.inks.isNotEmpty()) put("inks", JSONArray().apply { for (k in a.inks) put(JSONObject().put("file", k.file).put("colour", colorHex(k.color))
+                                    .put("config", JSONObject().apply { if (k.slot >= 0) put("extruder", "${k.slot.coerceAtMost(slots.size - 1) + 1}") })) })
                             }
                             sh.skin?.let { k ->
                                 put("skin", JSONObject().put("paths", JSONArray(k.files)).put("m", JSONArray().apply { k.m.forEach { put(it.toDouble()) } })
@@ -3647,7 +3742,10 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     val file = sh.optString("file").let { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
                     if (!file.exists()) return@mapNotNull null
                     Art(file.absolutePath, a.optString("name"), a.optDouble("ratio", 1.0).toFloat(), if (a.has("text")) a.getString("text") else null, a.optString("font"),
-                        a.optDouble("gap", 0.0).toFloat(), a.optInt("align", 1), a.optBoolean("bold"), a.optBoolean("wrap"), a.optDouble("lift", 0.0).toFloat())
+                        a.optDouble("gap", 0.0).toFloat(), a.optInt("align", 1), a.optBoolean("bold"), a.optBoolean("wrap"), a.optDouble("lift", 0.0).toFloat(), sh.optJSONArray("inks")?.let { q -> (0 until q.length()).mapNotNull { n -> q.optJSONObject(n)?.let { k ->
+                            val f = k.optString("file").let { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
+                            if (!f.exists()) null else Ink(f.absolutePath, argb(k.optString("colour")), (k.optJSONObject("config")?.optString("extruder")?.toIntOrNull() ?: 0) - 1)
+                        } } } ?: emptyList())
                 }
                 val skin = sh.optJSONObject("skin")?.let { k ->
                     val files = k.optJSONArray("paths").strings().map { p -> File(p).takeIf { it.exists() } ?: File(modelsDir, File(p).name) }
@@ -4035,7 +4133,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      * Writes a backup to [out]: every project with its models, the presets, the fonts, and what the calibration tests
      * found. A plate that is no project yet goes in as one. [connection]: with how the printer is reached and its password.
      */
-    private suspend fun writeBackup(connection: Boolean, out: () -> OutputStream, back: () -> java.io.InputStream?) {
+    private suspend fun writeBackup(connection: Boolean, out: () -> OutputStream, tell: (String?, Float) -> Unit = { what, part -> if (what != null) busy = what; backupPart = part }, back: () -> java.io.InputStream?) {
         settleProject()
         pictureJob?.join()
         val version = getApplication<Application>().let { it.packageManager.getPackageInfo(it.packageName, 0).versionName.orEmpty() }
@@ -4054,7 +4152,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val fonts = fontsDir.listFiles().orEmpty().toList()
             val total = (files + fonts).sumOf { it.length() }.coerceAtLeast(1)
             var count = 0
-            Backup.Writer(out()) { done -> ensureActive(); backupPart = (done.toFloat() / total).coerceAtMost(1f) }.use { w ->
+            Backup.Writer(out()) { done -> ensureActive(); tell(null, (done.toFloat() / total).coerceAtMost(1f)) }.use { w ->
                 w.text(Backup.NOTE, note)
                 for (p in list) {
                     w.text("projects/${p.id}.json", ProjectStore.text(p, store.state(p.id) ?: continue))
@@ -4071,7 +4169,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 count = w.count
             }
             // a backup is only worth something when it can be read: that is seen now, not on the day it is needed
-            withContext(Dispatchers.Main) { busy = "Checking the backup"; backupPart = 0f }
+            withContext(Dispatchers.Main) { tell("Checking the backup", 0f) }
             val copy = runCatching { back() }.getOrNull()   // a place that only takes files can't be asked
             if (copy != null && !Backup.whole(copy, count) { ensureActive() }) throw BadBackup("The backup came out damaged and was thrown away. Try again, or save it somewhere else.")
         }
@@ -4106,6 +4204,104 @@ class AppState(app: Application) : AndroidViewModel(app) {
         try { writeBackup(connection, { resolver.openOutputStream(to, "wt")!! }) { resolver.openInputStream(to) } }
         catch (e: Exception) { withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { runCatching { android.provider.DocumentsContract.deleteDocument(resolver, to) } }; throw e }
         toast = "The backup is saved"
+    }
+
+    // ---- backups that are made without being asked for: into a folder the user picked, when the app is left and one is due
+    /** Days between two of them; 0: none are made. */
+    var autoEvery by mutableIntStateOf(prefs.getInt("auto_every", 0))
+        private set
+    /** The folder they go in, as Android names it to the app; empty: none was picked. */
+    var autoFolder by mutableStateOf(prefs.getString("auto_folder", "").orEmpty())
+        private set
+    /** When the last look at it ended well, and what went wrong since. */
+    var autoAt by mutableStateOf(prefs.getLong("auto_at", 0))
+        private set
+    var autoProblem by mutableStateOf(prefs.getString("auto_problem", "").orEmpty())
+        private set
+    private var autoJob: Job? = null
+    private var autoTried = 0L
+
+    /** The folder's name, for people. */
+    fun autoFolderName(): String = runCatching { android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(autoFolder)).substringAfter(':').trimEnd('/').substringAfterLast('/') }.getOrDefault("").ifEmpty { "The folder you picked" }
+
+    fun backUpEvery(days: Int) { autoEvery = days; prefs.edit().putInt("auto_every", days).apply(); if (days == 0) { autoJob?.cancel(); failedAuto("") } }
+
+    /** Backups go into [tree] from now on. The first one is made at once: a folder that doesn't work shows now. */
+    fun pickAutoFolder(tree: Uri) {
+        val resolver = getApplication<Application>().contentResolver
+        val keep = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        if (runCatching { resolver.takePersistableUriPermission(tree, keep) }.isFailure) { backupProblem = "Android doesn't let the app keep that folder. Pick another."; return }
+        val old = autoFolder
+        if (old.isNotEmpty() && old != tree.toString()) runCatching { resolver.releasePersistableUriPermission(Uri.parse(old), keep) }
+        autoFolder = tree.toString()
+        // the ones in the folder before stay there: they aren't the app's to clear away any more
+        prefs.edit().putString("auto_folder", autoFolder).apply { if (old != autoFolder) remove("auto_files").remove("auto_holds") }.apply()
+        if (autoEvery == 0) backUpEvery(1)
+        failedAuto("")
+        backupWork("Making the backup", "The backup couldn't be written there. Is there room for it?") { autoBackup { what, part -> if (what != null) busy = what; backupPart = part } }
+    }
+
+    private fun failedAuto(why: String) { autoProblem = why; prefs.edit().putString("auto_problem", why).apply() }
+
+    /** What a backup would hold, as a text that changes when any of it does. */
+    private suspend fun backupHolds(): String {
+        val all = projects.joinToString("|") { "${it.id}:${it.modified}:${it.name}:${it.folder}" } + "#" + (if (projectId == null && modelsTotal > 0) plateState().toString() else "") + "#" + calibRecords.values.joinToString { it.toJson().toString() }
+        return withContext(Dispatchers.IO) {
+            val files = (ownPresetFiles().map { it.second } + fontsDir.listFiles().orEmpty()).joinToString("|") { "${it.name}:${it.length()}:${it.lastModified()}" }
+            java.security.MessageDigest.getInstance("SHA-256").digest((all + "#" + files).toByteArray()).joinToString("") { "%02x".format(it) }
+        }
+    }
+
+    /** Puts a backup in the folder and clears away the oldest of its own there, so that [AUTO_KEPT] are left. None is made when nothing has changed since the last. */
+    private suspend fun autoBackup(tell: (String?, Float) -> Unit) {
+        val resolver = getApplication<Application>().contentResolver
+        val tree = Uri.parse(autoFolder)
+        settleProject()
+        val holds = backupHolds()
+        val mine = JSONArray(prefs.getString("auto_files", "[]")).let { a -> List(a.length()) { a.getString(it) } }
+        fun there(u: String) = runCatching { resolver.query(Uri.parse(u), arrayOf(android.provider.DocumentsContract.Document.COLUMN_SIZE), null, null, null)?.use { it.moveToFirst() && (it.isNull(0) || it.getLong(0) > 0) } }.getOrNull() == true
+        val now = System.currentTimeMillis()
+        if (holds != prefs.getString("auto_holds", "") || !withContext(Dispatchers.IO) { mine.isNotEmpty() && there(mine.last()) }) {
+            val to = withContext(Dispatchers.IO) {
+                val dir = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, android.provider.DocumentsContract.getTreeDocumentId(tree))
+                runCatching { android.provider.DocumentsContract.createDocument(resolver, dir, "application/zip", backupName().replace(".zip", " auto.zip")) }.getOrNull()
+            } ?: throw BadBackup("The folder for the automatic backups can't be reached any more. Pick it again.")
+            try { writeBackup(false, { resolver.openOutputStream(to, "wt")!! }, tell) { resolver.openInputStream(to) } }
+            catch (e: Exception) { withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { runCatching { android.provider.DocumentsContract.deleteDocument(resolver, to) } }; throw e }
+            val kept = mine + to.toString()
+            prefs.edit().putString("auto_files", JSONArray(kept.takeLast(AUTO_KEPT)).toString()).putString("auto_holds", holds).apply()
+            withContext(Dispatchers.IO) { for (u in kept.dropLast(AUTO_KEPT)) runCatching { android.provider.DocumentsContract.deleteDocument(resolver, Uri.parse(u)) } }
+        }
+        autoAt = now; prefs.edit().putLong("auto_at", now).apply(); failedAuto("")
+    }
+
+    /** The app is out of sight: the time for a backup, if one is due. It makes way for whatever the user comes back to do, and is tried again the next time. */
+    fun leftAlone() {
+        val now = System.currentTimeMillis()
+        // a bit less than the days, so that someone who leaves the app at eight every evening gets one every evening
+        val due = autoEvery > 0 && autoFolder.isNotEmpty() && (now < autoAt || now - autoAt > autoEvery * 86_400_000L - 4 * 3_600_000L) && (now < autoTried || now - autoTried > 600_000L)
+        fun taken() = busy != null || slicing || uploading || paint != null || slicingAll != null
+        if (!due || autoJob?.isActive == true || !coreReady || !plateReady) return
+        val app = getApplication<Application>()
+        autoJob = viewModelScope.launch {
+            delay(2500)   // a file picker or a glance at a message isn't leaving
+            if (Work.onScreen || taken() || Work.now.value != null) return@launch
+            val title = "Backing up"
+            val self = coroutineContext[Job]
+            Work.begin(app, title, "Your projects and presets") { self?.cancel() }
+            var failed: String? = null
+            try {
+                autoBackup { what, part -> if (taken()) self?.cancel() else if (Work.now.value?.title == title) Work.update(if (what != null) "Checking it" else Work.now.value?.detail.orEmpty(), part) }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                // a model that was taken off the plate meanwhile is no failure of the folder's
+                if (!Work.onScreen) { autoTried = System.currentTimeMillis(); failed = (e as? BadBackup)?.message ?: "It couldn't be written to the folder. Is there room for it?" }
+            } finally {
+                val news = failed != null && autoProblem.isEmpty()   // said once, not every day
+                failed?.let { failedAuto(it) }
+                if (Work.now.value?.title == title) { if (news) Work.end(app, "The automatic backup failed", failed.orEmpty()) else Work.end(app) }
+            }
+        }
     }
 
     /** Opens a backup and shows what is in it. Nothing is brought in yet. */

@@ -51,7 +51,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 **Not supported yet**
 
 * Creality Print on stock firmware, and ElegooLink. Bambu Lab printing is new and **has not been tried on a real Bambu Lab printer yet**.
-* A few desktop tools (colours in SVG drawings and belt printers, among others). The full list is under [Not there yet](#not-there-yet).
+* A few desktop tools (belt printers and measuring in the assembly view, among others). The full list is under [Not there yet](#not-there-yet).
 
 ## What works
 
@@ -147,7 +147,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   a model, engraved in it, or as a model of their own. Choose the words and the size, then tap the face where they go:
   they stand upright on it, and can be moved, turned, resized and reworded later. Raised ones can print in a filament
   of their own. The height of text is that of a capital letter, in millimetres. An SVG opened like a model becomes a
-  2 mm thick plate of the drawing. Letters are shaped by Orca's own emboss code (`artMesh`, `add_made_shape`).
+  2 mm thick plate of the drawing. A drawing in several colours can print **in its colours**, on a model or as one: each colour gets the
+  filament that comes closest or a new one, colours can be left out (a white background, say), and which filament a
+  colour prints with can be changed later. Only what is seen of a colour is printed, so the pieces lie side by side; more
+  than 16 are brought down to 16
+  (`drawing_inks`). Letters are shaped by Orca's own emboss code (`artMesh`, `add_made_shape`).
   With "Follow the surface" they bend round the model: along the line round it at the height of the text, level on a
   tapered cup, round corners, and up and down with the surface too, equally deep or raised all over (`wrapArt`). They are bent
   again whenever they are moved, sized, turned or changed. Text longer than the way round is refused with both lengths.
@@ -211,7 +215,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   asked for. The file is read back before it counts as made. Bringing one in shows first what is in it and how that
   stands to this phone: projects are picked one by one, one that differs comes in beside the phone's own under another
   name, and presets that differ are only replaced when asked. On a phone the app is new on it goes on with the project
-  that was open. A backup opens from the backup sheet, the first start's printer list, the model picker or another app.
+  that was open. **It can back up by itself**, every day or every week, into a folder you pick: when the app is left and one is
+  due, and only if something has changed since the last. The last five it made are kept, without the printer's address
+  and password; other files in the folder are not touched. A backup opens from the backup sheet, the first start's printer list, the model picker or another app.
 * **A project as a 3MF file** ("Share" and "Save to phone" in the Projects sheet, for any plate with a model on
   it): the file is what "Save project" gives on the desktop, written by Orca's own 3MF code (`store_bbs_3mf`,
   called from `saveProject` in `native/jni/orcacore.cpp`): the models in their parts, with names, places, paint,
@@ -422,14 +428,14 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   heights that were drawn or set for a height range (said after the cut).
 * The assembly view shows and moves whole models: the parts of one model can be spread apart there, not put elsewhere.
   Measuring there is missing too.
-* Text and drawings: the colours of an SVG are not
-  told apart, and text inside one has to be turned into paths first. In a 3MF they travel as shapes:
-  the words can't be changed after opening it.
+* Text and drawings: text inside an SVG has to be turned into paths first. A gradient prints in the one colour in its middle, and a
+  drawing in its colours lies flat: it can't follow a round surface. In a 3MF they travel as shapes, each colour as one of
+  its own: the words can't be changed after opening it.
 * From 3MF projects: layer heights edited by hand come with a model that is opened as one model; where several models
   are read as one they are named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
-* Projects: folders don't go inside folders; the app does not sync, and a backup is made by hand, not on a schedule.
+* Projects: folders don't go inside folders; the app does not sync, and an automatic backup is made when the app is left, not while it is closed.
   A project's 3MF file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
@@ -648,6 +654,13 @@ back. Also on the VM: plates dragged into another order with their G-code kept a
 screen too; a model dragged onto another plate's tab, onto the one that adds a plate and back onto its own; a locked
 plate that lets nothing be dragged or arranged; and a plate printed one by one that Orca refused as too tight and took
 once arranged. Not tried: a second finger put down in the middle of such a drag. None was printed.
+Drawings in their colours (0.39.0) were checked on the VM with an SVG of overlapping shapes, a gradient, an outline and a background
+left out: opened as a model and raised on a block, the G-code lays down the area worked out by hand for each colour, in the
+right filament (within 5 %), and the same in all after the block was cut through the drawing. The filaments follow when one is
+removed, on the plate on screen and on another; the colours are parts of their own in the 3MF. A drawing of 24 colours came
+down to 16, and one whose colours hardly differ stayed one piece. Automatic backups were checked there with the clock of the last one
+set back: made when the app was left, none when nothing had changed, the sixth clearing away the first and leaving a file
+of someone else's alone, and a folder that is gone said on the sheet. A folder in a cloud app has not been tried. None of the drawings was printed.
 The nozzles of a printer with two (0.38.0) were checked on the VM with the profile of a Bambu Lab H2D and three cubes in three
 filaments: shared out by Orca and chosen by hand, the G-code names the nozzles the app shows and heats the right one first; the choice
 comes back from the 3MF the app writes and follows when a filament is removed; a cube on the strip the left nozzle can't

@@ -46,6 +46,7 @@ class MainActivity : ComponentActivity() {
         Work.onScreen = false
         // the open project is written as it stands: the app may not be looked at again before Android closes it
         state.settleProject()
+        if (!isChangingConfigurations) state.leftAlone()
         super.onStop()
     }
 

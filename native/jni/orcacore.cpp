@@ -1022,9 +1022,25 @@ std::vector<std::string> file_colours(const std::string& path)
 // `kind` says what it is to the model in the words of extra_kind: a "modifier" (with `config`, its
 // settings), a "negative" part, a support "blocker" or "enforcer", or one of the seam shapes. The forms "art" (see
 // artMesh) and "mesh" (brought in from a file) are the mesh in `file`, and the kind "part" is printed like a part of the model, with `config` as its settings.
+// A raised drawing in its colours has `inks`:[{file, config?:{}}…], a solid of each colour in the frame of `file` and what
+// it prints with on top of `config`: each becomes a volume of its own.
 void add_made_shape(ModelObject& mo, const json& given, size_t filaments)
 {
     json sh = given;
+    if (sh.is_object() && sh.value("kind", std::string()) == "part" && sh.contains("inks") && sh["inks"].is_array() && !sh["inks"].empty()) {
+        const json inks = sh["inks"];
+        sh.erase("inks"); sh.erase("skin");
+        size_t n = 0;
+        for (const json& ink : inks) {
+            json one = sh;
+            one["file"] = ink.at("file");
+            one["name"] = sh.value("name", std::string()) + " " + std::to_string(++n);
+            if (!one.contains("config") || !one["config"].is_object()) one["config"] = json::object();
+            if (ink.contains("config")) one["config"].update(ink["config"]);
+            add_made_shape(mo, one, filaments);
+        }
+        return;
+    }
     // text that follows the surface (see wrapArt): its bent mesh instead of the flat one
     if (sh.is_object() && sh.contains("skin") && sh["skin"].is_object()) {
         sh["m"] = sh["skin"]["m"]; sh["at"] = sh["skin"]["at"];
@@ -5560,32 +5576,127 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
     }
 }
 
+// A colour of a drawing and what is seen of it: what lies over it is left out, so that the colours fit together side by side.
+struct Ink { Rgba colour; ExPolygons seen; double area = 0; };
+
+std::string hex_colour(const Rgba& c)
+{
+    char text[8];
+    snprintf(text, sizeof text, "#%02X%02X%02X", c.r, c.g, c.b);
+    return text;
+}
+
+// The colours of a drawing, those at the bottom first. Colours that hardly differ are one, and of more than `most` the
+// ones most alike are put together. A gradient counts as the colour in its middle.
+std::vector<Ink> drawing_inks(const NSVGimage& image, ExPolygonsWithIds&& drawn, double least, size_t most)
+{
+    std::vector<const NSVGshape*> shapes;
+    for (const NSVGshape* s = image.shapes; s; s = s->next) shapes.push_back(s);
+    auto colour_of = [](const NSVGpaint& p, float opacity) {
+        auto rgba = [](unsigned v) { return Rgba{(unsigned char)(v & 255), (unsigned char)(v >> 8 & 255), (unsigned char)(v >> 16 & 255), (unsigned char)(v >> 24 & 255)}; };
+        Rgba c = rgba(p.type == NSVG_PAINT_COLOR ? p.color : 0xff000000u);
+        if (p.type != NSVG_PAINT_COLOR && p.gradient && p.gradient->nstops > 0) {
+            int sum[4] = {0, 0, 0, 0};
+            const int n = p.gradient->nstops;
+            for (int i = 0; i < n; ++i) { const Rgba s = rgba(p.gradient->stops[i].color); sum[0] += s.r; sum[1] += s.g; sum[2] += s.b; sum[3] += s.a; }
+            c = Rgba{(unsigned char)(sum[0] / n), (unsigned char)(sum[1] / n), (unsigned char)(sum[2] / n), (unsigned char)(sum[3] / n)};
+        }
+        if (opacity <= 0.f) c.a = 0;
+        return c;
+    };
+    auto apart = [](const Rgba& a, const Rgba& b) { const int r = a.r - b.r, g = a.g - b.g, l = a.b - b.b; return r * r + g * g + l * l; };
+
+    std::vector<Ink> inks;
+    std::vector<std::pair<size_t, ExPolygons>> runs;   // neighbours of one colour together: ink, outline
+    for (ExPolygonsWithId& s : drawn) {
+        const size_t n = s.id / 2;
+        if (n >= shapes.size() || s.expoly.empty()) continue;
+        const Rgba c = colour_of(s.id % 2 ? shapes[n]->stroke : shapes[n]->fill, shapes[n]->opacity);
+        if (c.a == 0) continue;   // nothing of it is seen
+        size_t k = 0;
+        while (k < inks.size() && apart(inks[k].colour, c) > 600) ++k;
+        if (k == inks.size()) inks.push_back({c, {}, 0});
+        if (runs.empty() || runs.back().first != k) runs.emplace_back(k, ExPolygons());
+        append(runs.back().second, std::move(s.expoly));
+    }
+    ExPolygons over;
+    for (auto run = runs.rbegin(); run != runs.rend(); ++run) {
+        const ExPolygons shape = union_ex(run->second);
+        append(inks[run->first].seen, over.empty() ? shape : diff_ex(shape, over));
+        append(over, shape);
+        over = union_ex(over);
+    }
+    auto tidy = [&](Ink& ink) {
+        ink.seen = union_ex(ink.seen);
+        // hairs left where two edges nearly meet
+        ink.seen.erase(std::remove_if(ink.seen.begin(), ink.seen.end(), [&](const ExPolygon& e) { return e.area() < least; }), ink.seen.end());
+        ink.area = 0;
+        for (const ExPolygon& e : ink.seen) ink.area += e.area();
+    };
+    for (Ink& ink : inks) tidy(ink);
+    inks.erase(std::remove_if(inks.begin(), inks.end(), [](const Ink& i) { return i.seen.empty(); }), inks.end());
+    while (inks.size() > std::max<size_t>(most, 1)) {
+        size_t a = 0, b = 1;
+        for (size_t i = 0; i < inks.size(); ++i)
+            for (size_t j = i + 1; j < inks.size(); ++j)
+                if (apart(inks[i].colour, inks[j].colour) < apart(inks[a].colour, inks[b].colour)) { a = i; b = j; }
+        if (inks[b].area > inks[a].area) inks[a].colour = inks[b].colour;
+        append(inks[a].seen, std::move(inks[b].seen));
+        inks.erase(inks.begin() + b);
+        tidy(inks[a]);
+    }
+    for (Ink& ink : inks) Emboss::heal_expolygons(ink.seen);
+    return inks;
+}
+
 // Text in a font, or the drawing of an SVG file, as a solid: the outlines are the desktop's own (its emboss tools), made
 // into a mesh of even thickness. It lies in x and y, to be read from above, centred on its middle; one unit across each
 // way (like the forms of add_made_shape, so that a transform gives it its size), or `size` mm when that is given.
-// Everything in a drawing is one outline: its colours don't matter, only what is filled or has a line round it.
+// Everything in a drawing is one outline: its colours don't matter, only what is filled or has a line round it. With
+// `inks` (the most colours there may be) each colour is a solid of its own as well, beside `out` ("….1.stl" and so on) and
+// in the same frame, so that together they are the whole; `leave` names colours ("#RRGGBB") that are left out of it all.
+// With `look` nothing is written: the answer only says which colours there are.
 // Request: {text, font:"<path>", gap?: room between letters in % of their height, align?: 0 left, 1 middle, 2 right,
-//  bold?: mm added all round, out} or {svg:"<path>", out}, either with size?:[x, y, z]
+//  bold?: mm added all round, out} or {svg:"<path>", out, inks?, leave?:["#RRGGBB"…], look?}, either with size?:[x, y, z]
 // Answer: {path, w, h, triangles, missing}: how wide and tall it is in mm (text 10 mm high; a drawing as its file says),
-// and the characters the font doesn't have.
+// and the characters the font doesn't have; with `inks` also inks:[{colour, share: of the drawing, path}…].
 FN(artMesh)(JNIEnv* env, jobject, jstring jreq)
 {
     std::string path;
+    std::vector<std::string> more;
     try {
         json req = json::parse(jstr(env, jreq));
         ExPolygons shape;
+        std::vector<Ink> inks;
         double scale = 1;
         std::string missing;
         if (req.contains("svg")) {
             NSVGimage_ptr image = nsvgParseFromFile(req["svg"].get<std::string>());
             if (!image || !image->shapes) return out(env, err("There is nothing to draw in this file. Text in it has to be turned into paths first."));
-            Vec2f lo, hi;
+            // it only widens what it is given
+            Vec2f lo = Vec2f::Constant(std::numeric_limits<float>::max()), hi = -lo;
             bounds(*image, lo, hi);
             const double across = std::max<double>(std::max(hi.x() - lo.x(), hi.y() - lo.y()), 1e-3);
             // curves to 1/1500 of the drawing, whatever unit it was made in
             const double fine = across / 1500. / SCALING_FACTOR;
             NSVGLineParams params{fine * fine};
-            for (ExPolygonsWithId& s : create_shape_with_ids(*image, params)) append(shape, std::move(s.expoly));
+            ExPolygonsWithIds drawn = create_shape_with_ids(*image, params);
+            if (req.contains("inks")) {
+                const double hair = across / 700. / SCALING_FACTOR;
+                inks = drawing_inks(*image, std::move(drawn), hair * hair, req["inks"].get<size_t>());
+                double all = 0;
+                for (const Ink& i : inks) all += i.area;
+                if (req.value("look", false)) {
+                    json said = json::array();
+                    for (const Ink& i : inks) said.push_back({{"colour", hex_colour(i.colour)}, {"share", i.area / all}});
+                    return out(env, json{{"ok", true}, {"inks", said}});
+                }
+                std::set<std::string> leave;
+                if (req.contains("leave")) for (const json& c : req["leave"]) leave.insert(c.get<std::string>());
+                inks.erase(std::remove_if(inks.begin(), inks.end(), [&](const Ink& i) { return leave.count(hex_colour(i.colour)) > 0; }), inks.end());
+                for (const Ink& i : inks) append(shape, i.seen);
+            } else
+                for (ExPolygonsWithId& s : drawn) append(shape, std::move(s.expoly));
             shape = union_ex(shape);
             Emboss::heal_expolygons(shape);
             scale = SCALING_FACTOR;
@@ -5621,15 +5732,31 @@ FN(artMesh)(JNIEnv* env, jobject, jstring jreq)
         const Vec3f lo = box.min.cast<float>(), hi = box.max.cast<float>();
         Vec3f to(1.f, 1.f, 1.f);
         if (req.contains("size")) for (int i = 0; i < 3; ++i) to[i] = std::max(0.01f, req["size"].at(i).get<float>());
-        for (Vec3f& v : its.vertices) v = ((v - lo).cwiseQuotient(hi - lo) - Vec3f(0.5f, 0.5f, 0.5f)).cwiseProduct(to);
-        its_remove_degenerate_faces(its);
+        auto put = [&](indexed_triangle_set& one) {
+            for (Vec3f& v : one.vertices) v = ((v - lo).cwiseQuotient(hi - lo) - Vec3f(0.5f, 0.5f, 0.5f)).cwiseProduct(to);
+            its_remove_degenerate_faces(one);
+        };
+        put(its);
         if (its.indices.size() > 400000) return out(env, err("This drawing is too detailed for a phone"));
         path = req.at("out").get<std::string>();
         if (!its_write_stl_binary(path.c_str(), "art", its)) throw Slic3r::RuntimeError("Couldn't write " + path);
-        return out(env, json{{"ok", true}, {"path", path}, {"w", w}, {"h", h}, {"triangles", its.indices.size()}, {"missing", missing}});
+        json parts = json::array();
+        double all = 0;
+        for (const Ink& i : inks) all += i.area;
+        for (Ink& i : inks) {
+            for (ExPolygon& e : i.seen) e.translate(-bb.center());
+            indexed_triangle_set one = Emboss::polygons2model(i.seen, Emboss::ProjectZ(1.));
+            put(one);
+            if (one.indices.empty()) continue;
+            more.push_back(path.substr(0, path.rfind('.')) + "." + std::to_string(more.size() + 1) + ".stl");
+            if (!its_write_stl_binary(more.back().c_str(), "art", one)) throw Slic3r::RuntimeError("Couldn't write " + more.back());
+            parts.push_back({{"colour", hex_colour(i.colour)}, {"share", i.area / all}, {"path", more.back()}});
+        }
+        return out(env, json{{"ok", true}, {"path", path}, {"w", w}, {"h", h}, {"triangles", its.indices.size()}, {"missing", missing}, {"inks", parts}});
     } catch (const std::exception& e) {
         LOGE("artMesh: %s", e.what());
         boost::system::error_code ec;
+        for (const std::string& one : more) fs::remove(one, ec);
         if (!path.empty()) fs::remove(path, ec);
         return out(env, err(e.what()));
     }
