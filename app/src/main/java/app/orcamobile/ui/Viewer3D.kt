@@ -51,6 +51,7 @@ private fun ghostColor(kind: String, dark: Boolean): Int = when (kind) {
 @Composable
 fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrubbing: Boolean = false, modifier: Modifier = Modifier) {
     val dark = isSystemInDarkTheme()
+    val side = sideways()
     val renderer = remember { SceneRenderer(s.camera).also { it.bedW = s.bed.w; it.bedD = s.bed.d } }
     val bed = s.bed
     val objs = s.objects.toList()
@@ -150,6 +151,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                         else if (s.sheet == Sheet.Shape) otherShape(s, renderer, x, y)?.let { s.commitPlate(); s.openShape(it, s.shapeTab) }
                         else {
                             val hit = pickScene(s, renderer, x, y)
+                            if (s.sheet == Sheet.Object) s.commitPlate()
                             choose(hit)
                             if (hit == null) s.sheet = Sheet.None
                         }
@@ -203,7 +205,8 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
             renderer.originX = bed.originX; renderer.originY = bed.originY
             renderer.showToolpaths = preview
             // what covers the bottom of the view: the tool sheet on the plate, the result panel in the preview
-            renderer.centerShift = if (preview) (if (multiUse) 0.26f else 0.14f) else if (paint != null) paintCover else if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) 0.41f else 0f
+            renderer.uncovered = side
+            renderer.centerShift = if (side) (if (!preview && paint == null && s.platesShown) 0.1f else 0f) else if (preview) (if (multiUse) 0.26f else 0.14f) else if (paint != null) paintCover else if (s.sheet == Sheet.Object || s.sheet == Sheet.Shape) 0.41f else 0f
             v.screenPan = paint != null
             // while a shape of the selected model, or the connectors of a cut, are sized and placed the camera closes in on the model, and steps back after
             s.shapeCamera(objs.firstOrNull { it.id == sel }?.takeIf { (s.sheet == Sheet.Shape || placing || cut != null && (jointsOn || cut.near)) && !preview }?.let { worldBox(it, bed) })

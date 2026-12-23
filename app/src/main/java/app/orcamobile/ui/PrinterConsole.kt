@@ -72,7 +72,7 @@ internal fun ConsoleSheet(printer: Printer, printing: Boolean, onClose: () -> Un
     }
     fun type(text: String) { typed = TextFieldValue(text, TextRange(text.length)) }
 
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+    ModalBottomSheet(onDismissRequest = onClose, dragHandle = { SheetHandle() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxHeight(0.9f).imePadding()) {
             SheetTitle("Console", printer.address)
             val all = lines

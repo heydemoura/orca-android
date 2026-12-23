@@ -235,7 +235,7 @@ internal fun RemoteFilesSheet(moon: Printer, busy: Boolean, ready: Boolean, onCl
     var problem by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(again) { list = withContext(Dispatchers.IO) { runCatching { moon.files() } } }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+    ModalBottomSheet(onDismissRequest = onClose, dragHandle = { SheetHandle() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxHeight(0.9f)) {
             val all = list?.getOrNull()
             SheetTitle("Files on the printer", if (all == null) moon.address else if (all.size == 1) "1 file" else "${all.size} files")

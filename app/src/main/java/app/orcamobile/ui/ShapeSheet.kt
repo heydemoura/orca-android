@@ -78,12 +78,21 @@ internal fun shapeWords(shape: MadeShape, xf: FloatArray): String {
 fun ShapePanel(s: AppState, modifier: Modifier = Modifier) {
     BackHandler { s.commitPlate(); s.sheet = Sheet.None }
     Surface(modifier.widthIn(max = 640.dp).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp) {
-        Box(Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)).padding(top = 14.dp)) { ShapeSheet(s) }
+        // it stops short of half the screen, and is as tall on every tab: the model stays where it is
+        val tall = (LocalConfiguration.current.screenHeightDp * 0.45f).dp
+        Box(Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)).padding(top = 14.dp)) { ShapeSheet(s, Modifier.height(tall)) }
     }
 }
 
+/** The same with the phone on its side, as the content of the panel there. */
 @Composable
-private fun ShapeSheet(s: AppState) {
+fun ShapePanelSide(s: AppState) {
+    BackHandler { s.commitPlate(); s.sheet = Sheet.None }
+    ShapeSheet(s, Modifier.fillMaxHeight().padding(top = 10.dp))
+}
+
+@Composable
+private fun ShapeSheet(s: AppState, modifier: Modifier) {
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: run { s.sheet = Sheet.None; return }
     val index = s.shapeIndex
     val e = o.extras.getOrNull(index)
@@ -93,9 +102,7 @@ private fun ShapeSheet(s: AppState) {
     // a sphere looks the same whichever way it is turned
     val shown = if (shape.form == "sphere" && s.shapeTab == ShapeTab.Turn) ShapeTab.Size else s.shapeTab
     fun remove() { s.removeShape(o.id, index); s.openModelSettings() }
-    // it stops short of half the screen, and is as tall on every tab: the model stays where it is
-    val tall = (LocalConfiguration.current.screenHeightDp * 0.45f).dp
-    Column(Modifier.fillMaxWidth().height(tall)) {
+    Column(modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 // text is called what it says

@@ -173,7 +173,7 @@ fun PrinterScreen(s: AppState) {
         }
     }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.statusBars)) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.statusBars).clearOfSides()) {
         Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { s.closeDevice() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Column(Modifier.weight(1f)) {
@@ -182,10 +182,7 @@ fun PrinterScreen(s: AppState) {
             }
             IconButton(onClick = { s.sheet = Sheet.Connection }) { Icon(Icons.Outlined.Settings, "Connection settings") }
         }
-        Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).windowInsetsPadding(WindowInsets.navigationBars).padding(top = 4.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+        val job: @Composable () -> Unit = {
             Card {
                 when {
                     answer == null -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -212,6 +209,8 @@ fun PrinterScreen(s: AppState) {
                         told = told, onTell = { on -> tellMe(on) })
                 }
             }
+        }
+        val controls: @Composable () -> Unit = {
             if (st != null && st.ready) {
                 Temperatures(st, Can.Heat in moon.can) { heating = it }
                 if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History && it != Can.Console } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
@@ -220,14 +219,26 @@ fun PrinterScreen(s: AppState) {
             if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Bolt) { macros = true }
             if (st != null && Can.Console in moon.can) ListRow("Console", "Send G-code, read the answers", Icons.Outlined.Terminal) { console = true }
             if (st != null && Can.History in moon.can) ListRow("Print history", "How past prints ended", Icons.Outlined.History) { past = true }
+        }
+        val around: @Composable () -> Unit = {
             if (camera) CameraCard(moon)
             box?.let { SpoolsCard(s, it) { boxAsked++ } }
             shelf?.let { ShelfCard(s, it, busy = pending != null, alone = box == null, onChoose = { choosing = true }) { shelfAsked++ } }
+        }
+        val page: @Composable () -> Unit = {
             val ctx = LocalContext.current
             moon.webPage?.let { page -> ListRow("The printer's own web page", page, Icons.AutoMirrored.Outlined.OpenInNew) {
                 runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(page))) }.onFailure { s.toast = "No app here opens web pages" }
             } }
         }
+        val space = Arrangement.spacedBy(12.dp)
+        val column = Modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(top = 4.dp, bottom = 24.dp)
+        // on its side a phone shows the job and the camera at the left, what can be done at the right
+        if (sideways() && st != null) Row(Modifier.weight(1f).padding(horizontal = 16.dp), horizontalArrangement = space) {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).then(column), verticalArrangement = space) { job(); around() }
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).then(column), verticalArrangement = space) { controls(); page() }
+        }
+        else Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).then(column), verticalArrangement = space) { job(); controls(); around(); page() }
     }
     val target = heating
     if (target != null && st != null && st.ready) HeatDialog(target, st, moon, onClose = { heating = null }) { degrees ->

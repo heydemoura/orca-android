@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -73,13 +74,15 @@ fun PaintOverlay(s: AppState, p: PaintSession) {
     var panel by remember { mutableStateOf(0) }
     val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     Box(Modifier.fillMaxSize().onSizeChanged { screen = it.height; if (panel > 0) p.cover = panel / it.height.toFloat() }) {
-        TopScrim()
-        Row(
-            Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars).padding(start = 4.dp, end = 12.dp, top = 4.dp),
+        val side = sideways()
+        if (side) SideEffect { p.cover = 0f }
+        val head: @Composable (Modifier) -> Unit = { m -> Row(
+            m.fillMaxWidth().padding(start = 4.dp, end = 12.dp, top = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = { leave() }) { Icon(Icons.Filled.Close, "Stop painting") }
-            Column(Modifier.weight(1f)) {
+            // beside the view there is no room for the name; the model itself is in sight
+            if (side) Spacer(Modifier.weight(1f)) else Column(Modifier.weight(1f)) {
                 Text("Paint", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 Text(o?.name ?: "", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -110,13 +113,8 @@ fun PaintOverlay(s: AppState, p: PaintSession) {
                 }
             }
             Button(onClick = { s.finishPaint(true) }, contentPadding = PaddingValues(horizontal = 18.dp)) { Text("Done", fontWeight = FontWeight.SemiBold) }
-        }
-
-        Surface(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { panel = it.height; if (screen > 0) p.cover = it.height / screen.toFloat() },
-            color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp
-        ) {
-            Column(Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)).padding(top = 4.dp, bottom = 8.dp)) {
+        } }
+        val controls: @Composable ColumnScope.() -> Unit = {
                 if (!typing) KindTabs(s, p)
                 if (!typing) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (!typing) Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp).heightIn(min = 60.dp), contentAlignment = Alignment.CenterStart) { Marks(s, p) }
@@ -164,8 +162,20 @@ fun PaintOverlay(s: AppState, p: PaintSession) {
                         p.flat -> "Drag on the model to paint only what faces you. Round an edge, turn the view."
                         else -> "Drag on the model to paint. Beside it, one finger turns the view; two fingers move and zoom."
                     },
-                    Modifier.padding(horizontal = 16.dp).heightIn(min = 32.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2
+                    Modifier.padding(horizontal = 16.dp).heightIn(min = 32.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = if (side) 3 else 2
                 )
+        }
+        if (side) SidePanel {
+            head(Modifier)
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(top = 4.dp, bottom = 8.dp), content = controls)
+        } else {
+            TopScrim()
+            head(Modifier.windowInsetsPadding(WindowInsets.statusBars))
+            Surface(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth().onSizeChanged { panel = it.height; if (screen > 0) p.cover = it.height / screen.toFloat() },
+                color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp
+            ) {
+                Column(Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)).padding(top = 4.dp, bottom = 8.dp), content = controls)
             }
         }
     }
@@ -283,7 +293,7 @@ private fun Marks(s: AppState, p: PaintSession) {
     }
     val on = Color(if (kind == PaintKind.Fuzzy) PaintColors.FUZZY else PaintColors.ON)
     val choices = when (kind) {
-        PaintKind.Supports -> listOf(Triple(1, "Support", on), Triple(2, "No support", Color(PaintColors.OFF)), Triple(0, "Erase", null))
+        PaintKind.Supports -> listOf(Triple(1, "Support", on), Triple(2, if (sideways()) "Block" else "No support", Color(PaintColors.OFF)), Triple(0, "Erase", null))
         PaintKind.Seam -> listOf(Triple(1, "Seam here", on), Triple(2, "Not here", Color(PaintColors.OFF)), Triple(0, "Erase", null))
         else -> listOf(Triple(1, "Fuzzy", on), Triple(0, "Erase", null))
     }

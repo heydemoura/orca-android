@@ -7,6 +7,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -21,6 +22,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -49,15 +51,20 @@ import kotlinx.coroutines.launch
 fun Sheets(s: AppState, messages: SnackbarHostState) {
     // the shape in hand has a panel of its own, which leaves the model above it within reach (see ShapePanel)
     if (s.sheet == Sheet.None || s.sheet == Sheet.Shape) return
+    val side = sideways()
+    // with the phone on its side the tools of a model are in the panel beside it (see PlateSideways)
+    if (side && s.sheet == Sheet.Object) return
     val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = { if (s.sheet == Sheet.Object) s.commitPlate(); s.sheet = Sheet.None; s.processPage = null },
         sheetState = state,
+        // height is what a phone on its side has least of
+        dragHandle = { SheetHandle() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         // the model stays fully visible while it is being edited
         scrimColor = if (s.sheet == Sheet.Object) androidx.compose.ui.graphics.Color.Transparent else BottomSheetDefaults.ScrimColor,
     ) {
-        Box {
+        Box(if (side) Modifier.clearOfSides() else Modifier) {
             when (s.sheet) {
                 Sheet.Setup -> PrinterPicker(s)
                 Sheet.Printer -> PresetSheet(s, "printer")
@@ -81,8 +88,17 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
     }
 }
 
+/** The handle of a sheet; a slim one where there is little height. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SheetHandle() {
+    if (sideways()) Box(Modifier.padding(vertical = 9.dp).size(32.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(MaterialTheme.colorScheme.onSurfaceVariant))
+    else BottomSheetDefaults.DragHandle()
+}
+
 @Composable
 fun SheetTitle(title: String, subtitle: String? = null, onBack: (() -> Unit)? = null) {
+    if (typingSideways()) return
     Row(Modifier.fillMaxWidth().padding(start = if (onBack == null) 20.dp else 4.dp, end = 20.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (onBack != null) IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         Column {
@@ -273,9 +289,10 @@ fun PresetSheet(s: AppState, type: String) {
         }
         val current = s.presetName(type)
         SheetTitle(title, if (type == "filament" && s.slots.size > 1) "Filament ${s.activeSlot + 1} · $current" else current)
-        if (type == "filament") SlotBar(s)
+        val typing = typingSideways()
+        if (type == "filament" && !typing) SlotBar(s)
         val tabs = if (type == "printer") listOf("Settings", "Change") else listOf("Presets", "Settings")
-        TabRow(selectedTabIndex = tab, containerColor = androidx.compose.ui.graphics.Color.Transparent) {
+        if (!typing) TabRow(selectedTabIndex = tab, containerColor = androidx.compose.ui.graphics.Color.Transparent) {
             tabs.forEachIndexed { i, t ->
                 Tab(selected = tab == i, onClick = { tab = i }, text = { Text(t) },
                     selectedContentColor = MaterialTheme.colorScheme.primary, unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant)

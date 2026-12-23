@@ -40,7 +40,7 @@ private fun <T> AskedSheet(title: String, printer: Printer, ask: () -> List<T>, 
     var list by remember { mutableStateOf<Result<List<T>>?>(null) }
     var again by remember { mutableIntStateOf(0) }
     LaunchedEffect(again) { list = withContext(Dispatchers.IO) { runCatching(ask) } }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+    ModalBottomSheet(onDismissRequest = onClose, dragHandle = { SheetHandle() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxHeight(0.9f)) {
             val all = list?.getOrNull()
             SheetTitle(title, if (all == null) printer.address else count(all.size))

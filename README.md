@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.28.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.29.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -40,7 +40,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 
 | | |
 |---|---|
-| Phones | Android 9 or newer, arm64 (an x86_64 build exists for emulators). Upright phones; tablets also rotate. |
+| Phones | Android 9 or newer, arm64 (an x86_64 build exists for emulators). Upright or sideways. |
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink, Duet, and Bambu Lab printers in LAN Only and Developer Mode, over the local network. |
@@ -182,6 +182,11 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   makes way. A model file is kept once however many projects use it, and goes when nothing does. A project whose
   printer preset has been removed since opens with the printer in use. How the printer is reached, the user's
   presets and the calibration values belong to the phone, not to a project.
+* **With the phone on its side** (`ui/Sideways.kt`): what is above and below the plate upright stands in one panel at the
+  right, and the 3D view has the rest. A model's tools, a shape in hand, painting and the preview use the same panel, so
+  the model stays in sight while it is worked on; the printer's page has two columns. A paint job, a cut being set up
+  and an open sheet go on through a turn. Tablets keep the upright layout both ways, and the phone's rotation lock is
+  followed.
 * **Your presets in one list** (More → Your presets; `ui/OwnPresets.kt`): every printer, filament and process
   preset saved here or brought in, whatever printer it is for, with a search that also finds what was made for a
   printer. Each opens to what it is built on, the printers it names and every setting it holds, and can be chosen
@@ -396,8 +401,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   on its own network. Android may add some minutes while the phone sleeps.
 * Bambu Lab: the video of the X1, P2S and H2 series, printing through Bambu's cloud, loading and unloading filament, and
   which AMS feeds which nozzle on printers with two.
-* Creality Print on
-  stock firmware, ElegooLink, and a layout for a phone held sideways (phones stay upright; tablets rotate).
+* Creality Print on stock firmware, and ElegooLink.
 
 ## Checked on
 
@@ -514,6 +518,10 @@ Cameras were checked on the VM (0.21.0): the real go2rtc 1.11 and MediaMTX, a st
 source, both kinds of Duet, every way of turning the picture, a camera that dies and comes back, and one that never
 plays. The VM can't decode H.264, which most such cameras send: that was seen to play with the same page in Chromium on
 a computer, not yet on a phone.
+The layout for a phone on its side was checked on the VM (0.29.0) by turning its screen, at 731 × 411 and 640 × 360 dp:
+the plate, a cut, a shape dragged with a finger, a band painted and typed, a model dropped on another plate's tab, a slice
+and its preview, a search with the keyboard open, and the printer's page. A camera hole at the edge was not there to try.
+
 The list of presets and renaming were checked on the VM (0.28.0) with presets for two brands, one printer made from
 scratch with its own filament and process, a filament built on another of the user's and one whose base is missing: every
 file was compared before and after, a saved project and the one open followed with their unsaved changes, and the G-code

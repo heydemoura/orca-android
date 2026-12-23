@@ -51,6 +51,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.orcamobile.AppState
+import app.orcamobile.CutPose
 import app.orcamobile.CutPlan
 import app.orcamobile.JointKind
 import app.orcamobile.JointPlan
@@ -114,18 +115,21 @@ fun RowScope.ToolCell(label: String, on: Boolean, tab: Boolean, onClick: () -> U
 }
 
 @Composable
-fun ObjectSheet(s: AppState) {
+fun ObjectSheet(s: AppState, side: Boolean = false) {
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: run { s.sheet = Sheet.None; return }
     val size = o.size()
     // The sheet stops short of half the screen so the model stays in view while it is worked on; a long tool scrolls.
+    // Beside the model, with the phone on its side, it has the whole height, and a button to close it with.
     val cap = (LocalConfiguration.current.screenHeightDp * 0.47f).dp
-    Column(Modifier.fillMaxWidth().heightIn(max = cap)) {
-        Column(Modifier.padding(horizontal = 20.dp)) {
+    Column(if (side) Modifier.fillMaxSize().padding(top = 10.dp) else Modifier.fillMaxWidth().heightIn(max = cap)) {
+        Row(Modifier.padding(start = 20.dp, end = if (side) 12.dp else 20.dp), verticalAlignment = Alignment.CenterVertically) { Column(Modifier.weight(1f)) {
             Text(o.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text("%.1f × %.1f × %.1f mm".format(size[0], size[1], size[2]) + (if (o.scale in 0.9995f..1.0005f) "" else " · %.0f%%".format(o.scale * 100f)) +
                 if (o.parts.size > 1) " · ${o.parts.size} parts" else "",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (s.isOutside(o)) Text("Doesn't fit the plate at this position or size", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+            if (side) Button(onClick = { s.commitPlate(); s.sheet = Sheet.None }, contentPadding = PaddingValues(horizontal = 18.dp)) { Text("Done", fontWeight = FontWeight.SemiBold) }
         }
         Spacer(Modifier.height(8.dp))
         Box(Modifier.padding(horizontal = 12.dp)) { ToolRow(s, o, s.objectTab) { s.objectTab = it } }
@@ -312,27 +316,28 @@ private fun SizeField(label: String, value: Float, modifier: Modifier, onSet: (F
 
 @Composable
 private fun CutTool(s: AppState, o: PlacedObject) {
-    var axis by remember(o.id) { mutableIntStateOf(2) }
+    // where the cut goes is kept with the app's state: the tool is built anew when the phone is turned
+    val pose = remember(o.id) { s.cutPose?.takeIf { it.of == o.id } ?: CutPose(o.id).also { s.cutPose = it } }
+    var axis by pose::axis
     val size = o.size()
     val len = size[axis]
-    var pos by remember(o.id, axis) { mutableFloatStateOf(len / 2f) }
-    var keepLow by remember { mutableStateOf(true) }
-    var keepHigh by remember { mutableStateOf(true) }
-    var flip by remember { mutableStateOf(false) }
-    var tilt by remember(o.id, axis) { mutableFloatStateOf(0f) }
-    var turn by remember(o.id, axis) { mutableFloatStateOf(0f) }
+    var keepLow by pose::keepLow
+    var keepHigh by pose::keepHigh
+    var flip by pose::flip
+    var tilt by pose::tilt
+    var turn by pose::turn
     // the plane the 3D view draws through the model while this tool is open
-    val at = pos.coerceIn(0f, len)
+    val at = (pose.at ?: (len / 2f)).coerceIn(0f, len)
     val cut = CutPlan(axis, at, near = tilt != 0f, tilt = tilt, turn = if (tilt == 0f) 0f else turn)
     LaunchedEffect(o.id, cut) { s.cutPlan = cut }
-    DisposableEffect(Unit) { onDispose { s.cutPlan = null } }
+    DisposableEffect(Unit) { onDispose { s.cutPlan = null; if (s.sheet != Sheet.Object || s.objectTab != ObjectTab.Cut) s.cutPose = null } }
     val parts = when (axis) { 0 -> "left" to "right"; 1 -> "front" to "back"; else -> "bottom" to "top" }
 
     SectionLabel("Cut across")
     Row(verticalAlignment = Alignment.CenterVertically) {
         SingleChoiceSegmentedButtonRow {
             listOf(2 to "Z", 0 to "X", 1 to "Y").forEachIndexed { i, (a, label) ->
-                SegmentedButton(selected = axis == a, onClick = { axis = a }, shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(label) }
+                SegmentedButton(selected = axis == a, onClick = { if (axis != a) { axis = a; pose.at = null; tilt = 0f; turn = 0f } }, shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(label) }
             }
         }
         Spacer(Modifier.width(12.dp))
@@ -341,9 +346,9 @@ private fun CutTool(s: AppState, o: PlacedObject) {
     Spacer(Modifier.height(4.dp))
     // a cut at the very edge leaves nothing on one side
     val edge = if (len > 1f) 0.2f else len * 0.1f
-    LabeledSlider("At", at, edge..max(edge, len - edge), "mm") { pos = it.coerceIn(edge, max(edge, len - edge)) }
+    LabeledSlider("At", at, edge..max(edge, len - edge), "mm") { pose.at = it.coerceIn(edge, max(edge, len - edge)) }
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        listOf("¼" to 0.25f, "½" to 0.5f, "¾" to 0.75f).forEach { (label, f) -> AssistChip(onClick = { pos = len * f }, label = { Text(label) }) }
+        listOf("¼" to 0.25f, "½" to 0.5f, "¾" to 0.75f).forEach { (label, f) -> AssistChip(onClick = { pose.at = len * f }, label = { Text(label) }) }
         Text(when (axis) { 0 -> "from the left side"; 1 -> "from the front"; else -> "up from the plate" }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     LabeledSlider("Tilt", tilt, -80f..80f, "°", step = 1f) { tilt = it.coerceIn(-85f, 85f) }

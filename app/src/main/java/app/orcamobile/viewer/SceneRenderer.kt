@@ -121,10 +121,18 @@ class Camera {
     @Volatile var targetZ = 10f
     /** Width / height of the view the camera was last fitted to; 0 before the first fit. */
     @Volatile var aspect = 0f
+    /** How far away it stood when it last took in the whole plate. */
+    @Volatile var fitted = 0f
 
     /** Where it looks from, to come back to later with [restore]. */
-    fun save() = floatArrayOf(azimuth, elevation, distance, targetX, targetY, targetZ)
-    fun restore(v: FloatArray) { azimuth = v[0]; elevation = v[1]; distance = v[2]; targetX = v[3]; targetY = v[4]; targetZ = v[5] }
+    fun save() = floatArrayOf(azimuth, elevation, distance, targetX, targetY, targetZ, aspect)
+    fun restore(v: FloatArray) {
+        azimuth = v[0]; elevation = v[1]; distance = v[2]; targetX = v[3]; targetY = v[4]; targetZ = v[5]
+        if (v[6] > 0f && aspect > 0f && v[6] != aspect) reshape(v[6], aspect)   // the phone was turned since
+    }
+
+    /** The view got another shape: what filled the narrower side of it still does. */
+    fun reshape(from: Float, to: Float) { distance = (distance * min(from, 1f) / min(to, 1f)).coerceIn(SceneRenderer.MIN_DISTANCE, 3000f) }
 
     /**
      * Frames a box (minx, miny, minz, maxx, maxy, maxz in renderer coordinates) from where the camera stands now,
@@ -199,6 +207,8 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
     @Volatile var darkTheme = true
     /** Moves the view centre up by this fraction of half the view height (0..1) when something covers the bottom. */
     @Volatile var centerShift = 0f
+    /** Nothing lies over the view: the controls stand beside it. */
+    @Volatile var uncovered = false
     /** Bed origin in G-code coordinates; toolpaths are shifted by it so the bed corner sits at 0,0. */
     @Volatile var originX = 0f
     @Volatile var originY = 0f
@@ -364,7 +374,11 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         width = max(1, w); height = max(1, h)
         glViewport(0, 0, width, height)
         val a = width.toFloat() / height
-        if (a != cam.aspect) { cam.aspect = a; fitBed() } // first view, or the screen was turned
+        val before = cam.aspect
+        if (a == before) return
+        cam.aspect = a
+        // the first view, or the screen was turned: a plate seen whole still is, and what is looked at from close by stays in view
+        if (before <= 0f || cam.distance == cam.fitted) fitBed() else cam.reshape(before, a)
     }
 
     /** Frame the whole plate: on a portrait phone the width is what limits how close the camera can get. */
@@ -376,7 +390,8 @@ class SceneRenderer(private val cam: Camera = Camera()) : GLSurfaceView.Renderer
         val t = tan(Math.toRadians(FOV / 2.0)).toFloat()
         // the vertical fit leaves room for the bars drawn over the top and bottom of the view
         val aspect = if (cam.aspect > 0f) cam.aspect else 0.5625f
-        distance = max(halfW / (t * aspect) * 1.12f, halfH / t * 2.2f)
+        distance = max(halfW / (t * aspect) * 1.12f, halfH / t * if (uncovered) 1.5f else 2.2f)
+        cam.fitted = distance
     }
 
     override fun onDrawFrame(gl: GL10?) {

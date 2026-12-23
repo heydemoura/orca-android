@@ -93,7 +93,7 @@ internal fun ShelfCard(s: AppState, shelf: Shelf, busy: Boolean, alone: Boolean,
 internal fun ShelfSheet(shelf: Shelf, onClose: () -> Unit, onUse: (Int?) -> Unit) {
     var q by remember { mutableStateOf("") }
     val all = remember(shelf) { shelf.spools.sortedWith(compareBy({ it.id != shelf.state.active }, { it.title.lowercase() }, { it.id })) }
-    ModalBottomSheet(onDismissRequest = onClose, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+    ModalBottomSheet(onDismissRequest = onClose, dragHandle = { SheetHandle() }, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true), containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxHeight(0.9f)) {
             SheetTitle("Which spool is on the printer?", "What is printed is taken off it in Spoolman")
             if (all.size > 8) SearchField(q, { q = it }, "Name, material, place or number")

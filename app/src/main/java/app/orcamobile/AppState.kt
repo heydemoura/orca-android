@@ -11,6 +11,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -138,6 +140,17 @@ data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val
     val used get() = grams > 0.0 || meters > 0.0
     /** Grams that don't end up in the models. */
     val wasteGrams get() = if (mm3 > 0.0) grams * ((towerMm3 + flushMm3) / mm3).coerceIn(0.0, 1.0) else 0.0
+}
+
+/** The cut being set up on model [of]; [at] null is the middle. */
+class CutPose(val of: Long) {
+    var axis by mutableIntStateOf(2)
+    var at by mutableStateOf<Float?>(null)
+    var tilt by mutableFloatStateOf(0f)
+    var turn by mutableFloatStateOf(0f)
+    var keepLow by mutableStateOf(true)
+    var keepHigh by mutableStateOf(true)
+    var flip by mutableStateOf(false)
 }
 
 /** What a printer preset can say about how the printer is reached: never part of what is shared. */
@@ -470,6 +483,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var artToPlace by mutableStateOf<ArtToPlace?>(null)
     /** The cut plane to show on the selected object while the cut tool is open. */
     var cutPlan by mutableStateOf<CutPlan?>(null)
+    /** Where the cut tool stands while it is open, see [CutPose]. */
+    var cutPose: CutPose? = null
     var jointPlan by mutableStateOf<JointPlan?>(null)
     var jointSpots by mutableStateOf<JointSpots?>(null)
     /** Where the sheet of the selected model's own settings opens: on the model, or straight at one of its parts, modifiers or ranges. */

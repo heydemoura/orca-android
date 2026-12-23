@@ -1,7 +1,6 @@
 package app.orcamobile
 
 import android.content.Intent
-import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
@@ -23,9 +22,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        // The layout is made for a phone held upright: on its side the bars leave no room for the plate. Tablets
-        // have the height for it and keep following the device.
-        if (resources.configuration.smallestScreenWidthDp < 600) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         // a rebuilt screen still carries the intent it was first opened with: that file is on the plate already
         if (savedInstanceState == null) handleIntent(intent)
         setContent { OrcaTheme { AppRoot(state) } }
