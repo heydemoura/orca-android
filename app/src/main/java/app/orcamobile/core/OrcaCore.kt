@@ -45,6 +45,15 @@ object OrcaCore {
     external fun savePreset(requestJson: String): String
     /** Deletes one of the user's presets (with a printer made from scratch, the presets made for it alone) -> {ok, parent, also}. */
     external fun deletePreset(type: String, name: String): String
+    /**
+     * All of the user's presets, whatever printer is chosen: [{type, name, parent, vendor, known, printers:[…], settings, changed}].
+     * known = false: what it is built on isn't there.
+     */
+    external fun ownPresets(): String
+    /** The settings one of the user's presets holds itself -> {ok, settings:{key: value}}. */
+    external fun ownPreset(type: String, name: String): String
+    /** Gives one of the user's presets another name, in the presets that go with it too -> {ok, name, also}. The printer has to be selected again. */
+    external fun renamePreset(type: String, name: String, to: String): String
     /** Copies the file of one of the user's presets to [out], as the desktop imports it. */
     external fun exportPreset(type: String, name: String, out: String): String
     /**

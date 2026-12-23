@@ -140,8 +140,22 @@ data class FilamentUse(val slot: Int, val grams: Double, val meters: Double, val
     val wasteGrams get() = if (mm3 > 0.0) grams * ((towerMm3 + flushMm3) / mm3).coerceIn(0.0, 1.0) else 0.0
 }
 
+/** What a printer preset can say about how the printer is reached: never part of what is shared. */
+private val SECRET_KEYS = setOf("printhost_apikey", "printhost_password")
+private val CONNECTION_KEYS = SECRET_KEYS + setOf("print_host", "print_host_webui", "printhost_cafile", "printhost_user", "printhost_port")
+
 enum class Screen { Plate, Preview, Device }
-enum class Sheet { None, Plates, Printer, Filament, Process, Object, ModelSettings, Shape, Art, Connection, Setup, Calibration, Projects, About, Sliced }
+/** The orders the list of projects can be in. */
+enum class ProjectSort(val label: String) { Changed("Last changed"), Name("Name"), Created("Newest"), Printer("Printer") }
+
+/**
+ * One of the user's presets, saved here or brought in: of what [type], what it is built on ([parent]; blank: nothing, it was
+ * made from scratch), and the [printers] it names as those it was made for. [known]: what it is built on is there.
+ */
+data class OwnPreset(val type: String, val name: String, val parent: String, val vendor: String, val known: Boolean,
+                     val printers: List<String>, val settings: Int, val changed: Long)
+
+enum class Sheet { None, Plates, Presets, Printer, Filament, Process, Object, ModelSettings, Shape, Art, Connection, Setup, Calibration, Projects, About, Sliced }
 /** A refusal from Orca's checks before slicing. [kind] "mixed_temps" is the one the app can lift on request. */
 /** [title] where the dialog should not say that Orca refused the plate: a job that was cut short, for one. */
 class SliceProblem(val message: String, val kind: String, val title: String? = null)
@@ -880,6 +894,83 @@ class AppState(app: Application) : AndroidViewModel(app) {
         (0 until a.length()).map { a.getJSONObject(it) }.map { UserPrinter(it.getString("name"), it.optString("parent"), it.optString("vendor")) }.sortedBy { it.name.lowercase() }
     }
 
+    /** All of the user's presets, whatever printer they are for, by name. */
+    suspend fun ownPresets(): List<OwnPreset> = withContext(engine) {
+        val a = JSONArray(OrcaCore.ownPresets())
+        (0 until a.length()).map { a.getJSONObject(it) }.map {
+            OwnPreset(it.getString("type"), it.getString("name"), it.optString("parent"), it.optString("vendor"), it.optBoolean("known"),
+                it.optJSONArray("printers").strings(), it.optInt("settings"), it.optLong("changed") * 1000)
+        }.sortedBy { it.name.lowercase() }
+    }
+
+    /** The settings one of the user's presets holds itself, each with its label and its value in words, in the order of their labels. */
+    suspend fun ownPresetSettings(p: OwnPreset): List<Pair<String, String>>? = withContext(engine) {
+        val r = JSONObject(OrcaCore.ownPreset(p.type, p.name))
+        if (!r.optBoolean("ok")) return@withContext null
+        val values = r.getJSONObject("settings")
+        val defs = JSONObject(OrcaCore.optionDefs(JSONArray(values.keys().asSequence().toList()).toString()))
+        values.keys().asSequence().map { key ->
+            val d = defs.optJSONObject(key); val v = values.getString(key).trim()
+            val label = d?.optString("full_label")?.ifEmpty { d.optString("label") }?.ifEmpty { null } ?: key
+            val choice = d?.optJSONArray("enum_values").strings().indexOf(v)
+            label to when {
+                key in SECRET_KEYS && v.isNotBlank() -> "••••••"
+                choice >= 0 -> d?.optJSONArray("enum_labels").strings().getOrNull(choice)?.ifEmpty { null } ?: v
+                d?.optString("type").orEmpty().startsWith("bool") -> when (v) { "1" -> "On"; "0" -> "Off"; else -> v }
+                v.isBlank() -> "Empty"
+                else -> v + d?.optString("sidetext").orEmpty().let { if (it.isEmpty() || v.endsWith("%") || v.length > 24) "" else " $it" }
+            }
+        }.sortedBy { it.first.lowercase() }.toList()
+    }
+
+    /**
+     * Gives one of the user's presets another name. What names it follows: the presets that go with it (the engine sees to
+     * those), what is chosen now, and the projects kept on this phone. Returns what went wrong, or null.
+     */
+    suspend fun renamePreset(type: String, name: String, to: String): String? {
+        val n = to.trim()
+        if (n == name) return null
+        if (slicing || busy != null || !plateReady) return "Wait until the app is done with what it is doing."
+        busy = "Renaming $name"
+        try {
+            val r = withContext(engine) { JSONObject(OrcaCore.renamePreset(type, name, n)) }
+            if (!r.optBoolean("ok")) return r.optString("error", "The preset couldn't be renamed.")
+            when (type) {
+                "printer" -> { if (printerPreset == name) printerPreset = n; if (printerParent == name) printerParent = n }
+                "filament" -> {
+                    for (f in slots) if (f.preset == name) f.preset = n
+                    if (name in materialPresets.values) {
+                        for (k in materialPresets.keys.toList()) if (materialPresets[k] == name) materialPresets[k] = n
+                        prefs.edit().putString("material_presets", JSONObject(materialPresets as Map<*, *>).toString()).apply()
+                    }
+                }
+                else -> if (processPreset == name) processPreset = n
+            }
+            for (i in projects.indices) {
+                val p = projects[i]
+                if (p.id == projectId) continue   // it is written as it stands, by save()
+                withContext(Dispatchers.IO) {
+                    val state = store.state(p.id)?.let { ProjectStore.renamedPreset(it, type, name, n) } ?: return@withContext null
+                    val info = if (type == "printer") p.copy(printer = n) else p
+                    runCatching { store.write(info, state); info }.getOrNull()
+                }?.let { projects[i] = it }
+            }
+            save()
+            reloadPresets()
+            return null
+        } finally { busy = null }
+    }
+
+    /** Chooses one of the user's presets; false when it doesn't suit the printer in use. */
+    fun useOwnPreset(p: OwnPreset, keepEdits: Boolean = false): Boolean {
+        when (p.type) {
+            "printer" -> selectUserPrinter(p.name, p.vendor)
+            "filament" -> if (p.name in ownFilaments) selectFilament(p.name, keepEdits) else return false
+            else -> if (p.name in ownProcesses) selectProcess(p.name, keepEdits) else return false
+        }
+        return true
+    }
+
     /** A user's printer is loaded with the profiles of the vendor it is built on; one made from scratch with any. */
     fun selectUserPrinter(name: String, vendor: String) = selectPrinter(vendor.ifEmpty { printerVendor.ifEmpty { "Custom" } }, name)
 
@@ -917,12 +1008,25 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** One of the user's presets as a file the desktop takes with File, Import, Import configs. */
+    /**
+     * One of the user's presets as a file the desktop takes with File, Import, Import configs. A printer brought in from
+     * a computer can hold where it is reached and its password: those stay here.
+     */
     suspend fun exportPreset(type: String, name: String): File? {
         val dir = File(getApplication<Application>().cacheDir, "presets").apply { mkdirs() }
         val out = File(dir, name.replace(Regex("[^A-Za-z0-9._ @()+-]"), "_") + ".json")
         val r = withContext(engine) { JSONObject(OrcaCore.exportPreset(type, name, out.absolutePath)) }
         if (!r.optBoolean("ok")) { toast = r.optString("error", "Couldn't write the preset file"); return null }
+        val left = withContext(Dispatchers.IO) {
+            runCatching {
+                val preset = JSONObject(out.readText())
+                val held = CONNECTION_KEYS.filter { preset.has(it) }
+                if (held.isNotEmpty()) { held.forEach { preset.remove(it) }; out.writeText(preset.toString(4)) }
+                held.isNotEmpty()
+            }.getOrElse { out.delete(); null }
+        }
+        if (left == null) { toast = "Couldn't write the preset file"; return null }
+        if (left) toast = "Shared without the printer's address and password"
         return out
     }
 
@@ -3239,6 +3343,31 @@ class AppState(app: Application) : AndroidViewModel(app) {
         projects[i] = info
         return true
     }
+
+    /** Puts projects in [folder] (blank: in none). Where one is kept isn't a change to it: its date stays. */
+    fun moveProjects(ids: Collection<String>, folder: String) = viewModelScope.launch {
+        val to = folder.trim().take(60)
+        settleProject()
+        var failed = false
+        for (id in ids) {
+            val i = projects.indexOfFirst { it.id == id }
+            if (i < 0 || projects[i].folder == to) continue
+            val info = projects[i].copy(folder = to)
+            val ok = withContext(Dispatchers.IO) { runCatching { store.write(info, store.state(id)!!) }.isSuccess }
+            // it may have been written to or removed while the file was
+            val now = projects.indexOfFirst { it.id == id }
+            if (!ok) failed = true else if (now >= 0) projects[now] = projects[now].copy(folder = to)
+        }
+        if (failed) toast = "Not every project could be moved. Is the phone's storage full?"
+    }
+
+    /** The folders there are, by name. */
+    val projectFolders: List<String> get() = projects.mapNotNull { it.folder.takeIf { f -> f.isNotEmpty() } }.distinct().sortedBy { it.lowercase() }
+
+    /** How the list of projects is sorted: one of [ProjectSort]. */
+    var projectSort by mutableStateOf(runCatching { ProjectSort.valueOf(prefs.getString("project_sort", "") ?: "") }.getOrDefault(ProjectSort.Changed))
+        private set
+    fun sortProjects(by: ProjectSort) { projectSort = by; prefs.edit().putString("project_sort", by.name).apply() }
 
     /** A copy of a project under a name of its own. The two share their model files until one of them changes. */
     fun duplicateProject(id: String) = viewModelScope.launch {

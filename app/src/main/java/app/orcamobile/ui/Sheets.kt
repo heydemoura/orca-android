@@ -72,6 +72,7 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
                 Sheet.About -> AboutSheet(s)
                 Sheet.Sliced -> SlicedSheet(s)
                 Sheet.Plates -> PlatesSheet(s)
+                Sheet.Presets -> OwnPresetsSheet(s)
                 Sheet.Shape, Sheet.None -> {}
             }
             // what the app has to say while a sheet is open is said on the sheet: the screen's own place for it is behind it
@@ -355,13 +356,16 @@ fun PrinterSummary(s: AppState) {
     }
     if (s.printerOwn) {
         var confirmDelete by remember { mutableStateOf(false) }
+        var renaming by remember { mutableStateOf(false) }
         val ctx = LocalContext.current
         val scope = rememberCoroutineScope()
         Row(Modifier.padding(horizontal = 12.dp)) {
-            TextButton(onClick = { scope.launch { sharePreset(ctx, s, "printer", s.printerPreset) } }) { Icon(Icons.Outlined.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Share preset") }
-            TextButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Delete preset") }
+            TextButton(onClick = { scope.launch { sharePreset(ctx, s, "printer", s.printerPreset) } }) { Icon(Icons.Outlined.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Share") }
+            TextButton(onClick = { renaming = true }) { Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Rename") }
+            TextButton(onClick = { confirmDelete = true }) { Icon(Icons.Outlined.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Delete") }
         }
         if (confirmDelete) DeletePresetDialog(s, "printer", s.printerPreset) { confirmDelete = false }
+        if (renaming) RenamePresetDialog(s, "printer", s.printerPreset) { renaming = false }
     }
 }
 

@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.27.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.28.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -148,7 +148,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   at the foot of a settings page), into the preset of the user's they were made on or as a new one. They are
   Orca's own user-preset files (`<data>/user/default/…`: only what differs from the preset they are built on),
   written and read by Orca's own code, so they travel both ways. "Share" gives the JSON file that the desktop's
-  File → Import → Import configs takes. "Bring in presets" (the More menu, the preset lists, the printer list of
+  File → Import → Import configs takes. "Bring in presets" (More → Your presets, the preset lists, the printer list of
   the first run, or "Open with" from another app) reads what the desktop exports: single preset files, printer
   bundles (`.orca_printer`), filament bundles (`.orca_filament`) and the zips of printer, filament and process
   presets. Each preset goes in with the profiles of the brand it is built on, so one file can hold presets for
@@ -174,11 +174,21 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   edits, and the place of the prime tower. From then on the project is written as it changes (there is no Save),
   and the plate that was open is the one the app starts with. The list shows each project with a picture of its
   first plate drawn by the engine, how many models and plates it has, when it last changed, and the printer it
-  was made for when that is not the one in use. A project is opened, renamed, duplicated and deleted from there; "New project" is an empty plate with
+  was made for when that is not the one in use. A project is opened, renamed, duplicated and deleted from there, and moved to a folder
+  (a folder is there as long as a project is in it; it can be renamed, joined with another, or have its projects
+  taken out). The list is sorted by last change, name, age or printer, and can be searched by name, folder and
+  printer, through all folders at once. "New project" is an empty plate with
   the printer, filaments and settings left as they are; a plate that is no project yet is asked about before it
   makes way. A model file is kept once however many projects use it, and goes when nothing does. A project whose
   printer preset has been removed since opens with the printer in use. How the printer is reached, the user's
   presets and the calibration values belong to the phone, not to a project.
+* **Your presets in one list** (More → Your presets; `ui/OwnPresets.kt`): every printer, filament and process
+  preset saved here or brought in, whatever printer it is for, with a search that also finds what was made for a
+  printer. Each opens to what it is built on, the printers it names and every setting it holds, and can be chosen
+  (when it suits the printer in use), renamed, shared or deleted. One whose base is missing, which no list of Orca
+  can show, is there too and says so. Renaming, which the desktop doesn't have, is done on the preset files
+  (`renamePreset` in `native/jni/orcacore.cpp`): the presets built on it or made for it follow, and so do the
+  projects kept on the phone. A printer is shared without the address, user and password it may hold.
 * **A project as a 3MF file** ("Share" and "Save to phone" in the Projects sheet, for any plate with a model on
   it): the file is what "Save project" gives on the desktop, written by Orca's own 3MF code (`store_bbs_3mf`,
   called from `saveProject` in `native/jni/orcacore.cpp`): the models in their parts, with names, places, paint,
@@ -363,7 +373,7 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   are read as one they are named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
-* Projects: no folders, search or sorting; the app does not sync
+* Projects: folders don't go inside folders; the app does not sync
   or back up projects itself, so a project leaves the phone as a 3MF file. That file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
@@ -371,10 +381,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   what the desktop sets per plate (the order the filaments are used in, on the first layer and after it, and which
   nozzle prints which filament). Plates from a file are always added after the ones there. A model moved to a
   plate with no room left stands in its middle until that plate is shown, also in an export.
-* Presets: a list of all of the user's presets whatever the printer (a filament or process only shows with a
-  printer it suits, as on the desktop, so one made for another printer can't be looked at or deleted until that
-  printer is chosen), renaming, the bed model and texture that come in a printer bundle, and the desktop's
-  account sync.
+* Presets: the bed model and texture that come in a printer bundle, and the desktop's account sync. A preset can be
+  read setting by setting for any printer, but changed only with a printer it suits chosen.
 * Long jobs: a slice does not outlive the app being swiped away, and one that Android ends for memory is lost
   (said at the next start, not resumed).
 * Calibration: input shaping (frequency and damping), cornering (junction deviation and jerk), the
@@ -506,6 +514,12 @@ Cameras were checked on the VM (0.21.0): the real go2rtc 1.11 and MediaMTX, a st
 source, both kinds of Duet, every way of turning the picture, a camera that dies and comes back, and one that never
 plays. The VM can't decode H.264, which most such cameras send: that was seen to play with the same page in Chromium on
 a computer, not yet on a phone.
+The list of presets and renaming were checked on the VM (0.28.0) with presets for two brands, one printer made from
+scratch with its own filament and process, a filament built on another of the user's and one whose base is missing: every
+file was compared before and after, a saved project and the one open followed with their unsaved changes, and the G-code
+sliced afterwards names the renamed presets. Names that are taken, Orca's own or can't be a file are refused. Projects
+were sorted, searched and moved between folders with fourteen of them.
+
 The console, the values of macros and Spoolman were checked on the VM (0.20.0) with stand-ins for a Klipper printer and for
 both kinds of Duet, and Spoolman also with the real Moonraker and Spoolman 0.27.1, without a printer behind them. None of
 it has been tried on a real printer yet.

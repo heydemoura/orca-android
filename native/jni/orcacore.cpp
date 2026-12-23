@@ -1707,23 +1707,78 @@ std::vector<PresetFile> scan_presets(const std::string& path)
     return found;
 }
 
+// One of the user's presets as it is on disk.
+struct OwnFile {
+    PresetFile preset;
+    fs::path   path;
+    json       data;
+};
+
 // The user's presets of one type as they are on disk, whatever vendor is loaded.
-std::vector<PresetFile> own_preset_files(const std::string& type)
+std::vector<OwnFile> own_files(const std::string& type)
 {
-    std::vector<PresetFile> found;
+    std::vector<OwnFile> found;
     boost::system::error_code ec;
     for (const fs::path& dir : {user_dir() / type_dir(type), user_dir() / type_dir(type) / "base"}) {
         if (!fs::is_directory(dir, ec)) continue;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             if (it->path().extension() != ".json") continue;
             std::ifstream in(it->path().string(), std::ios::binary);
-            PresetFile p = read_preset_json(json::parse(in, nullptr, false), it->path().filename().string());
-            if (p.name.empty()) p.name = it->path().stem().string();
-            p.type = type;
-            found.push_back(std::move(p));
+            OwnFile f;
+            f.path   = it->path();
+            f.data   = json::parse(in, nullptr, false);
+            f.preset = read_preset_json(f.data, f.path.filename().string());
+            if (f.preset.name.empty()) f.preset.name = f.path.stem().string();
+            f.preset.type = type;
+            found.push_back(std::move(f));
         }
     }
     return found;
+}
+
+std::vector<PresetFile> own_preset_files(const std::string& type)
+{
+    std::vector<PresetFile> found;
+    for (OwnFile& f : own_files(type)) found.push_back(std::move(f.preset));
+    return found;
+}
+
+// Written beside the file and then put in its place, so a preset is never left half written.
+void write_own_file(const fs::path& path, const json& data)
+{
+    const fs::path tmp = path.string() + ".tmp";
+    {
+        std::ofstream o(tmp.string(), std::ios::binary | std::ios::trunc);
+        o << data.dump(4) << "\n";
+        o.close();
+        if (!o) { boost::system::error_code ec; fs::remove(tmp, ec); throw std::runtime_error("The preset couldn't be written. Is the phone's storage full?"); }
+    }
+    fs::rename(tmp, path);
+}
+
+fs::path info_file(fs::path preset) { return preset.replace_extension(".info"); }
+
+// Puts `to` in the place of `from` in a value of a preset file: a name, or a list of names.
+bool rename_in(json& data, const char* key, const std::string& from, const std::string& to)
+{
+    if (!data.is_object() || !data.contains(key)) return false;
+    json& v = data[key];
+    bool changed = false;
+    if (v.is_string() && v.get<std::string>() == from) { v = to; changed = true; }
+    if (v.is_array())
+        for (json& x : v)
+            if (x.is_string() && x.get<std::string>() == from) { x = to; changed = true; }
+    return changed;
+}
+
+// What a preset file says about itself, as opposed to the settings it holds.
+bool is_preset_label(const std::string& key)
+{
+    static const std::set<std::string> labels = {"name", "from", "type", "version", "inherits", "is_custom_defined", "instantiation", "setting_id", "base_id", "user_id",
+        "updated_time", "filament_id", "print_settings_id", "filament_settings_id", "printer_settings_id", "compatible_printers", "compatible_prints",
+        "compatible_printers_condition", "compatible_prints_condition", "print_extruder_id", "print_extruder_variant", "filament_extruder_variant",
+        "printer_extruder_id", "printer_extruder_variant"};
+    return labels.count(key) != 0;
 }
 
 // The vendor a preset of the user's hangs from: up through what it is built on, across the user's
@@ -2386,6 +2441,137 @@ FN(userPrinters)(JNIEnv* env, jobject)
     return out(env, a);
 }
 
+// All of the user's presets, whatever printer is chosen: [{type, name, parent, vendor, known, printers, settings, changed}].
+// `known` is false when what it is built on isn't there, so that it can't be used; `printers` are those it was made for,
+// when it names them; `settings` is how many it holds; `changed` when its file was last written (seconds).
+FN(ownPresets)(JNIEnv* env, jobject)
+{
+    json a = json::array();
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        for (const char* type : {"printer", "filament", "print"}) {
+            const std::vector<OwnFile> files = own_files(type);
+            std::vector<PresetFile> all;
+            for (const OwnFile& f : files) all.push_back(f.preset);
+            for (const OwnFile& f : files) {
+                const std::string vendor = vendor_of(f.preset, all);
+                json printers = json::array();
+                int settings = 0;
+                if (f.data.is_object()) {
+                    if (auto it = f.data.find("compatible_printers"); it != f.data.end() && it->is_array())
+                        for (const json& x : *it) if (x.is_string()) printers.push_back(x);
+                    for (auto it = f.data.begin(); it != f.data.end(); ++it) settings += !is_preset_label(it.key());
+                }
+                boost::system::error_code ec;
+                const std::time_t changed = fs::last_write_time(f.path, ec);
+                a.push_back({{"type", type}, {"name", f.preset.name}, {"parent", f.preset.inherits}, {"vendor", vendor == "?" ? "" : vendor}, {"known", vendor != "?"},
+                             {"printers", printers}, {"settings", settings}, {"changed", ec ? 0 : (long long)changed}});
+            }
+        }
+    } catch (const std::exception& e) { LOGE("ownPresets: %s", e.what()); }
+    return out(env, a);
+}
+
+// The settings one of the user's presets holds, as its file has them: {ok, settings:{key: value}}. A setting with a
+// value for each extruder or variant has them all in one text when they differ.
+FN(ownPreset)(JNIEnv* env, jobject, jstring jtype, jstring jname)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const std::string name = jstr(env, jname);
+        for (const OwnFile& f : own_files(jstr(env, jtype))) {
+            if (f.preset.name != name || !f.data.is_object()) continue;
+            json settings = json::object();
+            for (auto it = f.data.begin(); it != f.data.end(); ++it) {
+                if (is_preset_label(it.key())) continue;
+                std::vector<std::string> values;
+                if (it->is_string()) values.push_back(it->get<std::string>());
+                else if (it->is_array()) { for (const json& x : *it) values.push_back(x.is_string() ? x.get<std::string>() : x.dump()); }
+                else values.push_back(it->dump());
+                if (std::adjacent_find(values.begin(), values.end(), std::not_equal_to<>()) == values.end() && values.size() > 1) values.resize(1);
+                settings[it.key()] = boost::algorithm::join(values, ", ");
+            }
+            return out(env, json{{"ok", true}, {"settings", settings}});
+        }
+        return out(env, err("That preset is gone already."));
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
+// Why one of the user's presets can't be called `name`, or nothing when it can.
+std::string bad_preset_name(const std::string& name)
+{
+    if (name.empty()) return "Give the preset a name.";
+    if (name.size() > 120) return "That name is too long.";
+    if (name.find_first_of("<>[]:/\\|?*\"") != std::string::npos) return "A name can't have any of these in it: < > [ ] : / \\ | ? * \"";
+    return {};
+}
+
+// Gives one of the user's presets another name, whatever printer is chosen. The desktop has no such thing (there it is
+// saved under the new name and the old one deleted), so it is done on the files: the preset's own, and those of the
+// user's presets that name it, be it as what they are built on or as the printer, process or filament they go with.
+// The presets are read again afterwards; the app selects its printer anew. Returns {ok, name, also}: `also` is how many
+// other presets were brought along.
+FN(renamePreset)(JNIEnv* env, jobject, jstring jtype, jstring jname, jstring jto)
+{
+    try {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        const std::string type = jstr(env, jtype), name = jstr(env, jname);
+        std::string to = jstr(env, jto);
+        boost::algorithm::trim(to);
+        if (const std::string bad = bad_preset_name(to); !bad.empty()) return out(env, err(bad));
+        if (to == name) return out(env, json{{"ok", true}, {"name", to}, {"also", 0}});
+        if (vendor_index(type).count(to)) return out(env, err("\"" + to + "\" is one of Orca's own presets. Choose another name."));
+        std::vector<OwnFile> files = own_files(type);
+        OwnFile* mine = nullptr;
+        for (OwnFile& f : files) {
+            if (f.preset.name == to) return out(env, err("You have a preset with this name."));
+            if (f.preset.name == name) mine = &f;
+        }
+        if (!mine || !mine->data.is_object()) return out(env, err("That preset is gone already."));
+        const fs::path target = mine->path.parent_path() / (to + ".json");
+        if (fs::exists(target)) return out(env, err("You have a preset with this name."));
+
+        mine->data["name"] = to;
+        const char* id = type == "printer" ? "printer_settings_id" : type == "filament" ? "filament_settings_id" : "print_settings_id";
+        if (type == "filament") {
+            json& ids = mine->data[id];
+            if (ids.is_array() && !ids.empty()) ids[0] = to; else ids = json::array({to});
+        } else mine->data[id] = to;
+        // the new file is there before the old one goes: were the app closed in between, there would be two, not none
+        write_own_file(target, mine->data);
+        boost::system::error_code ec;
+        if (fs::exists(info_file(mine->path), ec)) fs::rename(info_file(mine->path), info_file(target), ec);
+        fs::remove(mine->path, ec);
+
+        int also = 0;
+        for (const char* other : {"printer", "filament", "print"})
+            for (OwnFile& f : own_files(other)) {
+                bool changed = type == other && f.preset.name != to && rename_in(f.data, "inherits", name, to);
+                if (type == "printer" && std::string(other) != "printer") changed |= rename_in(f.data, "compatible_printers", name, to);
+                if (type == "print") {
+                    if (std::string(other) == "filament") changed |= rename_in(f.data, "compatible_prints", name, to);
+                    if (std::string(other) == "printer") changed |= rename_in(f.data, "default_print_profile", name, to);
+                }
+                if (type == "filament" && std::string(other) == "printer") changed |= rename_in(f.data, "default_filament_profile", name, to);
+                if (!changed) continue;
+                write_own_file(f.path, f.data);
+                ++also;
+            }
+
+        // what is loaded still has the old name; one set of profiles is let go before the next is read, they are big
+        drop_browse();
+        const std::string vendor = g_vendor;
+        g_bundle.reset();
+        g_vendor.clear();
+        if (!vendor.empty()) ensure_vendor(vendor);
+        return out(env, json{{"ok", true}, {"name", to}, {"also", also}});
+    } catch (const std::exception& e) {
+        return out(env, err(e.what()));
+    }
+}
+
 // Saves a preset with the user's edits as one of their own: {type, base, name, overrides:{}}.
 // With `name` = `base` (a preset of the user's) the edits go into that preset; any other name makes
 // a new one built on what `base` is built on, or replaces the user's preset of that name.
@@ -2399,10 +2585,7 @@ FN(savePreset)(JNIEnv* env, jobject, jstring jreq)
         const std::string type = req.at("type"), base = req.at("base");
         std::string name = req.at("name");
         boost::algorithm::trim(name);
-        if (name.empty()) return out(env, err("Give the preset a name."));
-        if (name.size() > 120) return out(env, err("That name is too long."));
-        if (name.find_first_of("<>[]:/\\|?*\"") != std::string::npos)
-            return out(env, err("A name can't have any of these in it: < > [ ] : / \\ | ? * \""));
+        if (const std::string bad = bad_preset_name(name); !bad.empty()) return out(env, err(bad));
         PresetCollection& c = collection(type);
         if (const Preset* taken = c.find_preset(name, false, true); taken && !taken->can_overwrite())
             return out(env, err("\"" + name + "\" is one of Orca's own presets. Choose another name."));
@@ -2446,10 +2629,22 @@ FN(deletePreset)(JNIEnv* env, jobject, jstring jtype, jstring jname)
         std::lock_guard<std::mutex> lk(g_mutex);
         drop_browse();   // the user's presets are about to change: a brand loaded for the picker would be out of date
         if (!g_bundle) return out(env, err("Pick a printer first"));
-        const std::string name = jstr(env, jname);
-        PresetCollection& c = collection(jstr(env, jtype));
+        const std::string type = jstr(env, jtype), name = jstr(env, jname);
+        PresetCollection& c = collection(type);
         const Preset* p = c.find_preset(name, false, true);
-        if (!p || p->name != name) return out(env, err("That preset is gone already."));
+        if (!p || p->name != name) {
+            // made for a brand that isn't the one loaded, or built on something that is gone: its files are all there is
+            const std::vector<OwnFile> files = own_files(type);
+            const auto mine = std::find_if(files.begin(), files.end(), [&](const OwnFile& f) { return f.preset.name == name; });
+            if (mine == files.end()) return out(env, err("That preset is gone already."));
+            for (const OwnFile& f : files)
+                if (f.preset.name != name && f.preset.inherits == name)
+                    return out(env, err("\"" + f.preset.name + "\" is built on this preset. Delete that one first."));
+            boost::system::error_code ec;
+            fs::remove(info_file(mine->path), ec);
+            if (!fs::remove(mine->path, ec)) return out(env, err("The preset couldn't be deleted."));
+            return out(env, json{{"ok", true}, {"parent", mine->preset.inherits}, {"also", 0}});
+        }
         if (!is_own(*p)) return out(env, err("Orca's own presets can't be deleted."));
         const std::string parent = p->inherits();
         for (const Preset& q : c)
@@ -2478,12 +2673,13 @@ FN(exportPreset)(JNIEnv* env, jobject, jstring jtype, jstring jname, jstring jou
 {
     try {
         std::lock_guard<std::mutex> lk(g_mutex);
-        if (!g_bundle) return out(env, err("Pick a printer first"));
         const std::string name = jstr(env, jname);
-        const Preset* p = collection(jstr(env, jtype)).find_preset(name, false, true);
-        if (!p || p->name != name || !is_own(*p)) return out(env, err("Only presets of your own can be shared."));
-        fs::copy_file(p->file, jstr(env, jout), fs::copy_options::overwrite_existing);
-        return out(env, json{{"ok", true}});
+        for (const OwnFile& f : own_files(jstr(env, jtype))) {
+            if (f.preset.name != name) continue;
+            fs::copy_file(f.path, jstr(env, jout), fs::copy_options::overwrite_existing);
+            return out(env, json{{"ok", true}});
+        }
+        return out(env, err("Only presets of your own can be shared."));
     } catch (const std::exception& e) {
         return out(env, err(e.what()));
     }

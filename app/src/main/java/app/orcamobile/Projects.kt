@@ -12,6 +12,8 @@ import java.io.File
 data class ProjectInfo(
     val id: String, val name: String, val created: Long, val modified: Long,
     val models: Int, val printer: String, val filaments: Int, val files: Set<String>, val plates: Int = 1,
+    /** The folder it is kept in, by name; blank: none. A folder is there as long as a project is in it. */
+    val folder: String = "",
 ) {
     /** "2 models", "5 models on 2 plates": for the lists. */
     val modelsText: String get() = ProjectStore.modelsText(models, plates)
@@ -35,7 +37,7 @@ class ProjectStore(private val dir: File) {
 
     private fun info(o: JSONObject) = ProjectInfo(
         o.getString("id"), o.getString("name"), o.optLong("created"), o.optLong("modified"), o.optInt("models"), o.optString("printer"),
-        o.optInt("filaments", 1), o.optJSONArray("files").strings().toSet(), o.optInt("plates", 1).coerceAtLeast(1))
+        o.optInt("filaments", 1), o.optJSONArray("files").strings().toSet(), o.optInt("plates", 1).coerceAtLeast(1), o.optString("folder"))
 
     /** What a project holds, by [KEYS]; null when it is gone or can't be read. */
     fun state(id: String): Map<String, String>? = runCatching {
@@ -46,7 +48,7 @@ class ProjectStore(private val dir: File) {
     /** Written beside the file it replaces and then put in its place, so a project is never left half written. */
     fun write(p: ProjectInfo, state: Map<String, String>) {
         val o = JSONObject().put("v", 1).put("id", p.id).put("name", p.name).put("created", p.created).put("modified", p.modified)
-            .put("models", p.models).put("plates", p.plates).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
+            .put("models", p.models).put("plates", p.plates).put("folder", p.folder).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
             .put("state", JSONObject().apply { for (k in KEYS) state[k]?.let { put(k, it) } })
         val tmp = File(dir, "${p.id}.json.tmp")
         tmp.writeText(o.toString())
@@ -94,6 +96,23 @@ class ProjectStore(private val dir: File) {
         fun parkedPlates(plates: String?): List<String> {
             val list = runCatching { JSONObject(plates ?: return emptyList()).optJSONArray("list") }.getOrNull() ?: return emptyList()
             return (0 until list.length()).mapNotNull { i -> list.optJSONObject(i)?.optJSONArray("objects")?.toString() }
+        }
+
+        /** A saved state in which a preset of the user's bears its new name; null when it doesn't name that preset. */
+        fun renamedPreset(state: Map<String, String>, type: String, from: String, to: String): Map<String, String>? {
+            val out = HashMap(state)
+            when (type) {
+                "printer" -> if (state["printer"] == from) out["printer"] = to
+                "filament" -> {
+                    if (state["filament"] == from) out["filament"] = to
+                    val a = runCatching { JSONArray(state["slots"] ?: "[]") }.getOrNull()
+                    var found = false
+                    if (a != null) for (i in 0 until a.length()) a.optJSONObject(i)?.let { if (it.optString("preset") == from) { it.put("preset", to); found = true } }
+                    if (found) out["slots"] = a.toString()
+                }
+                else -> if (state["process"] == from) out["process"] = to
+            }
+            return out.takeIf { it != state }
         }
 
         /** How many plates a saved state has. */

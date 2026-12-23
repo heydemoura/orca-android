@@ -222,7 +222,6 @@ fun PlateScreen(s: AppState) {
 fun TopBar(s: AppState) {
     var menu by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
-    val presetPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { s.importPresets(it) }
     if (confirmClear) AlertDialog(
         onDismissRequest = { confirmClear = false },
         title = { Text("Clear the plate?") },
@@ -264,7 +263,7 @@ fun TopBar(s: AppState) {
                 DropdownMenuItem(text = { Text("Calibration") }, leadingIcon = { Icon(Icons.Outlined.Straighten, null) }, enabled = s.coreReady && s.printerPreset.isNotEmpty(),
                     onClick = { menu = false; s.openCalibration() })
                 DropdownMenuItem(text = { Text("Change printer") }, leadingIcon = { Icon(Icons.Outlined.Print, null) }, onClick = { menu = false; s.sheet = Sheet.Setup })
-                DropdownMenuItem(text = { Text("Bring in presets") }, leadingIcon = { Icon(Icons.Outlined.FileOpen, null) }, enabled = s.coreReady, onClick = { menu = false; presetPicker.launch(arrayOf("*/*")) })
+                DropdownMenuItem(text = { Text("Your presets") }, leadingIcon = { Icon(Icons.Outlined.Tune, null) }, enabled = s.coreReady, onClick = { menu = false; s.sheet = Sheet.Presets })
                 DropdownMenuItem(text = { Text("About Orca Mobile") }, leadingIcon = { Icon(Icons.Outlined.Info, null) }, onClick = { menu = false; s.sheet = Sheet.About })
             }
         }
