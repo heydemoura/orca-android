@@ -89,6 +89,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   turned about that spot or moved off it. Undo, and a button that puts everything back to how it stands on the plates. The pieces of a cut, and of
   a model taken apart, are in their place there from the start. None of it changes the plates or the print, no plate has to be
   sliced again for it, and it travels in the project's 3MF file the way the desktop keeps it, both ways (`Assembly.kt`, `AssemblyScreen.kt`).
+* **Moving a part of a model** (Model settings, the part, Size and place): drag it with a finger or set its place, turn and
+  size, tap another part to go on with that one, or take a part out. What is painted on a part goes with it, and the
+  others stay where they are. The model's files are written anew when it is done (`splitMesh` with `moves`).
 * **Measure** (More, or the ruler in the assembly view): tap a corner, an edge, the rim or wall of a hole, or a face for its
   length, diameter or area; tap a second one, on the same model or another, for the distance between them, along X, Y
   and Z too, and the angle. Two holes are measured from middle to middle and from rim to rim. It is Orca's own measuring
@@ -430,8 +433,9 @@ pre-heat commands for printers with several nozzles), and loading only the prese
 
 * The top piece of a cut at an angle stands another way than before, and layers are always level: it loses the layer
   heights that were drawn or set for a height range (said after the cut).
-* The assembly view shows and moves whole models: the parts of one model can be spread apart there, not put elsewhere.
+* The assembly view shows and moves whole models: the parts of one model can be spread apart there, but are moved on the plate.
   Text and drawings raised on a model can't be measured, nor can a model of more than 1.5 million triangles.
+* Moving a part: text, drawings and shapes on the model stay where they are, and it can't be undone after Done.
 * Text and drawings: text inside an SVG has to be turned into paths first. A gradient prints in the one colour in its middle, and a
   drawing in its colours lies flat: it can't follow a round surface. In a 3MF they travel as shapes, each colour as one of
   its own: the words can't be changed after opening it.
