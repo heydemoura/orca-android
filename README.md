@@ -327,6 +327,10 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   the print shows (the block, the tile, a height measured from the plate, or the number beside the best line)
   into the setting's value, and one tap puts it on that filament as an edit, to be saved as a preset like any
   other edit.
+  The pressure advance pattern also comes in a batch: one pattern for each pair of several speeds and accelerations,
+  all on one plate, starting from those the process prints with. Each has its flow and acceleration printed on it. The
+  values read off them become Orca's adaptive pressure advance table on the filament; patterns that can't be read may
+  stay empty. A batch the plate has no room for is refused with the number of patterns that fit.
   Three more tests are about the printer: cornering (jerk, or junction deviation on a Marlin 2 that uses it) and
   the two of input shaping, frequency and damping, for Klipper, RepRapFirmware and Marlin 2; other firmwares are
   told why not. Each prints one of Orca's towers as a spiral at the profile's top speed and acceleration, with the
@@ -407,9 +411,9 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   read setting by setting for any printer, but changed only with a printer it suits chosen.
 * Long jobs: a slice does not outlive the app being swiped away, and one that Android ends for memory is lost
   (said at the next start, not resumed).
-* Calibration: the pressure-advance pattern in batches of speeds and accelerations, and belt printers (said on the
-  page). The values a filament test's page opens with are the last ones sliced, also after a change of printer
-  ("Back to Orca's values" brings that printer's).
+* Calibration: belt printers (said on the page), and a batch of patterns spread over several plates. The
+  values a filament test's page opens with are the last ones sliced, also after a change of printer ("Back to Orca's
+  values" brings that printer's).
 * The printer's page: values for a Duet's macro, a console for OctoPrint (it gives its answers only to its own page),
   a second camera (the first one is shown), WebRTC through Janus, and PrusaLink with a user name and password (it takes
   the API key).
@@ -518,6 +522,10 @@ off each came to the value the G-code has there, and the next slice of the plate
 Klipper, `M593`, the junction deviation and the jerk elsewhere. Which side shows which axis was read off the letters on the
 towers. Older Marlin and Bambu Lab printers are told why the shaping tests aren't for them, and values kept from
 before a change of firmware are dropped rather than sent. Not tried on a printer.
+A pressure advance batch was checked pattern by pattern in the G-code on square plates (300, 256 with a blocked corner,
+and 220 mm) and a round one: where each stands, its speed, its acceleration, its flow and all its values. Values typed in for
+three of six patterns became a table, and the next slice of the plate changed its pressure advance along with the speed.
+A single result afterwards switches the table off. Too many patterns for the plate are refused with how many fit.
 Backups were checked on the VM by emptying the app and bringing one in: projects, model files, the font and the presets'
 settings were the same as before, compared outside the app. The same backup opened again offers nothing. Backups made
 awkward on purpose were opened too: cut short, from a newer version, not a backup, with a damaged model, a project or

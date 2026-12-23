@@ -3016,6 +3016,9 @@ struct Calibration {
     std::function<void(Model&, const DynamicPrintConfig&, const DynamicPrintConfig* one)> build;
     // The pattern test draws its lines itself; it keeps a reference to `params`.
     std::unique_ptr<CalibPressureAdvancePattern> pattern;
+    // a pattern for every speed at every acceleration: what each is printed with, in the order they stand on the plate
+    struct Batch { double speed, accel, flow; };
+    std::vector<Batch> batch;
     std::vector<std::string> notes;   // what the user should know about the test as it was made
 };
 
@@ -3111,10 +3114,52 @@ void check_fits(const DynamicPrintConfig& cfg, const Vec3d& size)
     throw Slic3r::RuntimeError(text);
 }
 
+// Room for `count` pieces of w × h on the plate, in rows read from the back left: `per_row` to a row where
+// that fits, so that a row is one acceleration, or else as many as do. The whole stands in the middle.
+std::vector<Vec2d> grid_on_plate(const DynamicPrintConfig& cfg, double w, double h, size_t count, size_t per_row)
+{
+    const BoundingBoxf bed = plate_of(cfg);
+    Polygon outline, keep_off;
+    if (const auto* o = cfg.option<ConfigOptionPoints>("printable_area")) for (const Vec2d& pt : o->values) outline.append(scaled<coord_t>(pt));
+    if (const auto* o = cfg.option<ConfigOptionPoints>("bed_exclude_area")) for (const Vec2d& pt : o->values) keep_off.append(scaled<coord_t>(pt));
+    // on the plate with all four corners, which is what a round one asks for, and clear of what the printer keeps for itself
+    auto free = [&](const Vec2d& at) {
+        for (int k = 0; k < 4; ++k) {
+            const Vec2d corner = at + Vec2d((k & 1 ? .5 : -.5) * w, (k & 2 ? .5 : -.5) * h);
+            if (outline.size() > 2 && !outline.contains(scaled<coord_t>(corner)) && (outline.point_projection(scaled<coord_t>(corner)) - scaled<coord_t>(corner)).cast<double>().norm() > scaled<double>(0.01)) return false;
+        }
+        if (keep_off.size() < 3) return true;
+        const auto off = unscaled(get_extents(keep_off));
+        return !(at.x() - w / 2 < off.max.x() && at.x() + w / 2 > off.min.x() && at.y() - h / 2 < off.max.y() && at.y() + h / 2 > off.min.y());
+    };
+    const size_t most_cols = size_t(std::max(0., std::floor((bed.size().x() + EPSILON) / w))), most_rows = size_t(std::max(0., std::floor((bed.size().y() + EPSILON) / h)));
+    size_t room = 0;
+    auto lay = [&](size_t cols, size_t n) {
+        std::vector<Vec2d> at;
+        const size_t rows = (n + cols - 1) / cols;
+        if (cols > most_cols || rows > most_rows) return at;
+        for (size_t i = 0; i < n; ++i) {
+            const Vec2d p(bed.center().x() + (double(i % cols) - (cols - 1) / 2.) * w, bed.center().y() + ((rows - 1) / 2. - double(i / cols)) * h);
+            if (!free(p)) return std::vector<Vec2d>();
+            at.push_back(p);
+        }
+        return at;
+    };
+    std::vector<size_t> tries{per_row};
+    for (size_t cols = most_cols; cols > 0; --cols) if (cols != per_row) tries.push_back(cols);
+    for (size_t cols : tries) if (auto at = lay(cols, count); !at.empty()) return at;
+    for (size_t cols = 1; cols <= most_cols; ++cols) for (size_t n = std::min(count, cols * most_rows); n > room; --n) if (!lay(cols, n).empty()) room = n;
+    char text[260];
+    snprintf(text, sizeof text, "These are %d patterns of %.0f × %.0f mm, and the plate has room for %d. Fewer speeds or accelerations, or fewer values in the range, make it fit.",
+             int(count), w, h, int(room));
+    throw Slic3r::RuntimeError(text);
+}
+
 // Reads a test out of `req["calib"]` and writes the settings it needs into the request's overrides.
 // {test: temp | flow | pa_tower | pa_line | pa_pattern | retraction | max_flow | vfa | shaper_freq |
 //  shaper_damp | cornering, slot (from 1), start, end, step, resize? (temp, vfa: sized for the nozzle),
 //  linear?, pass? 1|2, monotonic? (flow), numbers? (pa_line),
+//  speeds?, accels? [mm/s…], [mm/s²…] (pa_pattern: one for each pair),
 //  model? 0 ringing tower | 1 fast tower | 2 SCV-V2 (cornering), shaper?, freqX, freqY (shaper tests),
 //  freqEndX, freqEndY (shaper_freq, whose damping is `start`)}
 std::unique_ptr<Calibration> plan_calibration(json& req)
@@ -3358,6 +3403,17 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             double accel = cfg.get_abs_value_at("outer_wall_acceleration", ni);
             if (accel == 0.) accel = cfg.get_abs_value_at("inner_wall_acceleration", ni);
             if (accel == 0.) accel = cfg.get_abs_value_at("default_acceleration", ni);
+            // several speeds and accelerations: a pattern for each pair of them
+            auto list = [&](const char* key) {
+                std::vector<double> v;
+                if (c.contains(key) && c[key].is_array()) for (const auto& x : c[key]) if (x.is_number()) v.push_back(x.get<double>());
+                for (double x : v) if (!(x >= 1.)) throw range_error("speeds and accelerations of 1 or more.");
+                return v;
+            };
+            std::vector<double> speeds = list("speeds"), accels = list("accels");
+            if (speeds.size() * accels.size() > 100) throw range_error("fewer speeds and accelerations.");
+            // the highest one decides, as each pattern is drawn with its own (Plater::_calib_pa_pattern)
+            if (!accels.empty()) accel = *std::max_element(accels.begin(), accels.end());
             print("outer_wall_acceleration", new ConfigOptionFloat(accel));
             print("print_sequence", new ConfigOptionEnum<PrintSequence>(PrintSequence::ByLayer));
             if (has_junction_deviation(cfg)) print("default_junction_deviation", new ConfigOptionFloat(0.));
@@ -3375,8 +3431,9 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
             print(suggested.brim_pair.first.c_str(), new ConfigOptionEnum<BrimType>(suggested.brim_pair.second));
             print("enable_wrapping_detection", new ConfigOptionBool(false));
             // as fast as the walls go, 100 mm/s at least, and no faster than the filament melts
-            const double speed = CalibPressureAdvance::find_optimal_PA_speed(cfg, nozzle * 1.125, cfg.opt_float("layer_height"), (int)ni, (int)fi);
-            print("outer_wall_speed", new ConfigOptionFloat(speed));
+            if (speeds.empty()) speeds = {CalibPressureAdvance::find_optimal_PA_speed(cfg, nozzle * 1.125, cfg.opt_float("layer_height"), (int)ni, (int)fi)};
+            if (accels.empty()) accels = {accel};
+            print("outer_wall_speed", new ConfigOptionFloat(speeds.front()));
             calib->one_filament = true;
             calib->build = [=](Model& model, const DynamicPrintConfig& now, const DynamicPrintConfig* one) {
                 // The pattern is drawn by a writer of its own beside a small block that is sliced the
@@ -3390,13 +3447,32 @@ std::unique_ptr<Calibration> plan_calibration(json& req)
                 handle->config.set_key_value("extruder", new ConfigOptionInt(slot));
                 self->pattern = std::make_unique<CalibPressureAdvancePattern>(self->params, *one, bbl, *handle, Vec3d::Zero());
                 CalibPressureAdvancePattern& pattern = *self->pattern;
-                check_fits(now, Vec3d(pattern.print_size_x() + 4., pattern.print_size_y() + 4., pattern.max_layer_z()));
+                const Vec3d cell(pattern.print_size_x() + 4., pattern.print_size_y() + 4., pattern.max_layer_z());
+                const size_t count = speeds.size() * accels.size();
+                if (count == 1) check_fits(now, cell);
+                const std::vector<Vec2d> places = count == 1 ? std::vector<Vec2d>{middle} : grid_on_plate(now, cell.x(), cell.y(), count, speeds.size());
                 handle->clear_volumes();
                 handle->add_volume(make_cube(pattern.handle_xy_size(), pattern.handle_xy_size(), pattern.max_layer_z()));
                 const Vec3d off = pattern.handle_pos_offset();
-                place_calib(*handle, Vec2d(middle.x() + off.x(), middle.y() + off.y()));
+                for (size_t i = 1; i < count; ++i) model.add_object(*handle);
+                CustomGCode::Info all;
+                for (size_t i = 0; i < count; ++i) {
+                    ModelObject& mo = *model.objects[i];
+                    const double speed = speeds[i % speeds.size()], hard = accels[i / speeds.size()];
+                    if (count > 1) {
+                        mo.name = "pa_pattern_" + std::to_string(int(speed)) + "_" + std::to_string(int(hard));
+                        mo.config.set_key_value("outer_wall_speed", new ConfigOptionFloatsNullable(1, speed));
+                        mo.config.set_key_value("outer_wall_acceleration", new ConfigOptionFloatsNullable(1, hard));
+                    }
+                    place_calib(mo, Vec2d(places[i].x() + off.x(), places[i].y() + off.y()));
+                    CustomGCode::Info own = pattern.generate_custom_gcodes(*one, bbl, mo, Vec3d::Zero());
+                    self->batch.push_back({speed, hard, pattern.flow_val()});
+                    // layer by layer, one pattern after the other (Plater::_calib_pa_pattern_gen_gcode)
+                    if (i == 0) all = std::move(own);
+                    else for (size_t l = 0; l < all.gcodes.size() && l < own.gcodes.size(); ++l) all.gcodes[l].extra += own.gcodes[l].extra;
+                }
                 model.curr_plate_index = 0;
-                model.plates_custom_gcodes[0] = pattern.generate_custom_gcodes(*one, bbl, *handle, Vec3d::Zero());
+                model.plates_custom_gcodes[0] = std::move(all);
             };
         }
     } else if (test == "retraction") {
@@ -3900,6 +3976,10 @@ FN(slice)(JNIEnv* env, jobject, jstring jreq, jobject listener)
                       {"filamentMm", ps.total_used_filament}, {"warnings", w}, {"filaments", usage}, {"tower", tower},
                       {"toolChanges", ps.total_toolchanges}};
         if (calib) result["calibHeight"] = calib_height;
+        if (calib && calib->batch.size() > 1) {
+            result["patterns"] = json::array();
+            for (const auto& b : calib->batch) result["patterns"].push_back({{"speed", b.speed}, {"accel", b.accel}, {"flow", b.flow}});
+        }
         if (!package.empty()) result["package"] = package;
         progress(100, "Done");
     } catch (const CanceledException&) {
@@ -3949,6 +4029,19 @@ FN(calibInfo)(JNIEnv* env, jobject, jstring jreq)
         double retraction = real("retraction_length", ni);
         if (const auto* o = cfg.option<ConfigOptionFloatsNullable>("filament_retraction_length"); o && fi < o->values.size() && !o->is_nil(fi)) retraction = o->values[fi];
         const BoundingBoxf bed = plate_of(cfg);
+        bool adaptive = false;
+        if (const auto* o = cfg.option<ConfigOptionBools>("adaptive_pressure_advance"); o && !o->values.empty()) adaptive = o->get_at(fi);
+        // what a batch of pressure advance patterns starts from: the speeds and accelerations the process prints
+        // with, and the plastic a pattern's line takes per mm/s
+        const double nozzle  = real("nozzle_diameter", ni) > 0. ? real("nozzle_diameter", ni) : 0.4;
+        const double pa_flow = Flow(float(nozzle * 1.125), float(cfg.opt_float("layer_height")), float(nozzle)).mm3_per_mm() * (real("filament_flow_ratio", fi) > 0. ? real("filament_flow_ratio", fi) : 1.);
+        auto each = [&](std::initializer_list<const char*> keys) {
+            json v = json::array();
+            for (const char* key : keys) if (cfg.has(key)) v.push_back(cfg.get_abs_value_at(key, ni));
+            return v;
+        };
+        const json speeds = each({"outer_wall_speed", "inner_wall_speed", "sparse_infill_speed", "internal_solid_infill_speed"});
+        const json accels = each({"outer_wall_acceleration", "inner_wall_acceleration", "default_acceleration"});
         // how the printer moves: what the input shaping and cornering tests are about
         auto said = [&](const char* key) { return cfg.has(key) ? cfg.opt_serialize(key) : std::string(); };
         auto one  = [&](const char* key) { return cfg.has(key) ? cfg.opt_float(key) : 0.; };
@@ -3973,7 +4066,7 @@ FN(calibInfo)(JNIEnv* env, jobject, jstring jreq)
                              {"tempLow", whole("nozzle_temperature_range_low", fi)}, {"tempHigh", whole("nozzle_temperature_range_high", fi)},
                              {"flow", real("filament_flow_ratio", fi)}, {"maxFlow", real("filament_max_volumetric_speed", fi)},
                              {"pa", real("pressure_advance", fi)}, {"paOn", pa_on}, {"retraction", retraction},
-                             {"motion", motion}});
+                             {"adaptive", adaptive}, {"paFlow", pa_flow}, {"speeds", speeds}, {"accels", accels}, {"motion", motion}});
     } catch (const std::exception& e) {
         LOGE("calibInfo: %s", e.what());
         return out(env, err(e.what()));

@@ -114,8 +114,10 @@ private fun howToRead(t: CalibTest, v: CalibValues) = when (t) {
     CalibTest.Flow -> "Run a finger over the tops and pick the tile that is smooth and closed. Ridges mean too much plastic, gaps between the lines too little."
     CalibTest.Pa -> when (v.method) {
         "tower" -> "Look at the tower's corners. Find the height where they are sharpest, with no bulge and no thinning, and measure it up from the plate."
+        "pattern" -> if (!Calib.batched(v)) "Pick the corner that is sharpest, with lines that stay even through the bend, and read the value written beside it: every other corner has one."
+            else "The last two numbers in a pattern's strip say which one it is: the flow it was printed at, in mm³/s, then the acceleration. On each pattern, pick the corner that is sharpest and read the value written beside it: every other corner has one."
         "line" -> "Every line starts slowly, runs fast in the middle and ends slowly. Pick the one whose width stays the same through both changes and read its value in the box beside the lines: every other line has it written."
-        else -> "Pick the corner that is sharpest, with lines that stay even through the bend, and read the value written beside it: every other corner has one."
+        else -> ""
     }
     CalibTest.Retraction -> "Find the lowest point from which no strings run between the posts, and measure it up from the plate."
     CalibTest.MaxFlow -> "Find the height where the wall starts to fail: a dull or rough surface, thin or missing lines. Measure it up from the plate."
@@ -130,7 +132,7 @@ private fun howToRead(t: CalibTest, v: CalibValues) = when (t) {
 private fun inUse(t: CalibTest, f: CalibFacts): String? = when (t) {
     CalibTest.Temp -> "Prints at ${f.temp} °C now" + (if (f.tempLow in 1 until f.tempHigh) ". Its preset recommends ${f.tempLow} to ${f.tempHigh} °C." else ".")
     CalibTest.Flow -> "Flow ratio now: ${Calib.num(f.flow)}."
-    CalibTest.Pa -> if (f.paOn) "Pressure advance now: ${Calib.num(f.pa, 4)}." else "This filament sets no pressure advance now: the printer uses its own value."
+    CalibTest.Pa -> if (f.paOn && f.adaptive) "This filament follows a table of pressure advance values now." else if (f.paOn) "Pressure advance now: ${Calib.num(f.pa, 4)}." else "This filament sets no pressure advance now: the printer uses its own value."
     CalibTest.Retraction -> "Retraction now: ${Calib.num(f.retraction, 2)} mm."
     CalibTest.MaxFlow -> if (f.maxFlow > 0) "Max volumetric speed now: ${Calib.num(f.maxFlow, 1)} mm³/s." else null
     CalibTest.Vfa -> null
@@ -185,7 +187,7 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
     val methods = Calib.methods(test)
 
     val unsuited = Calib.unsuited(test, f)
-    val wrong = Calib.problem(test, v, f.motion.jd)
+    val wrong = Calib.problem(test, v, f)
     val tall = if (wrong == null) Calib.height(test, v, f) else 0.0
     val tooTall = tall > f.bedH + 0.01
     val canSlice = wrong == null && !tooTall && unsuited == null && s.coreReady
@@ -233,6 +235,16 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
                 if (test != CalibTest.Temp) NumberBox("Step", v.step, unit, decimals, fieldsKey, Modifier.weight(1f)) { set(v.copy(step = it)) }
             }
         }
+        if (test == CalibTest.Pa && v.method == "pattern") {
+            AppSwitchRow("Several speeds and accelerations", "One pattern for each pair of them, on one plate. The result is a table: the printer then uses the value that suits how fast it is printing.", v.batch) {
+                set(if (it && v.speeds.isEmpty()) Calib.batchDefaults(v, f) else v.copy(batch = it), fields = true)
+            }
+            if (v.batch) {
+                ListBox("Speeds, mm/s", v.speeds, fieldsKey) { set(v.copy(speeds = it)) }
+                Spacer(Modifier.height(8.dp))
+                ListBox("Accelerations, mm/s²", v.accels, fieldsKey) { set(v.copy(accels = it)) }
+            }
+        }
         val said = when {
             wrong != null -> wrong
             tooTall -> "This test would be ${Calib.num(tall, 0)} mm tall, and the printer prints up to ${Calib.num(f.bedH, 0)} mm. A shorter range makes a smaller test."
@@ -240,8 +252,10 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
         }
         Text(said ?: Calib.summary(test, v, f), Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall,
             color = if (said != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-        if (test != CalibTest.Flow && v.copy(model = 0) != Calib.defaults(test, f, v.method, v.bowden))
-            TextButton(onClick = { set(Calib.defaults(test, f, v.method, v.bowden).copy(resize = v.resize, numbers = v.numbers, model = v.model), fields = true) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Back to Orca's values") }
+        val orcas = Calib.defaults(test, f, v.method, v.bowden).let { if (Calib.batched(v)) Calib.batchDefaults(it, f) else it.copy(batch = v.batch, speeds = v.speeds, accels = v.accels) }
+            .copy(resize = v.resize, numbers = v.numbers, model = v.model)
+        if (test != CalibTest.Flow && v != orcas)
+            TextButton(onClick = { set(orcas, fields = true) }, contentPadding = PaddingValues(horizontal = 4.dp)) { Text("Back to Orca's values") }
 
         // sized for the nozzle or as drawn: only a question where the two differ
         if ((test == CalibTest.Temp || test == CalibTest.Vfa) && kotlin.math.abs(f.nozzle - 0.4) > 0.005)
@@ -251,15 +265,16 @@ private fun ColumnScope.CalibPage(s: AppState, test: CalibTest) {
         if (test == CalibTest.Pa && v.method == "line")
             AppSwitchRow("Write the values", "Every other line gets its value printed beside it.", v.numbers) { set(v.copy(numbers = it)) }
 
-        for (c in if (unsuited == null) Calib.cautions(test, v, f) else emptyList()) Hint(c)
+        for (c in if (unsuited == null && wrong == null) Calib.cautions(test, v, f) else emptyList()) Hint(c)
 
         SectionLabel("Reading the print")
         Text(howToRead(test, rec?.values ?: v), style = MaterialTheme.typography.bodyMedium)
         val kind = if (rec != null) Calib.reading(test, rec.values) else Calib.reading(test, v)
         if (kind.isNotEmpty()) {
             if (rec == null) Hint("Once the test is sliced here, this is where its result becomes a setting of the ${if (test.ofPrinter) "printer" else "filament"}.")
+            else if (rec.patterns.isNotEmpty()) BatchResult(s, test, rec, slot, name, f)
             else if (motion) MotionResult(s, test, rec, slot, f)
-            else ResultEntry(s, test, rec, kind, slot, name)
+            else ResultEntry(s, test, rec, kind, slot, name, f)
         }
         Spacer(Modifier.height(28.dp))
     }
@@ -366,7 +381,7 @@ private fun MotionResult(s: AppState, test: CalibTest, rec: Calib.Record, slot: 
 
 /** Where the finished print turns into a setting: the reading goes in, and one tap puts what it comes to on the filament. */
 @Composable
-private fun ResultEntry(s: AppState, test: CalibTest, rec: Calib.Record, kind: String, slot: Int, name: String) {
+private fun ResultEntry(s: AppState, test: CalibTest, rec: Calib.Record, kind: String, slot: Int, name: String, f: CalibFacts) {
     var reading by remember(rec) { mutableStateOf(Double.NaN) }
     val other = rec.preset.isNotEmpty() && rec.preset != s.slots[slot].preset
     Text("Worked out for the test as it was sliced last: ${Calib.range(test, rec.values)}" + (if (other) ", for ${AppState.shortName(rec.preset)}." else "."),
@@ -379,7 +394,7 @@ private fun ResultEntry(s: AppState, test: CalibTest, rec: Calib.Record, kind: S
         "height" -> NumberBox("Height from the plate", reading, "mm", 1, rec, Modifier.width(200.dp)) { reading = it }
         else -> NumberBox("Value read off the print", reading, "", 4, rec, Modifier.width(200.dp)) { reading = it }
     }
-    val result = Calib.result(test, rec, reading, name)
+    val result = Calib.result(test, rec, reading, name, f.adaptive)
     if (kind == "height" && !reading.isNaN() && result == null)
         Text("The test is ${Calib.num(rec.height, 1)} mm tall: the height has to lie within it.", Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     Spacer(Modifier.height(10.dp))
@@ -405,6 +420,47 @@ private fun NumberBox(label: String, value: Double, unit: String, decimals: Int,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
     )
+}
+
+/** Several numbers in one field, with commas between them. What isn't a number comes out as [Double.NaN]. */
+@Composable
+private fun ListBox(label: String, values: List<Double>, key: Any, onChange: (List<Double>) -> Unit) {
+    var text by remember(key) { mutableStateOf(values.joinToString(", ") { if (it.isNaN()) "" else Calib.num(it, 1) }) }
+    val focus = LocalFocusManager.current
+    fun parsed(t: String) = t.split(',', ';', ' ', '\n').filter { it.isNotBlank() }.map { it.toDoubleOrNull() ?: Double.NaN }
+    OutlinedTextField(
+        text, { text = it; onChange(parsed(it)) }, Modifier.fillMaxWidth(), singleLine = true, label = { Text(label) },
+        isError = parsed(text).any { it.isNaN() }, textStyle = MaterialTheme.typography.bodyMedium, shape = RoundedCornerShape(12.dp),
+        // a phone's number keys have no comma on some keyboards
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { focus.clearFocus() }),
+    )
+}
+
+/** [ResultEntry] for a batch of patterns: a value for each, as they stand on the plate, and what they come to together. */
+@Composable
+private fun BatchResult(s: AppState, test: CalibTest, rec: Calib.Record, slot: Int, name: String, f: CalibFacts) {
+    val other = rec.preset.isNotEmpty() && rec.preset != s.slots[slot].preset
+    Text("Worked out for the test as it was sliced last: ${Calib.range(test, rec.values)}" + (if (other) ", for ${AppState.shortName(rec.preset)}." else "."),
+        Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = if (other) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant)
+    for ((accel, row) in rec.patterns.withIndex().groupBy { it.value.accel }) {
+        SectionLabel("${Calib.num(accel, 0)} mm/s²")
+        for ((i, p) in row) Row(Modifier.padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("${Calib.num(p.flow, 2)} mm³/s", style = MaterialTheme.typography.bodyLarge)
+                Text("printed at ${Calib.num(p.speed, 0)} mm/s", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            NumberBox("Value", s.calibReadings[i] ?: Double.NaN, "", 4, rec, Modifier.width(150.dp)) { s.calibReadings[i] = it }
+        }
+    }
+    val readings = rec.patterns.indices.map { s.calibReadings[it] ?: Double.NaN }
+    Calib.batchRemark(rec, readings)?.let { Text(it, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary) }
+    val result = Calib.batchResult(rec, readings, name, f.adaptive)
+    Spacer(Modifier.height(10.dp))
+    FilledTonalButton(onClick = { result?.let { s.applyCalib(slot, it) } }, enabled = result != null) {
+        Text(if (result == null) "Use the result" else if (s.slots.size > 1) "Use ${result.words} for filament ${slot + 1}" else "Use ${result.words}")
+    }
+    Hint("A pattern that can't be read may stay empty. The result goes on the filament as an edit: Orca calls it adaptive pressure advance.")
 }
 
 /** One of a few, as chips that wrap on a narrow screen. */

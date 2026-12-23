@@ -582,6 +582,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
     var calibSlot by mutableStateOf(0)
     /** The values on each test's page while the app runs, by test (and material, where the range is the material's). */
     val calibForms = mutableStateMapOf<String, CalibValues>()
+    /** The values read off a batch of patterns so far, by the pattern's place: filled in one by one, with the page closed in between. */
+    val calibReadings = mutableStateMapOf<Int, Double>()
     /** Each test as it was last sliced, by [CalibTest.id]: what its result is worked out from. Persisted. */
     val calibRecords = mutableStateMapOf<String, Calib.Record>()
     /** The test the G-code in the preview is, or null when that is the plate's or a file's. */
@@ -3893,7 +3895,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
      */
     fun sliceCalibration(test: CalibTest, v: CalibValues, slot: Int, facts: CalibFacts) = viewModelScope.launch {
         if (!coreReady) { toast = coreStatus; return@launch }
-        if (slot !in slots.indices || Calib.problem(test, v, facts.motion.jd) != null) return@launch
+        if (slot !in slots.indices || Calib.problem(test, v, facts) != null) return@launch
         if (busyElsewhere()) return@launch
         infoJob?.join()
         // the progress is shown on the screen under the sheet
@@ -3994,7 +3996,8 @@ class AppState(app: Application) : AndroidViewModel(app) {
         }
         calib?.let { job ->
             val rec = Calib.Record(job.values, job.slot, slots.getOrNull(job.slot)?.preset.orEmpty(), job.facts.type, job.facts.flow,
-                res.optDouble("calibHeight", 0.0).takeIf { it > 0 } ?: Calib.height(job.test, job.values, job.facts), if (job.test == CalibTest.Pa) job.facts.layer else 0.0, printerPreset)
+                res.optDouble("calibHeight", 0.0).takeIf { it > 0 } ?: Calib.height(job.test, job.values, job.facts), if (job.test == CalibTest.Pa) job.facts.layer else 0.0, printerPreset, Calib.Pattern.list(res.optJSONArray("patterns")))
+            if (job.test == CalibTest.Pa) calibReadings.clear()
             calibRecords[job.test.id] = rec
             prefs.edit().putString("calib_${job.test.id}", rec.toJson().toString()).apply()
         }

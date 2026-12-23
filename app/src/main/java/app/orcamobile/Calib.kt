@@ -1,5 +1,6 @@
 package app.orcamobile
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.ceil
@@ -76,6 +77,8 @@ class Motion(j: JSONObject) {
     else null
 }
 
+private fun JSONArray?.doubles(): List<Double> = if (this == null) emptyList() else List(length()) { optDouble(it, 0.0) }
+
 /** What the engine says about the printer and the filament a test is for (see OrcaCore.calibInfo). */
 class CalibFacts(j: JSONObject) {
     val nozzle = j.optDouble("nozzle", 0.4).takeIf { it > 0 } ?: 0.4
@@ -93,6 +96,13 @@ class CalibFacts(j: JSONObject) {
     val maxFlow = j.optDouble("maxFlow", 0.0)
     val pa = j.optDouble("pa", 0.0)
     val paOn = j.optBoolean("paOn")
+    /** Pressure advance follows a table of flows and accelerations rather than one value. */
+    val adaptive = j.optBoolean("adaptive")
+    /** The plastic the pattern's lines take, in mm³ for every mm. */
+    val paFlow = j.optDouble("paFlow", 0.0)
+    /** What the process prints walls and infill at. */
+    val speeds = j.optJSONArray("speeds").doubles()
+    val accels = j.optJSONArray("accels").doubles()
     val retraction = j.optDouble("retraction", 0.0)
     val motion = Motion(j.optJSONObject("motion") ?: JSONObject())
 }
@@ -110,6 +120,8 @@ data class CalibValues(
     val numbers: Boolean = true,
     /** Pressure advance: the range is the one for a Bowden extruder. */
     val bowden: Boolean = false,
+    /** Pressure advance pattern: one for each of [speeds] at each of [accels]. */
+    val batch: Boolean = false, val speeds: List<Double> = emptyList(), val accels: List<Double> = emptyList(),
     /** Input shaping, cornering: 0 the ringing tower, 1 the fast tower, 2 the SCV tower (cornering). */
     val model: Int = 0,
     /** Input shaping: the kind of shaper, and the frequencies in Hz: a range of them, or the one each axis keeps while damping rises. */
@@ -118,16 +130,26 @@ data class CalibValues(
     fun toJson(): JSONObject = JSONObject().put("method", method).put("start", start).put("end", end).put("step", step)
         .put("resize", resize).put("monotonic", monotonic).put("numbers", numbers).put("bowden", bowden)
         .put("model", model).put("shaper", shaper).put("freqX", freqX).put("freqXEnd", freqXEnd).put("freqY", freqY).put("freqYEnd", freqYEnd)
+        .put("batch", batch).put("speeds", JSONArray(speeds.filter { it.isFinite() })).put("accels", JSONArray(accels.filter { it.isFinite() }))
 
     companion object {
         fun fromJson(j: JSONObject) = CalibValues(j.optString("method"), j.optDouble("start", 0.0), j.optDouble("end", 0.0), j.optDouble("step", 0.0),
             j.optBoolean("resize", true), j.optBoolean("monotonic"), j.optBoolean("numbers", true), j.optBoolean("bowden"),
+            j.optBoolean("batch"), j.optJSONArray("speeds").doubles(), j.optJSONArray("accels").doubles(),
             j.optInt("model"), j.optString("shaper"), j.optDouble("freqX", 0.0), j.optDouble("freqXEnd", 0.0), j.optDouble("freqY", 0.0), j.optDouble("freqYEnd", 0.0))
     }
 }
 
 object Calib {
     class Method(val id: String, val label: String, val about: String)
+
+    /** One pattern of a batch: the speed and acceleration it is drawn at, and the plastic that takes, in mm³/s. */
+    class Pattern(val speed: Double, val accel: Double, val flow: Double) {
+        fun toJson(): JSONObject = JSONObject().put("speed", speed).put("accel", accel).put("flow", flow)
+        companion object {
+            fun list(a: JSONArray?): List<Pattern> = if (a == null) emptyList() else List(a.length()) { a.getJSONObject(it).let { o -> Pattern(o.optDouble("speed"), o.optDouble("accel"), o.optDouble("flow")) } }
+        }
+    }
 
     /** A test as it was last sliced: what a result read off its print is worked out from. */
     class Record(
@@ -138,13 +160,16 @@ object Calib {
         val height: Double, val layer: Double,
         /** The printer's preset, for the tests that are about the printer. */
         val printer: String = "",
+        /** Pressure advance in a batch: its patterns, in the order they stand on the plate. */
+        val patterns: List<Pattern> = emptyList(),
     ) {
         fun toJson(): JSONObject = JSONObject().put("values", values.toJson()).put("slot", slot).put("preset", preset).put("material", material)
             .put("flow", flow).put("height", height).put("layer", layer).put("printer", printer)
+            .put("patterns", JSONArray(patterns.map { it.toJson() }))
 
         companion object {
             fun fromJson(j: JSONObject) = Record(CalibValues.fromJson(j.getJSONObject("values")), j.optInt("slot"), j.optString("preset"), j.optString("material"),
-                j.optDouble("flow", 1.0), j.optDouble("height", 0.0), j.optDouble("layer", 0.2), j.optString("printer"))
+                j.optDouble("flow", 1.0), j.optDouble("height", 0.0), j.optDouble("layer", 0.2), j.optString("printer"), Pattern.list(j.optJSONArray("patterns")))
         }
     }
 
@@ -225,6 +250,25 @@ object Calib {
         else -> true
     }
 
+    /**
+     * The speeds and accelerations a batch starts from: those the process prints with, as far as the filament melts, filled
+     * up to three speeds, which is what Orca's guide asks for at each acceleration, and the gentlest and the hardest acceleration.
+     */
+    fun batchDefaults(v: CalibValues, f: CalibFacts): CalibValues {
+        val melts = if (f.maxFlow > 0 && f.paFlow > 0) f.maxFlow / f.paFlow else Double.MAX_VALUE
+        val most = minOf(melts, f.motion.speed.takeIf { it > 0 } ?: Double.MAX_VALUE)
+        fun tidy(x: Double) = (if (x >= 50) floor(x / 5) * 5 else floor(x)).coerceAtLeast(1.0)
+        val used = f.speeds.filter { it > 0 }.map { tidy(minOf(it, most)) }.distinct().sorted()
+        val top = used.lastOrNull() ?: 100.0
+        val speeds = if (used.size > 3) listOf(used.first(), used[used.size / 2], top) else (used + listOf(0.6, 0.3).map { tidy(top * it) }.filter { it !in used }.take(3 - used.size.coerceAtLeast(1)) + (if (used.isEmpty()) listOf(top) else emptyList())).sorted()
+        val hard = f.accels.filter { it > 0 }.map { a -> if (f.motion.accel > 0) minOf(a, f.motion.accel) else a }.distinct().sorted()
+        val accels = when { hard.isEmpty() -> listOf(1000.0, 3000.0); hard.size == 1 -> listOf(floor(hard[0] / 2), hard[0]); else -> listOf(hard.first(), hard.last()) }
+        return v.copy(batch = true, speeds = speeds, accels = accels)
+    }
+
+    /** Whether the test is a batch: only the pattern comes in one. */
+    fun batched(v: CalibValues) = v.batch && v.method == "pattern"
+
     /** The same values for another way of running the test: a range only changes where the two ways don't share one. */
     fun withMethod(test: CalibTest, v: CalibValues, method: String): CalibValues {
         if (test != CalibTest.Pa || (v.method == "pattern") == (method == "pattern")) return v.copy(method = method)
@@ -234,7 +278,8 @@ object Calib {
     fun withExtruder(v: CalibValues, bowden: Boolean): CalibValues = paRange(v.method, bowden).let { (a, b, c) -> v.copy(start = a, end = b, step = c, bowden = bowden) }
 
     /** Why these values make no test, or null when they do. The engine checks the same. */
-    fun problem(test: CalibTest, v: CalibValues, jd: Boolean): String? {
+    fun problem(test: CalibTest, v: CalibValues, f: CalibFacts): String? {
+        val jd = f.motion.jd
         val used = when (test) {
             CalibTest.Flow -> emptyList()
             CalibTest.Temp, CalibTest.Cornering -> listOf(v.start, v.end)
@@ -255,6 +300,14 @@ object Calib {
                 v.start < 0 -> "The first value can't be below 0."
                 v.step < 0.001 -> "The step has to be 0.001 or more."
                 v.end < v.start + v.step -> "The last value has to be at least one step above the first."
+                !batched(v) -> null
+                v.speeds.isEmpty() || v.accels.isEmpty() -> "A batch needs at least one speed and one acceleration."
+                (v.speeds + v.accels).any { !it.isFinite() || it < 1 } -> "Speeds and accelerations are numbers of 1 or more, with commas between them."
+                v.speeds.distinct().size < v.speeds.size || v.accels.distinct().size < v.accels.size -> "A speed or an acceleration is in the list twice."
+                v.accels.min() <= v.speeds.max() -> "Accelerations have to be higher than the speeds. Are the two lists swapped?"
+                f.motion.speed > 0 && v.speeds.max() > f.motion.speed -> "The printer's profile goes up to ${num(f.motion.speed, 0)} mm/s."
+                f.motion.accel > 0 && v.accels.max() > f.motion.accel -> "The printer's profile goes up to ${num(f.motion.accel, 0)} mm/s²."
+                v.speeds.size * v.accels.size > 100 -> "That is more patterns than a plate takes."
                 else -> null
             }
             CalibTest.Retraction -> when {
@@ -309,6 +362,11 @@ object Calib {
 
     /** What to know before printing a test, beyond what it is: these ask more of a printer than a normal print. */
     fun cautions(test: CalibTest, v: CalibValues, f: CalibFacts): List<String> = buildList {
+        if (test == CalibTest.Pa && batched(v) && f.maxFlow > 0 && f.paFlow > 0) {
+            val melts = f.maxFlow / f.paFlow
+            v.speeds.filter { it > melts * 1.005 }.takeIf { it.isNotEmpty() }?.let { add("At ${it.joinToString(" and ") { x -> num(x, 0) }} mm/s the pattern takes more plastic than this filament melts (${num(f.maxFlow, 1)} mm³/s, which is ${num(floor(melts), 0)} mm/s here): it can't be read there.") }
+            if (v.speeds.size < 2) add("With one speed the result is a single value. Two or more, and best three, give a table the printer's pressure advance follows.")
+        }
         if (test != CalibTest.Cornering && !test.shaper) return@buildList
         val m = f.motion
         add("It prints as hard as the profile lets the printer go" + (if (m.speed > 0 && m.accel > 0) ": up to ${num(m.speed, 0)} mm/s and ${num(m.accel, 0)} mm/s²" else "") + ". Stay near it, and stop it if the printer loses its place.")
@@ -353,7 +411,9 @@ object Calib {
             CalibTest.Pa -> when (v.method) {
                 "tower" -> "${steps(v)} values, one for every millimetre. The tower is $tall mm tall."
                 "line" -> "${minOf(steps(v), floor((f.bedD - 10) / 3.5).toInt().coerceAtLeast(1))} lines, each with its own value."
-                else -> "${ceil((v.end - v.start) / v.step + 1 - 1e-6).toInt()} corners, each with its own value."
+                else -> "${ceil((v.end - v.start) / v.step + 1 - 1e-6).toInt()} corners, each with its own value.".let {
+                    if (!batched(v)) it else (v.speeds.size * v.accels.size).let { n -> if (n == 1) "One pattern of $it" else "$n patterns of $it" }
+                }
             }
             CalibTest.Retraction -> "${steps(v)} lengths, one for every millimetre. The posts are $tall mm tall."
             CalibTest.MaxFlow -> "${num(v.step)} mm³/s faster with every millimetre. The wall is $tall mm tall."
@@ -372,6 +432,7 @@ object Calib {
             CalibTest.Flow -> j.put("test", "flow").put("linear", v.method.startsWith("yolo")).put("pass", if (v.method == "yolo_fine" || v.method == "pass2") 2 else 1)
                 .put("monotonic", v.monotonic)
             CalibTest.Pa -> j.put("test", "pa_${v.method}").put("start", v.start).put("end", v.end).put("step", v.step).put("numbers", v.numbers)
+                .apply { if (batched(v)) put("speeds", JSONArray(v.speeds)).put("accels", JSONArray(v.accels)) }
             CalibTest.Retraction -> j.put("test", "retraction").put("start", v.start).put("end", v.end).put("step", v.step)
             CalibTest.MaxFlow -> j.put("test", "max_flow").put("start", v.start).put("end", v.end).put("step", v.step)
             CalibTest.Vfa -> j.put("test", "vfa").put("start", v.start).put("end", v.end).put("step", v.step).put("resize", v.resize)
@@ -390,7 +451,7 @@ object Calib {
         return when (test) {
             CalibTest.Temp -> "temperature_tower_$range"
             CalibTest.Flow -> "flow_rate_" + when (v.method) { "yolo" -> "quick"; "yolo_fine" -> "quick_fine"; else -> v.method }
-            CalibTest.Pa -> "pressure_advance_${v.method}_$range"
+            CalibTest.Pa -> "pressure_advance_${v.method}${if (batched(v)) "_batch" else ""}_$range"
             CalibTest.Retraction -> "retraction_$range"
             CalibTest.MaxFlow -> "max_flow_$range"
             CalibTest.Vfa -> "vfa_$range"
@@ -404,7 +465,8 @@ object Calib {
     fun range(test: CalibTest, v: CalibValues): String = when (test) {
         CalibTest.Temp -> "${num(v.start)} to ${num(v.end)} °C"
         CalibTest.Flow -> methods(test).firstOrNull { it.id == v.method }?.label.orEmpty()
-        CalibTest.Pa -> "${methods(test).firstOrNull { it.id == v.method }?.label.orEmpty()}, ${num(v.start, 4)} to ${num(v.end, 4)}"
+        CalibTest.Pa -> "${methods(test).firstOrNull { it.id == v.method }?.label.orEmpty()}, ${num(v.start, 4)} to ${num(v.end, 4)}" +
+            (if (batched(v)) " at ${v.speeds.joinToString(", ") { num(it, 0) }} mm/s and ${v.accels.joinToString(", ") { num(it, 0) }} mm/s²" else "")
         CalibTest.Retraction -> "${num(v.start)} to ${num(v.end)} mm"
         CalibTest.MaxFlow -> "${num(v.start)} to ${num(v.end)} mm³/s"
         CalibTest.Vfa -> "${num(v.start)} to ${num(v.end)} mm/s"
@@ -444,7 +506,7 @@ object Calib {
     }
 
     /** What [reading] comes to for the filament called [name], or null when it is no reading of this test. */
-    fun result(test: CalibTest, r: Record, reading: Double, name: String): Result? {
+    fun result(test: CalibTest, r: Record, reading: Double, name: String, adaptive: Boolean = false): Result? {
         val v = r.values
         if (reading.isNaN()) return null
         return when (test) {
@@ -467,7 +529,7 @@ object Calib {
                     v.start + band * v.step
                 }
                 if (pa < 0 || pa > 2) return null
-                Result(num(pa, 4), mapOf("enable_pressure_advance" to "1", "pressure_advance" to num(pa, 4)), "$name has a pressure advance of ${num(pa, 4)} now.")
+                Result(num(pa, 4), onePa(pa, adaptive), "$name has a pressure advance of ${num(pa, 4)} now.")
             }
             CalibTest.Retraction -> {
                 if (reading < 0 || reading > r.height + 0.5) return null
@@ -480,6 +542,42 @@ object Calib {
                 Result("${num(speed, 1)} mm³/s", mapOf("filament_max_volumetric_speed" to num(speed, 1)), "$name melts up to ${num(speed, 1)} mm³/s now.")
             }
             CalibTest.Vfa, CalibTest.Cornering, CalibTest.ShaperFreq, CalibTest.ShaperDamp -> null
+        }
+    }
+
+    /** One pressure advance for everything. A table that is in use would go before it, so it is switched off. */
+    private fun onePa(pa: Double, adaptive: Boolean) = mapOf("enable_pressure_advance" to "1", "pressure_advance" to num(pa, 4)) + (if (adaptive) mapOf("adaptive_pressure_advance" to "0") else emptyMap())
+
+    /**
+     * What the values read off a batch come to, in the order of [Record.patterns]; NaN stands for one that wasn't read.
+     * Orca's adaptive pressure advance takes a table of value, flow and acceleration, and works out what lies between: it
+     * needs two flows at every acceleration it is told of. Null when nothing was read.
+     */
+    fun batchResult(r: Record, readings: List<Double>, name: String, adaptive: Boolean): Result? {
+        val read = r.patterns.zip(readings).filter { (_, pa) -> !pa.isNaN() }
+        if (read.isEmpty() || read.any { (_, pa) -> pa < 0 || pa >= 2 }) return null
+        val middle = read.map { it.second }.average()
+        val table = read.groupBy { it.first.accel }.filterValues { it.size > 1 }.toSortedMap().values.flatMap { row -> row.sortedBy { it.first.flow } }
+        if (table.isEmpty()) return Result(num(middle, 4), onePa(middle, adaptive), "$name has a pressure advance of ${num(middle, 4)} now.")
+        val lines = table.joinToString("\\n") { (p, pa) -> "${num(pa, 4)},${num(p.flow, 2)},${num(p.accel, 0)}" }
+        return Result("these ${table.size} values", mapOf("enable_pressure_advance" to "1", "pressure_advance" to num(table.map { it.second }.average(), 4),
+            "adaptive_pressure_advance" to "1", "adaptive_pressure_advance_model" to "\"$lines\""),
+            "$name follows a table of ${table.size} pressure advance values now.")
+    }
+
+    /** What to know about the readings of a batch before they are used, or null. */
+    fun batchRemark(r: Record, readings: List<Double>): String? {
+        val read = r.patterns.zip(readings).filter { (_, pa) -> !pa.isNaN() }
+        if (read.any { (_, pa) -> pa < 0 || pa >= 2 }) return "Pressure advance lies between 0 and 2."
+        if (read.isEmpty()) return null
+        val rows = read.groupBy { it.first.accel }.values
+        val alone = rows.filter { it.size == 1 }
+        return when {
+            rows.all { it.size == 1 } -> if (read.size > 1) "A table needs two speeds read at the same acceleration. As it is, the result is the average of what was read." else null
+            alone.isNotEmpty() -> "Only one speed was read at ${alone.joinToString(" and ") { num(it[0].first.accel, 0) }} mm/s²: it stays out of the table, which needs two."
+            rows.any { row -> row.sortedBy { it.first.flow }.zipWithNext().any { (a, b) -> b.second > a.second + 1e-9 } } ->
+                "The value usually falls as the flow rises, and here it goes up somewhere. Look at those patterns again, or use it as it is."
+            else -> null
         }
     }
 
