@@ -1509,7 +1509,15 @@ class AppState(app: Application) : AndroidViewModel(app) {
             if (!mayLeavePlate()) { p.file.delete(); return }
             newProject()
         }
-        viewModelScope.launch { try { takeIn(p.file, p.name) } catch (e: Exception) { toast = "Couldn't open that file" } }
+        viewModelScope.launch {
+            try {
+                takeIn(p.file, p.name)
+                if (alone && modelsTotal > 0 && projectId == null) {
+                    val title = p.name.substringBeforeLast('.').trim().ifEmpty { "Project" }
+                    saveAsProject(generateSequence(1) { it + 1 }.map { if (it == 1) title else "$title $it" }.first { !projectNameTaken(it) })
+                }
+            } catch (e: Exception) { toast = "Couldn't open that file" }
+        }
     }
 
     /** Puts what is in the app's own copy [dst] of a file called [name] on the plate. */

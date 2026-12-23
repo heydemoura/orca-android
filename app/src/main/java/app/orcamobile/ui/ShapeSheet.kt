@@ -391,7 +391,7 @@ private fun PartSheet(s: AppState, o: PlacedObject, h: PartHold, modifier: Modif
     if (asking) AlertDialog(
         onDismissRequest = { asking = false },
         title = { Text("Take $name out?") },
-        text = { Text("The model is left without this part. That can't be undone.") },
+        text = { Text("The model is left without this part and the text on it. That can't be undone.") },
         confirmButton = { TextButton(onClick = { asking = false; s.removePart() }) { Text("Take it out") } },
         dismissButton = { TextButton(onClick = { asking = false }) { Text("Keep it") } },
     )

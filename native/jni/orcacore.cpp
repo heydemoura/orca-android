@@ -1140,6 +1140,7 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
 
     const int n = (int)filaments;
     const json& parts = list("parts");
+    const json& names = list("names");   // what the app calls them: its own files say nothing
     const json& paint = list("paint");
     const json& part_config = list("partConfig");
     EnforcerBlockerStateMap states;
@@ -1160,6 +1161,7 @@ ModelObject* add_plate_object(Model& model, const json& o, size_t filaments, Fil
             continue;
         }
         const int slot = part < parts.size() ? parts[part].get<int>() : 0;
+        if (part < names.size() && names[part].is_string() && !names[part].get<std::string>().empty()) v->name = names[part].get<std::string>();
         if (part < part_config.size()) set_own_settings(v->config, part_config[part], ssPart, filaments);
         ++part;
         if (slot >= 1) v->config.set_key_value("extruder", new ConfigOptionInt(std::min(slot, n)));

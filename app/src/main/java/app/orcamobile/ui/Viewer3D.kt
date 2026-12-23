@@ -309,7 +309,11 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 if (hold != null && o.id == hold.id) hold.parts.map { (i, p) ->
                     val w = Mat3.mulRaw(o.xf, p.by); val t = p.at.let { Mat3.apply(o.xf, it[0], it[1], it[2]) }
                     SceneObject(-(o.id * 4096 + 2048 + i) - 1, vertexData(p.mesh), placeMatrix(w, floatArrayOf(o.x - bed.originX + t[0], o.y - bed.originY + t[1], o.lift + t[2])), i == hold.part,
-                        palette = palette(o, colors, dark, null, null, p.mesh), stride = p.mesh.stride, normal = Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, mirrored = Mat3.det(w) < 0f)
+                        palette = palette(o, colors, dark, null, null, p.mesh), stride = p.mesh.stride, normal = Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, mirrored = Mat3.det(w) < 0f,
+                        box = if (i != hold.part) null else {
+                            val c = p.now.place(o.xf); val r = p.now.reach(o.xf); val e = p.now.ends(o.xf); val x = o.x - bed.originX + c[0]; val y = o.y - bed.originY + c[1]; val z = o.lift + c[2]
+                            floatArrayOf(x - r[0], y - r[1], z + e[0], x + r[0], y + r[1], z + e[1])
+                        })
                 } else listOf(SceneObject(
                     o.id, vertexData(o.mesh), modelMatrix(o, bed.originX, bed.originY).also { it[12] += dx; it[13] += dy }, o.id == sel, dx == 0f && dy == 0f && s.isOutside(o) && dropOver < 0,
                     palette = palette(o, colors, dark, focusPart.takeIf { o.id == sel }, focusPaint.takeIf { o.id == sel }),
