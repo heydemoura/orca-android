@@ -1,6 +1,7 @@
 package app.orcamobile.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -57,6 +59,7 @@ import app.orcamobile.SpoolOffer
 import app.orcamobile.SpoolPlan
 import app.orcamobile.net.CameraTurn
 import app.orcamobile.net.Can
+import app.orcamobile.net.Eye
 import app.orcamobile.net.FilamentBox
 import app.orcamobile.net.Film
 import app.orcamobile.net.Heat
@@ -88,7 +91,8 @@ fun PrinterScreen(s: AppState) {
     var answer by remember(moon) { mutableStateOf<Result<PrinterStatus>?>(null) }
     var file by remember(moon) { mutableStateOf<JobFile?>(null) }
     var box by remember(moon) { mutableStateOf<FilamentBox?>(null) }
-    var camera by remember(moon) { mutableStateOf(false) }
+    var eyes by remember(moon) { mutableStateOf(emptyList<Eye>()) }
+    var eyesAsked by remember(moon) { mutableIntStateOf(0) }
     var boxAsked by remember(moon) { mutableIntStateOf(0) }
     // goes up when a command was given, so the page asks again at once instead of at its next turn
     var kick by remember(moon) { mutableIntStateOf(0) }
@@ -151,8 +155,11 @@ fun PrinterScreen(s: AppState) {
     }
     // the camera doesn't need the printer to be ready: it is there to look at one that has stopped, too
     val answered = st != null
-    LaunchedEffect(moon, answered) {
-        if (answered) camera = withContext(Dispatchers.IO) { moon.hasCamera() }
+    LaunchedEffect(moon, answered, eyesAsked) {
+        if (answered) withContext(Dispatchers.IO) { runCatching { moon.cameras() } }.onSuccess { new ->
+            // those that are as they were stay the same ones: their picture goes on
+            if (new.map { it.id } != eyes.map { it.id }) eyes = new
+        }
     }
     fun command(word: String, run: () -> Unit) {
         pending = word
@@ -221,7 +228,7 @@ fun PrinterScreen(s: AppState) {
             if (st != null && Can.History in moon.can) ListRow("Print history", "How past prints ended", Icons.Outlined.History) { past = true }
         }
         val around: @Composable () -> Unit = {
-            if (camera) CameraCard(moon)
+            if (eyes.isNotEmpty()) CameraCard(eyes, moon.address) { eyesAsked++ }
             box?.let { SpoolsCard(s, it) { boxAsked++ } }
             shelf?.let { ShelfCard(s, it, busy = pending != null, alone = box == null, onChoose = { choosing = true }) { shelfAsked++ } }
         }
@@ -424,41 +431,72 @@ private fun HeatTile(label: String, heat: Heat, modifier: Modifier, onSet: (() -
 
 /** The camera, live where it can be (else a picture every second and a half), for as long as it is asked for and the page is on screen. */
 @Composable
-private fun CameraCard(moon: Printer) {
+private fun CameraCard(eyes: List<Eye>, printer: String, onAskAgain: () -> Unit) {
     var on by rememberSaveable { mutableStateOf(false) }
-    var frame by remember(moon) { mutableStateOf<ImageBitmap?>(null) }
-    var failed by remember(moon) { mutableStateOf(false) }
-    var live by remember(moon) { mutableStateOf(true) }
-    var lastWide by remember(moon) { mutableFloatStateOf(16f / 9) }
+    // the one looked at last on this printer, by its place among those of the same name
+    val kept = LocalContext.current.getSharedPreferences("cameras", Context.MODE_PRIVATE)
+    var chosen by remember(printer) { mutableStateOf(kept.getString(printer, null)) }
+    fun mark(i: Int) = eyes[i].name + "#" + eyes.take(i).count { it.name == eyes[i].name }
+    val at = eyes.indices.firstOrNull { mark(it) == chosen } ?: 0
+    Card {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Videocam, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(if (eyes.size > 1) "Cameras" else "Camera", style = MaterialTheme.typography.titleSmall)
+                if (eyes.size > 1 && !on) Text(eyes.indices.joinToString(" · ") { eyeName(eyes, it) }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            // how they are set up may have been changed since the page was opened
+            Switch(on, { on = it; if (it) onAskAgain() }, Modifier.semantics { contentDescription = "Show the camera" })
+        }
+        if (on) {
+            if (eyes.size > 1) FlowRow(Modifier.padding(top = 4.dp).selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (i in eyes.indices) FilterChip(i == at, { chosen = mark(i); kept.edit().putString(printer, mark(i)).apply() }, label = { Text(eyeName(eyes, i), maxLines = 1, overflow = TextOverflow.Ellipsis) })
+            }
+            key(eyes[at]) { Picture(eyes[at], if (eyes.size > 1) eyeName(eyes, at) else "The printer's camera") }
+        }
+    }
+}
+
+private fun eyeName(eyes: List<Eye>, i: Int): String = eyes[i].name.trim().ifEmpty { if (eyes.size == 1) "Camera" else "Camera ${i + 1}" }
+
+/** What [eye] sees, for as long as this is on screen. [called]: what it is for those who can't see it. */
+@Composable
+private fun Picture(eye: Eye, called: String) {
+    var frame by remember(eye) { mutableStateOf<ImageBitmap?>(null) }
+    var failed by remember(eye) { mutableStateOf(false) }
+    var live by remember(eye) { mutableStateOf(true) }
+    var lastWide by remember(eye) { mutableFloatStateOf(16f / 9) }
     // pictures that didn't come in a row: after a few, the one on screen is old and is shown as such
-    var missed by remember(moon) { mutableIntStateOf(0) }
+    var missed by remember(eye) { mutableIntStateOf(0) }
     val owner = LocalLifecycleOwner.current
     // video for a browser's engine: null until the printer was asked, and given up for plain pictures when it doesn't come
-    var film by remember(moon) { mutableStateOf<Film?>(null) }
-    var asked by remember(moon) { mutableStateOf(false) }
-    var news by remember(moon) { mutableStateOf<FilmNews?>(null) }
+    var film by remember(eye) { mutableStateOf<Film?>(null) }
+    var asked by remember(eye) { mutableStateOf(false) }
+    var news by remember(eye) { mutableStateOf<FilmNews?>(null) }
     var seen by remember { mutableStateOf(true) }
-    if (on) LaunchedEffect(owner) {
+    LaunchedEffect(owner) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { seen = true; try { awaitCancellation() } finally { seen = false } }
     }
-    if (on) LaunchedEffect(moon) {
-        film = withContext(Dispatchers.IO) { runCatching { moon.film() }.getOrNull() }; asked = true
+    LaunchedEffect(eye) {
+        film = withContext(Dispatchers.IO) { runCatching { eye.film() }.getOrNull() }; asked = true
     }
     val plain = asked && (film == null || news == FilmNews.Failed)
-    if (on && plain) LaunchedEffect(moon) {
+    if (plain) LaunchedEffect(eye) {
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (true) {
-                val picture = withContext(Dispatchers.IO) { moon.snapshot()?.let { decodeFrame(it, moon.turn) } }
+                val picture = withContext(Dispatchers.IO) { eye.snapshot()?.let { decodeFrame(it, eye.turn) } }
                 if (picture != null && live) {
                     frame = picture; failed = false; missed = 0
                     // moving pictures for as long as the camera sends them; one that only gives single ones is asked for those from then on
                     val job = coroutineContext[Job]
                     var last = 0L
                     val streamed = withContext(Dispatchers.IO) {
-                        moon.stream { bytes ->
+                        eye.stream { bytes ->
                             val now = System.currentTimeMillis()
                             // more than ten pictures a second only warm the phone
-                            if (now - last >= 100) decodeFrame(bytes, moon.turn)?.let { last = now; frame = it }
+                            if (now - last >= 100) decodeFrame(bytes, eye.turn)?.let { last = now; frame = it }
                             job?.isActive != false
                         }
                     }
@@ -470,33 +508,25 @@ private fun CameraCard(moon: Printer) {
             }
         }
     }
-    Card {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.Videocam, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
-            Spacer(Modifier.width(10.dp))
-            Text("Camera", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-            Switch(on, { on = it; if (!it) { frame = null; failed = false; missed = 0; film = null; asked = false; news = null } }, Modifier.semantics { contentDescription = "Show the camera" })
+    Column {
+        val picture = frame
+        val old = missed >= 3
+        val now = film
+        if (now != null && news != FilmNews.Failed) {
+            val wide = (news as? FilmNews.Playing)?.wide ?: lastWide
+            if (news is FilmNews.Playing) lastWide = wide
+            if (seen) FilmView(now, eye.turn, Modifier.padding(top = 10.dp).fillMaxWidth().aspectRatio(wide).clip(RoundedCornerShape(12.dp)).semantics { contentDescription = called }) { news = it }
+            if (news !is FilmNews.Playing) Text(if (news == null) "Waiting for the first picture" else "The camera stopped answering. Trying to reach it again.", Modifier.padding(top = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = if (news == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
+            return@Column
         }
-        if (on) {
-            val picture = frame
-            val old = missed >= 3
-            val now = film
-            if (now != null && news != FilmNews.Failed) {
-                val wide = (news as? FilmNews.Playing)?.wide ?: lastWide
-                if (news is FilmNews.Playing) lastWide = wide
-                if (seen) FilmView(now, moon.turn, Modifier.padding(top = 10.dp).fillMaxWidth().aspectRatio(wide).clip(RoundedCornerShape(12.dp)).semantics { contentDescription = "The printer's camera" }) { news = it }
-                if (news !is FilmNews.Playing) Text(if (news == null) "Waiting for the first picture" else "The camera stopped answering. Trying to reach it again.", Modifier.padding(top = 8.dp),
-                    style = MaterialTheme.typography.bodySmall, color = if (news == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error)
-                return@Card
-            }
-            if (picture != null) {
-                Image(picture, "The printer's camera", Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).alpha(if (old) 0.45f else 1f), contentScale = ContentScale.FillWidth)
-                if (old) Text("The camera stopped answering. This is the last picture it sent.", Modifier.padding(top = 8.dp),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-            else Text(if (failed) "No picture came from the camera." else "Waiting for the first picture", Modifier.padding(top = 8.dp),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (picture != null) {
+            Image(picture, called, Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(12.dp)).alpha(if (old) 0.45f else 1f), contentScale = ContentScale.FillWidth)
+            if (old) Text("The camera stopped answering. This is the last picture it sent.", Modifier.padding(top = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
+        else Text(if (failed) "No picture came from the camera." else "Waiting for the first picture", Modifier.padding(top = 8.dp),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

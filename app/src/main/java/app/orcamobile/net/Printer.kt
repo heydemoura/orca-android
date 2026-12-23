@@ -107,6 +107,10 @@ abstract class Printer(protected val cfg: HostConfig) {
 
     /** The macros that can be run by hand; null for a printer without any such thing. */
     open fun macros(): List<Macro>? = null
+    /** Whether [macros] leaves the values out, for [explained] to be asked about the one that is to be run. */
+    open val explains: Boolean = false
+    /** The same macro with the values it takes. */
+    open fun explained(macro: Macro): Macro = macro
     /** The prints it has made, the latest first; null when it keeps no list. */
     open fun history(): List<PastPrint>? = null
 
@@ -150,64 +154,8 @@ abstract class Printer(protected val cfg: HostConfig) {
     open fun useSpool(id: Int?) = no()
     private fun no(): Unit = throw PrintHostException("This printer can't be told that from here")
 
-    // ---------------- the camera ----------------
-    private var camera: String? = null
-    private var cameraSought = 0L
-    /** The camera's address for single pictures as the printer gives it, or null when it has none. */
-    protected open fun cameraSaid(): String? = null
-    /** The camera's video where it isn't made of single pictures; null when [snapshot] and [stream] are all there is. */
-    open fun film(): Film? = null
-    /** How the camera's picture has to be turned. Known once [film] or [snapshot] has asked for the camera. */
-    var turn = CameraTurn()
-        protected set
-    open fun hasCamera(): Boolean = runCatching { cameraSaid() != null }.getOrDefault(false)
-
-    /**
-     * A picture from the printer's camera, or null when it has none that answers. The printer knows the camera's
-     * address as its own web page uses it, which is seldom a whole address: the usual places are tried once
-     * and the one that answers is kept.
-     */
-    open fun snapshot(): ByteArray? {
-        camera?.let { return http.bytes(it) }
-        // looking for it asks several addresses that may each take their time not to answer: not at every picture
-        val now = System.currentTimeMillis()
-        if (cameraSought != 0L && now - cameraSought < 15_000) return null
-        cameraSought = now
-        val said = runCatching { cameraSaid() }.getOrNull() ?: return null
-        val tries = if (said.startsWith("http://") || said.startsWith("https://")) {
-            val own = own(said)
-            listOf(if (own == null) said else http.hostAddress + (if (own.port > 0) ":${own.port}" else "") + own.file) +
-                (if (own != null) listOf(http.hostAddress + "/webcam" + own.file) else emptyList())
-        } else {
-            val path = if (said.startsWith("/")) said else "/$said"
-            // the web page's own port, those of Creality's K1 pages, and the camera server itself
-            listOf(http.hostAddress + path, http.hostAddress + ":4408" + path, http.hostAddress + ":4409" + path, http.hostAddress + ":8080/?action=snapshot")
-        }
-        // a web page answering in the camera's place (a printer's own page does, for any address) is not a picture
-        for (url in tries) http.bytes(url)?.takeIf { isPicture(it) }?.let { camera = url; return it }
-        return null
-    }
-
-    /**
-     * The camera as moving pictures: every frame goes to [onFrame] until it answers false. The camera servers of
-     * such printers that give single pictures ("action=snapshot") give the same ones as an endless stream. Returns
-     * false when this one doesn't, for the caller to go on with single pictures. Call [snapshot] first: it finds the camera.
-     */
-    open fun stream(onFrame: (ByteArray) -> Boolean): Boolean {
-        val url = camera?.takeIf { it.contains("action=snapshot") }?.replace("action=snapshot", "action=stream") ?: return false
-        return http.stream(url, onFrame)
-    }
-
-    /** An address written for the printer itself ("http://127.0.0.1:8080/…"), which means the printer, seen from here. */
-    private fun own(address: String) = runCatching { java.net.URL(address) }.getOrNull()?.takeIf { it.host in setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]") }
-
-    /** A whole address for a camera's as its settings have it; one without a host is on the printer's web page, wherever that is found to answer. */
-    protected fun whole(said: String): String {
-        if (said.startsWith("http://") || said.startsWith("https://"))
-            return own(said)?.let { http.hostAddress + (if (it.port > 0) ":${it.port}" else "") + it.file } ?: said
-        val path = if (said.startsWith("/")) said else "/$said"
-        return listOf("", ":4408", ":4409").map { http.hostAddress + it + path }.let { all -> all.firstOrNull { http.exists(it) } ?: all[0] }
-    }
+    /** The cameras that look at it, the one to show first at the front. */
+    open fun cameras(): List<Eye> = emptyList()
 
     companion object {
         fun of(cfg: HostConfig): Printer = when (cfg.type) {

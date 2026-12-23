@@ -316,18 +316,12 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
         if (boxes == 0) null else FilamentBox(FilamentBox.CFS, boxes * 4, spools)
     }.getOrNull()
 
-    /** The first camera in use, as it is set up in Mainsail or Fluidd. */
-    private fun webcam(): JSONObject? {
-        val cams = result("/server/webcams/list").optJSONArray("webcams") ?: return null
-        return (0 until cams.length()).map { cams.getJSONObject(it) }.firstOrNull { it.optBoolean("enabled", true) && (it.text("snapshot_url").isNotBlank() || Film.of(it.text("service"), "/") != null) }
-            ?.also { turn = CameraTurn(it.optBoolean("flip_horizontal"), it.optBoolean("flip_vertical"), it.optInt("rotation")) }
-    }
-    override fun hasCamera(): Boolean = runCatching { webcam() != null }.getOrDefault(false)
-    override fun cameraSaid(): String? = webcam()?.text("snapshot_url")?.ifBlank { null }
-    override fun film(): Film? {
-        val cam = webcam() ?: return null
-        val url = cam.text("stream_url").trim()
-        return if (url.isEmpty() || Film.of(cam.text("service"), "/") == null) null else Film.of(cam.text("service"), whole(url))
+    /** Those in use, as they are set up in Mainsail or Fluidd. */
+    override fun cameras(): List<Eye> {
+        val cams = result("/server/webcams/list").optJSONArray("webcams") ?: return emptyList()
+        return (0 until cams.length()).mapNotNull { cams.optJSONObject(it) }.filter { it.optBoolean("enabled", true) }.map {
+            WebEye(http, it.text("name"), it.text("snapshot_url").ifBlank { null }, CameraTurn(it.optBoolean("flip_horizontal"), it.optBoolean("flip_vertical"), it.optInt("rotation")), it.text("service"), it.text("stream_url")) to it
+        }.filter { (_, o) -> o.text("snapshot_url").isNotBlank() || (o.text("stream_url").isNotBlank() && Film.of(o.text("service"), "/") != null) }.map { it.first }
     }
 
     companion object {

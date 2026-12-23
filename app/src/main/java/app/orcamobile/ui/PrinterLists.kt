@@ -64,6 +64,15 @@ private fun <T> AskedSheet(title: String, printer: Printer, ask: () -> List<T>, 
 internal fun MacrosSheet(printer: Printer, printing: Boolean, onClose: () -> Unit, onRun: (Macro, Map<String, String>) -> Unit) {
     var q by remember { mutableStateOf("") }
     var chosen by remember { mutableStateOf<Macro?>(null) }
+    // what the chosen one takes, where that is asked for one at a time
+    var asking by remember { mutableStateOf(false) }
+    var unread by remember { mutableStateOf(false) }
+    LaunchedEffect(chosen?.path) {
+        val m = chosen; unread = false
+        if (m == null || !printer.explains) return@LaunchedEffect
+        asking = true
+        try { withContext(Dispatchers.IO) { runCatching { printer.explained(m) } }.onSuccess { if (chosen?.path == it.path) chosen = it }.onFailure { unread = true } } finally { asking = false }
+    }
     AskedSheet("Macros", printer, { printer.macros().orEmpty() }, { if (it == 1) "1 macro" else "$it macros" }, "The printer's configuration has no macros to run by hand.", onClose) { all ->
         if (all.size > 8) SearchField(q, { q = it }, "Search macros")
         LazyColumn(Modifier.weight(1f)) {
@@ -79,7 +88,7 @@ internal fun MacrosSheet(printer: Printer, printing: Boolean, onClose: () -> Uni
         }
     }
     chosen?.let { m ->
-        val given = remember(m) { mutableStateMapOf<String, String>() }
+        val given = remember(m.path) { mutableStateMapOf<String, String>() }
         AlertDialog(
             onDismissRequest = { chosen = null },
             icon = { Icon(Icons.Filled.PlayArrow, null) },
@@ -89,6 +98,8 @@ internal fun MacrosSheet(printer: Printer, printing: Boolean, onClose: () -> Uni
                     if (m.about.isNotEmpty()) Text(m.about, fontWeight = FontWeight.SemiBold)
                     Text((if (printing) "A print is under way, and this may spoil it. " else "") + "The printer may heat up or move right away." +
                         (if (m.values.isEmpty()) "" else " What is left empty is up to the macro."), Modifier.padding(top = if (m.about.isEmpty()) 0.dp else 10.dp))
+                    if (asking) Text("Reading which values it takes", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (unread) Text("The macro couldn't be read. If it takes values, it runs without them.", Modifier.padding(top = 10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                     for (v in m.values) {
                         val text = given[v.name].orEmpty(); val bad = !MacroText.takes(text)
                         OutlinedTextField(text, { given[v.name] = it }, Modifier.fillMaxWidth().padding(top = 10.dp), label = { Text(v.name) }, singleLine = true, isError = bad,
@@ -102,7 +113,7 @@ internal fun MacrosSheet(printer: Printer, printing: Boolean, onClose: () -> Uni
                     }
                 }
             },
-            confirmButton = { Button(onClick = { chosen = null; onRun(m, m.values.associate { it.name to given[it.name].orEmpty() }) }, enabled = given.values.all { MacroText.takes(it) }) { Text("Run") } },
+            confirmButton = { Button(onClick = { chosen = null; onRun(m, m.values.associate { it.name to given[it.name].orEmpty() }) }, enabled = !asking && given.values.all { MacroText.takes(it) }) { Text("Run") } },
             dismissButton = { TextButton(onClick = { chosen = null }) { Text("Cancel") } },
         )
     }

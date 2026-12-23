@@ -21,7 +21,7 @@ class OctoPrint(cfg: HostConfig) : Printer(cfg) {
     private var flow: Float? = null
     private var settings: JSONObject? = null
 
-    /** The name the server was given and its camera. A key that may not read the settings leaves both unknown. */
+    /** The name the server was given and its cameras. A key that may not read the settings leaves both unknown. */
     private fun settings(): JSONObject = settings ?: (runCatching { JSONObject(http.get("/api/settings", quick = true)) }.getOrNull() ?: JSONObject()).also { settings = it }
 
     override fun status(): PrinterStatus {
@@ -112,14 +112,28 @@ class OctoPrint(cfg: HostConfig) : Printer(cfg) {
     override fun recover() { http.post("/api/connection", JSONObject().put("command", "connect")) }
     private fun gcode(line: String) { http.post("/api/printer/command", JSONObject().put("command", line)) }
 
-    override fun cameraSaid(): String? {
-        val w = settings().optJSONObject("webcam") ?: return null
-        if (!w.optBoolean("webcamEnabled", true)) return null
-        // OctoPrint mirrors first and then turns to the left, the other way round from here
-        val h = w.optBoolean("flipH"); val v = w.optBoolean("flipV")
-        turn = if (w.optBoolean("rotate90")) CameraTurn(v, h, 270) else CameraTurn(h, v)
-        // the stream's address is the one meant for browsers; the snapshot's is often one only the server itself can use
-        w.text("streamUrl").takeIf { it.contains("action=stream") }?.let { return it.replace("action=stream", "action=snapshot") }
-        return w.text("snapshotUrl").ifBlank { null }
+    /** Newer servers list their cameras, older ones know a single one. */
+    override fun cameras(): List<Eye> {
+        val w = settings().optJSONObject("webcam") ?: return emptyList()
+        if (!w.optBoolean("webcamEnabled", true)) return emptyList()
+        fun eye(name: String, mounted: JSONObject, stream: String, snapshot: String): Eye? {
+            // OctoPrint mirrors first and then turns to the left, the other way round from here
+            val h = mounted.optBoolean("flipH"); val v = mounted.optBoolean("flipV")
+            val turn = if (mounted.optBoolean("rotate90")) CameraTurn(v, h, 270) else CameraTurn(h, v)
+            // the stream's address is the one meant for browsers; the snapshot's is often one only the server itself can use
+            val single = if (stream.contains("action=stream")) stream.replace("action=stream", "action=snapshot") else snapshot.ifBlank { null }
+            // OctoPrint writes camera-streamer's address as "webrtc://…", and knows a HLS list by its ending
+            return when {
+                stream.startsWith("webrtc://") || stream.startsWith("webrtcs://") -> WebEye(http, name, single, turn, "webrtc-camerastreamer", stream.replaceFirst("webrtc", "http"))
+                stream.substringBefore('?').endsWith(".m3u8", true) -> WebEye(http, name, single, turn, "hlsstream", stream)
+                single != null -> WebEye(http, name, single, turn)
+                else -> null
+            }
+        }
+        val all = w.optJSONArray("webcams")
+        val first = w.text("defaultWebcam")
+        val listed = (0 until (all?.length() ?: 0)).mapNotNull { all?.optJSONObject(it) }.sortedBy { it.text("name") != first }
+            .mapNotNull { c -> c.optJSONObject("compat")?.let { eye(c.text("displayName").ifBlank { c.text("name") }, c, it.text("stream"), it.text("snapshot")) } }
+        return listed.ifEmpty { listOfNotNull(eye("", w, w.text("streamUrl"), w.text("snapshotUrl"))) }
     }
 }

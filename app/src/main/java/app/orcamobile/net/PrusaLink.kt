@@ -1,5 +1,6 @@
 package app.orcamobile.net
 
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -86,8 +87,17 @@ class PrusaLink(cfg: HostConfig) : Printer(cfg) {
     override fun start(file: String) { http.post("/api/v1/files/" + escaped(http, file)) }
     override fun delete(file: String) { http.delete("/api/v1/files/" + escaped(http, file)) }
 
-    // its own camera address, which wants the key
-    override fun hasCamera(): Boolean = snapshot() != null
-    override fun snapshot(): ByteArray? = http.bytes("/api/v1/cameras/snap")?.takeIf { isPicture(it) }
-    override fun stream(onFrame: (ByteArray) -> Boolean) = false
+    /** Those on a Raspberry Pi are listed; elsewhere there is one address, which may have a picture. */
+    override fun cameras(): List<Eye> {
+        val said = runCatching { http.get("/api/v1/cameras", quick = true).trim() }.getOrNull().orEmpty()
+        val a = runCatching { if (said.startsWith("[")) JSONArray(said) else JSONObject(said).optJSONArray("camera_list") }.getOrNull() ?: JSONArray()
+        val listed = (0 until a.length()).mapNotNull { a.optJSONObject(it) }.filter { it.optBoolean("connected", true) && it.text("camera_id").isNotEmpty() }
+            .map { Snap(it.optJSONObject("config")?.text("name").orEmpty(), "/api/v1/cameras/${http.enc(it.text("camera_id"))}/snap") }
+        return listed.ifEmpty { listOf(Snap("", "/api/v1/cameras/snap")).filter { it.snapshot() != null } }
+    }
+    /** A camera at one of the printer's own addresses, which want the same key or password as the rest. */
+    private inner class Snap(name: String, private val path: String) : Eye(name) {
+        override val id get() = "$name\n$path"
+        override fun snapshot(): ByteArray? = http.bytes(path)?.takeIf { isPicture(it) }
+    }
 }

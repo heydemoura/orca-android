@@ -89,3 +89,42 @@ data class KeptSpool(val id: Int, val name: String, val vendor: String, val mate
 
 /** Spoolman as the printer sees it: whether it answers the printer, and the spool its prints are counted against (null: none). */
 class SpoolShelf(val connected: Boolean, val active: Int?)
+
+/**
+ * Which values a RepRapFirmware macro takes. It says so nowhere: it is read from how the macro uses them ("param.S").
+ * They have single letters for names; P is the macro's file itself.
+ */
+internal object DuetMacro {
+    private val USE = Regex("(?<![\\w.])param\\.([A-Z])(?!\\w)")
+    private val QUOTED = Regex("\"[^\"\\n]*\"")
+    /** The macro goes on without it. One that is only asked after ("if !exists(param.S)") may as well be a must. */
+    private val SPARED = Regex("exists\\s*\\(\\s*param\\.([A-Z])\\s*\\)\\s*\\?")
+    /** "{exists(param.S) ? param.S : 200}", the usual way to give one a default. */
+    private val OTHERWISE = Regex("exists\\s*\\(\\s*param\\.([A-Z])\\s*\\)\\s*\\?\\s*param\\.\\1\\s*:\\s*(\"[^\"]*\"|[^\\s(){}\"]+)\\s*(?=[)}]|$)", RegexOption.MULTILINE)
+    private val NUMBER = Regex("-?\\d+(\\.\\d*)?|-?\\.\\d+")
+
+    /** In the order the macro first asks for them. */
+    fun values(gcode: String): List<MacroValue> {
+        val text = gcode.lines().joinToString("\n") { bare(it) }
+        val given = OTHERWISE.findAll(text).map { it.groupValues[1] to it.groupValues[2] }
+            .filter { (_, v) -> v.startsWith("\"") || NUMBER.matches(v) || v == "true" || v == "false" }.associate { (n, v) -> n to v.trim('"') }
+        val spared = SPARED.findAll(text).map { it.groupValues[1] }.toSet()
+        // what stands in quotes is text for people, not worked out
+        return USE.findAll(QUOTED.replace(text, "\"\"")).map { it.groupValues[1] }.distinct().filter { it !in setOf("P", "G", "M", "N") }
+            .map { MacroValue(it, given[it], reckoned = it !in given && it in spared) }.toList()
+    }
+
+    /** Without the comment at its end; a ";" in quotes begins none. */
+    private fun bare(line: String): String {
+        var quoted = false
+        for ((i, c) in line.withIndex()) if (c == '"') quoted = !quoted else if (c == ';' && !quoted) return line.substring(0, i)
+        return line
+    }
+
+    /** Numbers go as they are, yes and no as an expression, and all else in quotes. */
+    fun written(value: String): String = when {
+        NUMBER.matches(value) -> value
+        value.lowercase() in setOf("true", "false") -> "{${value.lowercase()}}"
+        else -> "\"${value.replace("\"", "\"\"").replace("'", "''")}\""
+    }
+}

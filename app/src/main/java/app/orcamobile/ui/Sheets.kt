@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -449,6 +450,15 @@ fun ConnectionSheet(s: AppState) {
     var url by remember { mutableStateOf(s.host.url) }
     var key by remember { mutableStateOf(s.host.apiKey) }
     var pw by remember { mutableStateOf(s.host.password) }
+    var user by remember { mutableStateOf(s.host.user) }
+    var byName by remember { mutableStateOf(s.host.user.isNotBlank()) }
+    // only what the chosen way of signing in uses is kept
+    fun typed() = when {
+        type == HostType.PrusaLink && byName -> HostConfig(type, url, "", pw, user.trim())
+        type == HostType.PrusaLink -> HostConfig(type, url, key)
+        else -> HostConfig(type, url, key, pw)
+    }
+    val signed = type != HostType.PrusaLink || !byName || user.isNotBlank()
     var testing by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     val scope = rememberCoroutineScope()
@@ -484,7 +494,19 @@ fun ConnectionSheet(s: AppState) {
         } else if (type == HostType.Duet) {
             OutlinedTextField(pw, { pw = it }, Modifier.fillMaxWidth(), label = { Text("Password (blank = reprap)") }, singleLine = true, visualTransformation = PasswordVisualTransformation())
         } else {
-            OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text(if (type == HostType.Moonraker) "API key (optional)" else "API key") }, singleLine = true)
+            if (type == HostType.PrusaLink) Row(Modifier.selectableGroup().padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(!byName, { byName = false; result = null }, label = { Text("API key") })
+                // the name every Prusa printer has, unless it was changed on a Raspberry Pi
+                FilterChip(byName, { byName = true; result = null; if (user.isBlank()) user = "maker" }, label = { Text("Name and password") })
+            }
+            if (type == HostType.PrusaLink && byName) {
+                OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("User name") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false))
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(pw, { pw = it }, Modifier.fillMaxWidth(), label = { Text("Password") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                Text("Both are on the printer's screen, under Settings, Network, PrusaLink.", Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else OutlinedTextField(key, { key = it }, Modifier.fillMaxWidth(), label = { Text(if (type == HostType.Moonraker) "API key (optional)" else "API key") }, singleLine = true)
         }
         Spacer(Modifier.height(16.dp))
         result?.let { (ok, msg) ->
@@ -492,15 +514,15 @@ fun ConnectionSheet(s: AppState) {
             Spacer(Modifier.height(8.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(enabled = url.isNotBlank() && !testing, onClick = {
+            OutlinedButton(enabled = url.isNotBlank() && signed && !testing, onClick = {
                 testing = true; result = null
                 scope.launch {
-                    val r = s.testHost(HostConfig(type, url, key, pw))
+                    val r = s.testHost(typed())
                     result = r.fold({ true to it }, { false to (it.message ?: "Failed") })
                     testing = false
                 }
             }) { if (testing) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Text("Test") }
-            Button(onClick = { s.saveHost(HostConfig(type, url, key, pw)); s.sheet = Sheet.None }, modifier = Modifier.weight(1f)) { Text("Save") }
+            Button(enabled = signed, onClick = { s.saveHost(typed()); s.sheet = Sheet.None }, modifier = Modifier.weight(1f)) { Text("Save") }
         }
     }
 }

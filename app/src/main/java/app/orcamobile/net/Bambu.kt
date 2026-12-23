@@ -212,9 +212,15 @@ class Bambu(cfg: HostConfig) : Printer(cfg) {
 
     // ---------------- the camera ----------------
     /** The smaller printers send single pictures over a connection of their own. The bigger ones send video of a kind Android can't play from them. */
-    override fun hasCamera(): Boolean = runCatching { (last.takeIf { it.has("gcode_state") } ?: ask()).optJSONObject("ipcam") }.getOrNull()?.let { !it.has("rtsp_url") && it.text("ipcam_dev") != "0" && snapshot() != null } ?: false
-    override fun snapshot(): ByteArray? { var got: ByteArray? = null; stream { got = it; false }; return got }
-    override fun stream(onFrame: (ByteArray) -> Boolean): Boolean {
+    override fun cameras(): List<Eye> {
+        val cam = (last.takeIf { it.has("gcode_state") } ?: ask()).optJSONObject("ipcam") ?: return emptyList()
+        return if (cam.has("rtsp_url") || cam.text("ipcam_dev") == "0") emptyList() else listOf(eye).filter { it.snapshot() != null }
+    }
+    private val eye = object : Eye("") {
+        override fun snapshot(): ByteArray? { var got: ByteArray? = null; stream { got = it; false }; return got }
+        override fun stream(onFrame: (ByteArray) -> Boolean) = watch(onFrame)
+    }
+    private fun watch(onFrame: (ByteArray) -> Boolean): Boolean {
         var frames = 0
         try {
             BambuKeys.open(host, 6000).use { s ->
