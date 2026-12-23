@@ -31,6 +31,7 @@ import app.orcamobile.Sheet
 import app.orcamobile.model.ART_SINK
 import app.orcamobile.model.MadeShape
 import app.orcamobile.model.ModelExtra
+import app.orcamobile.model.PartHold
 import app.orcamobile.model.PlacedObject
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -76,7 +77,7 @@ internal fun shapeWords(shape: MadeShape, xf: FloatArray): String {
  */
 @Composable
 fun ShapePanel(s: AppState, modifier: Modifier = Modifier) {
-    BackHandler { s.commitPlate(); s.sheet = Sheet.None }
+    BackHandler { s.closeShape() }
     Surface(modifier.widthIn(max = 640.dp).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerLow, shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp), tonalElevation = 3.dp) {
         // it stops short of half the screen, and is as tall on every tab: the model stays where it is
         val tall = (LocalConfiguration.current.screenHeightDp * 0.45f).dp
@@ -87,13 +88,14 @@ fun ShapePanel(s: AppState, modifier: Modifier = Modifier) {
 /** The same with the phone on its side, as the content of the panel there. */
 @Composable
 fun ShapePanelSide(s: AppState) {
-    BackHandler { s.commitPlate(); s.sheet = Sheet.None }
+    BackHandler { s.closeShape() }
     ShapeSheet(s, Modifier.fillMaxHeight().padding(top = 10.dp))
 }
 
 @Composable
 private fun ShapeSheet(s: AppState, modifier: Modifier) {
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: run { s.sheet = Sheet.None; return }
+    s.partHold?.let { h -> if (h.id == o.id) { PartSheet(s, o, h, modifier); return } }
     val index = s.shapeIndex
     val e = o.extras.getOrNull(index)
     val shape = e?.shape ?: run { s.sheet = Sheet.None; return }
@@ -116,7 +118,7 @@ private fun ShapeSheet(s: AppState, modifier: Modifier) {
             // what a modifier changes is set where the model's other settings are
             if (e.hasSettings) FilledTonalIconButton(onClick = { s.commitPlate(); s.openModelSettings(OwnTarget.Extra(index)) }) { Icon(Icons.Outlined.Tune, "What it prints with") }
             IconButton(onClick = { if (e.settings.isEmpty()) remove() else asking = true }) { Icon(Icons.Outlined.Delete, "Remove this shape") }
-            Button(onClick = { s.commitPlate(); s.sheet = Sheet.None }, contentPadding = PaddingValues(horizontal = 18.dp)) { Text("Done", fontWeight = FontWeight.SemiBold) }
+            Button(onClick = { s.closeShape() }, contentPadding = PaddingValues(horizontal = 18.dp)) { Text("Done", fontWeight = FontWeight.SemiBold) }
             Spacer(Modifier.width(8.dp))
         }
         Spacer(Modifier.height(8.dp))
@@ -129,9 +131,9 @@ private fun ShapeSheet(s: AppState, modifier: Modifier) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 4.dp, bottom = 24.dp)) {
             when (shown) {
                 ShapeTab.Form -> if (shape.onFace) ArtForm(s, o, index, e) else FormTab(s, o, index, shape, e.kind)
-                ShapeTab.Size -> if (shape.onFace) ArtSize(s, o, index, shape, e) else SizeTab(s, o, index, shape)
-                ShapeTab.Place -> if (shape.onFace) ArtPlace(s, o, index, shape) else PlaceTab(s, o, index, shape)
-                ShapeTab.Turn -> if (shape.onFace) ArtTurn(s, o, index, shape) else TurnTab(s, o, index, shape, e)
+                ShapeTab.Size -> if (shape.onFace) ArtSize(s, o, index, shape, e) else SizeTab(o, shape, "$index", { s.commitPlate() }) { s.setShape(o.id, index, it) }
+                ShapeTab.Place -> if (shape.onFace) ArtPlace(s, o, index, shape) else PlaceTab(s, o, shape, { s.commitPlate() }) { s.setShape(o.id, index, it) }
+                ShapeTab.Turn -> if (shape.onFace) ArtTurn(s, o, index, shape) else TurnTab(s, o, shape, "It turns about its own middle. When the model is turned or resized, ${if (e.isModifier) "its modifiers" else "its shapes"} go along.") { s.setShape(o.id, index, it); s.commitPlate() }
             }
         }
     }
@@ -281,20 +283,20 @@ private fun FormTab(s: AppState, o: PlacedObject, index: Int, shape: MadeShape, 
 }
 
 @Composable
-private fun SizeTab(s: AppState, o: PlacedObject, index: Int, shape: MadeShape) {
+private fun SizeTab(o: PlacedObject, shape: MadeShape, which: String, done: () -> Unit, set: (MadeShape) -> Unit) {
     val size = shape.size(o.xf)
     val model = o.size()
     // a slider reaches half again as far as the model does; a typed size can go beyond
     fun top(vararg sides: Float) = max(20f, ceil(sides.max() * 1.5f))
     // what a file brought keeps its proportions until it is told otherwise
-    var together by remember(o.id, index) { mutableStateOf(shape.form == "mesh") }
+    var together by remember(o.id, which) { mutableStateOf(shape.form == "mesh") }
     fun resize(axis: Int, mm: Float) {
         if (!mm.isFinite()) return
         val to = mm.coerceIn(0.1f, 2000f)
-        s.setShape(o.id, index, if (together && shape.form == "mesh" && size[axis] > 1e-4f) shape.scaled(o.xf, to / size[axis]) else shape.resized(o.xf, axis, to))
+        set(if (together && shape.form == "mesh" && size[axis] > 1e-4f) shape.scaled(o.xf, to / size[axis]) else shape.resized(o.xf, axis, to))
     }
     @Composable fun side(label: String, axis: Int, most: Float) =
-        LabeledSlider(label, size[axis], 0.5f..most, "mm", onDone = { s.commitPlate() }, step = 0.1f, format = ::len) { resize(axis, it) }
+        LabeledSlider(label, size[axis], 0.5f..most, "mm", onDone = done, step = 0.1f, format = ::len) { resize(axis, it) }
     Spacer(Modifier.height(6.dp))
     // A side is called by the axis of the plate it runs along (most nearly, once the shape or its model is turned).
     val own = shape.along(o.xf)
@@ -314,16 +316,16 @@ private fun SizeTab(s: AppState, o: PlacedObject, index: Int, shape: MadeShape) 
 }
 
 @Composable
-private fun PlaceTab(s: AppState, o: PlacedObject, index: Int, shape: MadeShape) {
+private fun PlaceTab(s: AppState, o: PlacedObject, shape: MadeShape, done: () -> Unit, set: (MadeShape) -> Unit) {
     val p = shape.place(o.xf); val reach = shape.reach(o.xf)
     val model = o.size()
     // the middle of the model as it stands on the plate, and how far the shape's underside is above the plate
     val cx = (o.rb[0] + o.rb[3]) / 2; val cy = (o.rb[1] + o.rb[4]) / 2
     val ends = shape.ends(o.xf)
     val low = p[2] - o.rb[2] + ends[0]
-    fun move(axis: Int, v: Float) { if (v.isFinite()) s.setShape(o.id, index, shape.placed(o.xf, axis, v.coerceIn(-5000f, 5000f))) }
+    fun move(axis: Int, v: Float) { if (v.isFinite()) set(shape.placed(o.xf, axis, v.coerceIn(-5000f, 5000f))) }
     @Composable fun way(label: String, value: Float, range: ClosedFloatingPointRange<Float>, onChange: (Float) -> Unit) =
-        LabeledSlider(label, value, range, "mm", onDone = { s.commitPlate() }, step = 0.1f, format = ::len, onChange = onChange)
+        LabeledSlider(label, value, range, "mm", onDone = done, step = 0.1f, format = ::len, onChange = onChange)
     SectionLabel("Drag it with a finger")
     Chips(listOf("over" to "Over the plate", "up" to "Up and down"), if (s.shapeLifts) "up" else "over") { s.shapeLifts = it == "up" }
     SectionLabel("From the middle of the model")
@@ -333,18 +335,64 @@ private fun PlaceTab(s: AppState, o: PlacedObject, index: Int, shape: MadeShape)
     SectionLabel("Its underside, above the plate")
     way("Z", low, ends[0] - ends[1]..model[2]) { move(2, it + o.rb[2] - ends[0]) }
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        AssistChip(onClick = { s.setShape(o.id, index, shape.placed(o.xf, 0, cx).placed(o.xf, 1, cy)); s.commitPlate() }, label = { Text("Centre") })
-        AssistChip(onClick = { move(2, o.rb[2] - ends[0]); s.commitPlate() }, label = { Text("On the plate") })
-        AssistChip(onClick = { move(2, o.rb[5] - ends[1]); s.commitPlate() }, label = { Text("Up to the top") })
+        AssistChip(onClick = { set(shape.placed(o.xf, 0, cx).placed(o.xf, 1, cy)); done() }, label = { Text("Centre") })
+        AssistChip(onClick = { move(2, o.rb[2] - ends[0]); done() }, label = { Text("On the plate") })
+        AssistChip(onClick = { move(2, o.rb[5] - ends[1]); done() }, label = { Text("Up to the top") })
     }
 }
 
 @Composable
-private fun TurnTab(s: AppState, o: PlacedObject, index: Int, shape: MadeShape, e: ModelExtra) {
+private fun TurnTab(s: AppState, o: PlacedObject, shape: MadeShape, hint: String, set: (MadeShape) -> Unit) {
     var axis by remember { mutableStateOf('z') }
-    TurnSteps(axis, { axis = it }) { deg -> s.setShape(o.id, index, shape.turned(o.xf, s.axisRotation(axis, deg))); s.commitPlate() }
-    if (!shape.isSquare(o.xf)) TextButton(onClick = { s.setShape(o.id, index, shape.squared(o.xf)); s.commitPlate() }) {
+    TurnSteps(axis, { axis = it }) { deg -> set(shape.turned(o.xf, s.axisRotation(axis, deg))) }
+    if (!shape.isSquare(o.xf)) TextButton(onClick = { set(shape.squared(o.xf)) }) {
         Icon(Icons.Outlined.Restore, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Square to the plate again")
     }
-    Hint("It turns about its own middle. When the model is turned or resized, ${if (e.isModifier) "its modifiers" else "its shapes"} go along.")
+    Hint(hint)
+}
+
+// ---------------------------------------------------------------- a part of a model
+
+/** The same for a part of the model, which only moves for good when it is let go: with Done, or by going back. */
+@Composable
+private fun PartSheet(s: AppState, o: PlacedObject, h: PartHold, modifier: Modifier) {
+    val p = h.parts[h.part] ?: return
+    val shown = if (s.shapeTab == ShapeTab.Form) ShapeTab.Place else s.shapeTab
+    var asking by remember { mutableStateOf(false) }
+    val name = o.parts.getOrNull(h.part)?.name ?: "Part"
+    val size = p.now.size(o.xf).let { l -> p.now.along(o.xf).map { l[it] } }
+    Column(modifier.fillMaxWidth()) {
+        Row(Modifier.padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(size.joinToString(" × ") { len(it) } + " mm", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            IconButton(onClick = { s.setPart(null) }, enabled = p.moved) { Icon(Icons.Outlined.Restore, "Back to where it was") }
+            if (o.parts.size > 1) IconButton(onClick = { asking = true }) { Icon(Icons.Outlined.Delete, "Take this part out") }
+            Button(onClick = { s.closeShape() }, contentPadding = PaddingValues(horizontal = 18.dp)) { Text("Done", fontWeight = FontWeight.SemiBold) }
+            Spacer(Modifier.width(8.dp))
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            for (t in listOf(ShapeTab.Place, ShapeTab.Turn, ShapeTab.Size)) ToolCell(t.label, on = t == shown, tab = true, onClick = { s.shapeTab = t }) { tint ->
+                Icon(tabIcon(t), null, Modifier.size(22.dp), tint = tint)
+            }
+        }
+        HorizontalDivider(Modifier.padding(top = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(top = 4.dp, bottom = 24.dp)) {
+            when (shown) {
+                ShapeTab.Size -> SizeTab(o, p.now, "part ${h.part}", {}) { s.setPart(it) }
+                ShapeTab.Turn -> TurnTab(s, o, p.now, "It turns about its own middle.") { s.setPart(it) }
+                else -> PlaceTab(s, o, p.now, {}) { s.setPart(it) }
+            }
+            Hint("Tap another part to move that one. Text and shapes on the model stay where they are. The model is put down on the plate again when you are done.")
+        }
+    }
+    if (asking) AlertDialog(
+        onDismissRequest = { asking = false },
+        title = { Text("Take $name out?") },
+        text = { Text("The model is left without this part. That can't be undone.") },
+        confirmButton = { TextButton(onClick = { asking = false; s.removePart() }) { Text("Take it out") } },
+        dismissButton = { TextButton(onClick = { asking = false }) { Text("Keep it") } },
+    )
 }

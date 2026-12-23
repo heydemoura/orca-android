@@ -5501,7 +5501,9 @@ FN(cutMesh)(JNIEnv* env, jobject, jstring jreq)
 // The pieces are written as STL files in the frame of the model as load_merged leaves it (no transform
 // baked in), so the app keeps the model's turn and size and works out from c where each piece stands.
 // What is painted goes into a paint file for each piece, or with `together` one for all of them as parts of a model.
-// Request: {path | paths[], object?, by:"parts"|"shells", together?, out:"<path prefix>", most?: pieces allowed}
+// With `moves` nothing comes apart: the model is written with its parts (by "parts", together) where they were moved to, each
+// {part, m[9], from[3], to[3]}: turned and sized by m about `from`, which comes to lie at `to`. The parts in `leave` are left out.
+// Request: {path | paths[], object?, by:"parts"|"shells", together?, out:"<path prefix>", most?: pieces allowed, moves?, leave?}
 // Answer: {pieces:[{path, from (which part of the model it came out of), c:[x,y,z], triangles, paint?}], paint?}
 FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
 {
@@ -5514,6 +5516,8 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
         const bool shells = req.value("by", std::string("shells")) == "shells";
         const std::string prefix = req.at("out").get<std::string>();
         const size_t most = req.value("most", size_t(200));
+        const bool moving = req.contains("moves");
+        const std::vector<int> leave = req.value("leave", std::vector<int>());
 
         struct Piece { indexed_triangle_set its; int from; };
         std::vector<Piece> found;
@@ -5527,7 +5531,8 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
             const Transform3d t = v->get_matrix();
             mesh.transform(t, t.linear().determinant() < 0);
             std::vector<indexed_triangle_set> its;
-            if (shells) its = its_split(mesh.its);
+            if (std::find(leave.begin(), leave.end(), part) != leave.end()) {}
+            else if (shells) its = its_split(mesh.its);
             else its.push_back(mesh.its);
             whole.push_back(mesh.its);
             painted.push_back(v);
@@ -5541,7 +5546,8 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
             }
             ++part;
         }
-        if (found.size() < 2) return out(env, json{{"ok", false}, {"kind", "whole"}, {"error", "This model is a single piece"}});
+        if (found.empty()) return out(env, err("Nothing would be left of this model"));
+        if (found.size() < 2 && !moving) return out(env, json{{"ok", false}, {"kind", "whole"}, {"error", "This model is a single piece"}});
         if (found.size() > most)
             return out(env, json{{"ok", false}, {"kind", "many"}, {"count", found.size()}, {"error", "This model comes apart into " + std::to_string(found.size()) + " pieces, too many to handle one by one"}});
 
@@ -5566,6 +5572,18 @@ FN(splitMesh)(JNIEnv* env, jobject, jstring jreq)
                            : try_paint_pieces(whole, painted, place, {made[i]}, {from[i]}, {box[i]}, Matrix3d::Identity(), paint))) continue;
             written.push_back(paint);
             (together ? answer : pieces[i])["paint"] = paint;
+        }
+        // the paint goes by the number of a triangle: it stays on a part that is moved after it was looked up
+        if (moving) for (const json& move : req["moves"]) for (size_t i = 0; i < found.size(); ++i) {
+            if (found[i].from != move.at("part").get<int>()) continue;
+            Matrix3d m; Vec3d a, b;
+            for (int k = 0; k < 9; ++k) m(k / 3, k % 3) = move.at("m").at(k).get<double>();
+            for (int k = 0; k < 3; ++k) { a(k) = move.at("from").at(k).get<double>(); b(k) = move.at("to").at(k).get<double>(); }
+            if (!m.allFinite() || !a.allFinite() || !b.allFinite() || m.determinant() < 1e-9) throw Slic3r::RuntimeError("A part can't be moved like that");
+            for (Vec3f& v : found[i].its.vertices) v = (m * (v.cast<double>() - a) + b).cast<float>();
+            if (!its_write_stl_binary(made[i].c_str(), ("p" + std::to_string(i + 1)).c_str(), found[i].its)) throw Slic3r::RuntimeError("Couldn't write " + made[i]);
+            const auto c = bounding_box(found[i].its).center();
+            pieces[i]["c"] = {c.x(), c.y(), c.z()};
         }
         answer["pieces"] = pieces;
         return out(env, answer);

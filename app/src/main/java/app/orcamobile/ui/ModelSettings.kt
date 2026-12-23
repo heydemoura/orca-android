@@ -243,6 +243,7 @@ private fun ColumnScope.TargetPage(s: AppState, o: PlacedObject, t: OwnTarget, d
         extra?.shape?.let { shape ->
             TargetRow(Icons.Outlined.OpenWith, null, "Size and place", shapeWords(shape, o.xf)) { s.openShape((t as OwnTarget.Extra).index) }
         }
+        if (t is OwnTarget.Part && o.parts.size > 1) TargetRow(Icons.Outlined.OpenWith, null, "Size and place", "Move, turn or resize it within the model") { s.openPart(t.index) }
         Text(when (t) {
             is OwnTarget.Part -> "This part prints with these settings. The rest comes from the model, then from the process."
             is OwnTarget.Extra -> if (extra?.isModifier == false) "It prints with these settings. The rest comes from the model, then from the process." else "Where this shape overlaps the model, the model prints with these settings."

@@ -60,6 +60,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
     val bed = s.bed
     val objs = s.objects.toList()
     val sel = s.selectedId
+    val hold = s.partHold.takeIf { s.sheet == Sheet.Shape && !preview }
     val tp = s.toolpaths
     val colors = s.slots.map { it.color }
     val tower = s.tower
@@ -167,7 +168,7 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                         if (s.artToPlace != null) placeArt(s, renderer, x, y)
                         else if (s.layFlatMode) layFlat(s, renderer, x, y)
                         // with a shape in hand, a tap on another one of the model takes that instead; any other changes nothing
-                        else if (s.sheet == Sheet.Shape) otherShape(s, renderer, x, y)?.let { s.commitPlate(); s.openShape(it, s.shapeTab) }
+                        else if (s.sheet == Sheet.Shape) otherShape(s, renderer, x, y)?.let { if (s.partHold != null) s.openPart(it) else { s.commitPlate(); s.openShape(it, s.shapeTab) } }
                         else {
                             val hit = pickScene(s, renderer, x, y)
                             if (s.sheet == Sheet.Object) s.commitPlate()
@@ -302,16 +303,21 @@ fun Viewer3D(s: AppState, preview: Boolean, maxLayer: Int = Int.MAX_VALUE, scrub
                 return@AndroidView
             }
             // the models of a plate that stands [dx], [dy] from the one on screen
-            fun scene(objs: List<PlacedObject>, dx: Float = 0f, dy: Float = 0f): List<SceneObject> = objs.map { o ->
+            fun scene(objs: List<PlacedObject>, dx: Float = 0f, dy: Float = 0f): List<SceneObject> = objs.flatMap { o ->
                 val inv = Mat3.inverse(o.xf)
-                SceneObject(
+                // with a part in hand each is drawn by itself, where it has been moved to
+                if (hold != null && o.id == hold.id) hold.parts.map { (i, p) ->
+                    val w = Mat3.mulRaw(o.xf, p.by); val t = p.at.let { Mat3.apply(o.xf, it[0], it[1], it[2]) }
+                    SceneObject(-(o.id * 4096 + 2048 + i) - 1, vertexData(p.mesh), placeMatrix(w, floatArrayOf(o.x - bed.originX + t[0], o.y - bed.originY + t[1], o.lift + t[2])), i == hold.part,
+                        palette = palette(o, colors, dark, null, null, p.mesh), stride = p.mesh.stride, normal = Mat3.inverse(w)?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY, mirrored = Mat3.det(w) < 0f)
+                } else listOf(SceneObject(
                     o.id, vertexData(o.mesh), modelMatrix(o, bed.originX, bed.originY).also { it[12] += dx; it[13] += dy }, o.id == sel, dx == 0f && dy == 0f && s.isOutside(o) && dropOver < 0,
                     palette = palette(o, colors, dark, focusPart.takeIf { o.id == sel }, focusPaint.takeIf { o.id == sel }),
                     stride = o.mesh.stride,
                     normal = inv?.let { Mat3.transpose(it) } ?: Mat3.IDENTITY,
                     mirrored = o.mirrored,
                     box = worldBox(o, bed),
-                )
+                ))
             } + objs.flatMap { o ->
                 artObjects(o, o.xf, floatArrayOf(o.x - bed.originX + dx, o.y - bed.originY + dy, o.lift), colors, dark, if (o.id == sel && s.sheet == Sheet.Shape) s.shapeIndex else -1)
             }
@@ -566,9 +572,12 @@ private fun plateRay(s: AppState, renderer: SceneRenderer, o: PlacedObject, sx: 
 /** The made shape in hand while a finger moves it: how it was, where on it the finger landed, and for text, on which face of the model that is. */
 private class ShapeGrip(val id: Long, val index: Int, val shape: MadeShape, val at: FloatArray, val face: Pair<FloatArray, FloatArray>?)
 
+/** The shape in hand, which may be a part of the model. */
+private fun heldShape(s: AppState, o: PlacedObject, index: Int): MadeShape? = s.partHold?.let { h -> h.parts[h.part]?.now } ?: o.extras.getOrNull(index)?.shape
+
 private fun gripShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float): ShapeGrip? {
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: return null
-    val shape = o.extras.getOrNull(s.shapeIndex)?.shape ?: return null
+    val shape = heldShape(s, o, s.shapeIndex) ?: return null
     val (a, d) = plateRay(s, renderer, o, x, y) ?: return null
     val t = shape.looks.hit(o.xf, a, d) ?: return null
     return ShapeGrip(o.id, s.shapeIndex, shape, FloatArray(3) { a[it] + d[it] * t }, if (shape.onFace) faceUnder(s, renderer, o, x, y) else null)
@@ -578,6 +587,7 @@ private fun gripShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float):
 private fun otherShape(s: AppState, renderer: SceneRenderer, x: Float, y: Float): Int? {
     val o = s.objects.firstOrNull { it.id == s.selectedId } ?: return null
     val (a, d) = plateRay(s, renderer, o, x, y) ?: return null
+    s.partHold?.let { h -> return h.parts.mapNotNull { (i, p) -> p.now.hit(o.xf, a, d)?.let { i to it } }.minByOrNull { it.second }?.first?.takeIf { it != h.part } }
     return o.extras.indices.filter { it != s.shapeIndex && o.extras[it].on }.mapNotNull { k -> o.extras[k].shape.looks.hit(o.xf, a, d)?.let { k to it } }.minByOrNull { it.second }?.first
 }
 
@@ -599,8 +609,8 @@ private fun faceUnder(s: AppState, renderer: SceneRenderer, o: PlacedObject, x: 
  */
 private fun dragShape(s: AppState, renderer: SceneRenderer, g: ShapeGrip, x: Float, y: Float) {
     val o = s.objects.firstOrNull { it.id == g.id } ?: return
-    val e = o.extras.getOrNull(g.index) ?: return
     if (g.shape.onFace) {
+        val e = o.extras.getOrNull(g.index) ?: return
         val (at, n) = faceUnder(s, renderer, o, x, y) ?: return
         val f = g.face
         s.setShape(o.id, g.index, if (f != null && f.second[0] * n[0] + f.second[1] * n[1] + f.second[2] * n[2] > 0.9999f) {
@@ -626,7 +636,7 @@ private fun dragShape(s: AppState, renderer: SceneRenderer, g: ShapeGrip, x: Flo
     val by = FloatArray(3) { a[it] + d[it] * t - g.at[it] }
     val p = g.shape.place(o.xf); val reach = g.shape.reach(o.xf); val ends = g.shape.ends(o.xf)
     fun tenth(v: Float) = (v * 10f).roundToInt() / 10f
-    s.setShape(o.id, g.index, if (s.shapeLifts) {
+    val to = if (s.shapeLifts) {
         // its underside goes by tenths of a millimetre above the plate, from well under it to the top of the model
         val low = tenth(p[2] + by[2] + ends[0] - o.rb[2]).coerceIn(-(ends[1] - ends[0]), max(0f, o.size()[2]))
         g.shape.placed(o.xf, 2, low + o.rb[2] - ends[0])
@@ -634,7 +644,8 @@ private fun dragShape(s: AppState, renderer: SceneRenderer, g: ShapeGrip, x: Flo
         val mid = (o.rb[i] + o.rb[i + 3]) / 2; val far = (o.rb[i + 3] - o.rb[i]) / 2 + reach[i]
         val v = if (flat) by[i] else right[i] * (by[0] * right[0] + by[1] * right[1])
         sh.placed(o.xf, i, mid + tenth(p[i] + v - mid).coerceIn(-far, far))
-    })
+    }
+    if (s.partHold != null) s.setPart(to) else s.setShape(o.id, g.index, to)
 }
 
 /** Puts the text or drawing that waits for it on the face of its model under a screen point. */

@@ -391,6 +391,23 @@ data class Span(val from: Float, val to: Float, val whole: Float, val over: Bool
 data class ModelPart(val name: String, val triangles: Int, val fileSlot: Int = 0)
 
 /**
+ * A part of a model in hand, to be moved: what it was like and what it is like [now], both as the form of a shape (see
+ * [MadeShape]), in the frame of the model's mesh. [mesh] is the part as the model has it.
+ */
+class HeldPart(val mesh: Mesh, val was: MadeShape, val now: MadeShape) {
+    val moved: Boolean get() = now !== was
+    /** What it was turned and sized by, about its middle. */
+    val by: FloatArray get() = Mat3.inverse(was.m)?.let { Mat3.mulRaw(now.m, it) } ?: Mat3.IDENTITY
+    /** Where that leaves the origin of the mesh. */
+    val at: FloatArray get() = Mat3.apply(by, was.x, was.y, was.z).let { floatArrayOf(now.x - it[0], now.y - it[1], now.z - it[2]) }
+}
+
+/** The parts of model [id] while one of them, [part], is in hand. Nothing about the model changes until they are let go. */
+class PartHold(val id: Long, val part: Int, val parts: Map<Int, HeldPart>) {
+    val moved: Boolean get() = parts.values.any { it.moved }
+}
+
+/**
  * A volume of a model that isn't printed itself. [kind] says what it is to the model: a "modifier" (where it overlaps
  * the model, its own [settings] apply), a "negative" part (cut out of the model), a support "blocker" or "enforcer",
  * a shape that says where the seam goes ("seam": to its middle on the wall, "seam_left" and "seam_right": to that end of

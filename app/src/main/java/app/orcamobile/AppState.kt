@@ -33,6 +33,8 @@ import app.orcamobile.model.Ink
 import app.orcamobile.model.MadeShape
 import app.orcamobile.model.Skin
 import app.orcamobile.model.Stance
+import app.orcamobile.model.HeldPart
+import app.orcamobile.model.PartHold
 import app.orcamobile.model.ModelExtra
 import app.orcamobile.model.ModelPart
 import app.orcamobile.model.NO_TRIANGLES
@@ -3230,7 +3232,86 @@ class AppState(app: Application) : AndroidViewModel(app) {
     }
 
     /** Opens the sheet that sizes and places the made shape at [index] of the selected model's extras, on [tab]. */
-    fun openShape(index: Int, tab: ShapeTab = ShapeTab.Size) { shapeLifts = false; shapeIndex = index; shapeTab = tab; sheet = Sheet.Shape }
+    fun openShape(index: Int, tab: ShapeTab = ShapeTab.Size) { partHold = null; shapeLifts = false; shapeIndex = index; shapeTab = tab; sheet = Sheet.Shape }
+
+    // ---------------- moving a part of a model ----------------
+    /** The part of the selected model that is being moved, while the sheet for shapes is open on it. */
+    var partHold by mutableStateOf<PartHold?>(null); private set
+
+    /** Takes part [part] of the selected model in hand, to size, place and turn it. Others that were moved before stay so. */
+    fun openPart(part: Int, tab: ShapeTab = ShapeTab.Place) {
+        val o = selected ?: return
+        if (busy != null || slicing || part !in o.parts.indices) return
+        partHold?.takeIf { it.id == o.id }?.let { partHold = PartHold(it.id, part, it.parts); return }
+        viewModelScope.launch {
+            busy = "Taking ${o.parts[part].name} in hand"
+            try {
+                val held = withContext(Dispatchers.IO) {
+                    val dir = File(getApplication<Application>().cacheDir, "parts").apply { deleteRecursively(); mkdirs() }
+                    val stamp = System.nanoTime()
+                    o.mesh.pieces.associate { (i, mesh) ->
+                        val b = mesh.bounds(); val c = mesh.center(); val f = File(dir, "${stamp}_$i.stl")
+                        MadeShape.writeUnit(mesh, f)
+                        val shape = MadeShape("mesh", Mat3.scale(max(1e-3f, b[3] - b[0]), max(1e-3f, b[4] - b[1]), max(1e-3f, b[5] - b[2])), c[0], c[1], c[2], Art(f.absolutePath, "", 1f))
+                        i to HeldPart(mesh, shape, shape)
+                    }
+                }
+                if (part !in held || objects.none { it === o }) return@launch
+                partHold = PartHold(o.id, part, held)
+                shapeLifts = false; shapeIndex = -1; shapeTab = tab; sheet = Sheet.Shape
+            } catch (e: Exception) { toast = "This part can't be moved" } finally { busy = null }
+        }
+    }
+
+    /** The part in hand another size, place or turn; null puts it back where the model has it. */
+    fun setPart(shape: MadeShape?) {
+        val h = partHold ?: return; val p = h.parts[h.part] ?: return
+        partHold = PartHold(h.id, h.part, h.parts + (h.part to HeldPart(p.mesh, p.was, shape ?: p.was)))
+    }
+
+    /** The sheet for a shape or a part is done with: what was moved stays there. */
+    fun closeShape() { val h = partHold; if (h == null) commitPlate() else letGo(h); sheet = Sheet.None }
+
+    /** Takes the part in hand out of its model. */
+    fun removePart() { val h = partHold ?: return; letGo(h, h.part); sheet = Sheet.None }
+
+    /** The model of [h] with its parts where they were moved to, and without part [without]. The other parts stay where they are on the plate. */
+    private fun letGo(h: PartHold, without: Int = -1) {
+        partHold = null
+        val o = objects.firstOrNull { it.id == h.id } ?: return
+        if (!h.moved && without < 0) return
+        viewModelScope.launch {
+            busy = if (without < 0) "Moving" else "Taking it out"
+            var files = emptyList<File>()
+            try {
+                val prefix = File(modelsDir, "${System.currentTimeMillis()}_${o.name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(40)}").absolutePath
+                val moves = JSONArray().apply { for ((i, p) in h.parts) if (p.moved && i != without) put(JSONObject().put("part", i).put("m", numbers(p.by))
+                    .put("from", numbers(floatArrayOf(p.was.x, p.was.y, p.was.z))).put("to", numbers(floatArrayOf(p.now.x, p.now.y, p.now.z)))) }
+                val req = JSONObject().put("path", o.sources.first()).put("paths", JSONArray(o.sources)).put("object", o.pick).put("by", "parts").put("together", true)
+                    .put("out", prefix).put("most", 100000).put("moves", moves).put("leave", JSONArray().apply { if (without >= 0) put(without) })
+                val r = withContext(engine) { JSONObject(OrcaCore.splitMesh(req.toString())) }
+                if (!r.optBoolean("ok")) { toast = r.optString("error", "That didn't work"); return@launch }
+                val pieces = r.getJSONArray("pieces").let { a -> List(a.length()) { a.getJSONObject(it) } }
+                files = pieces.map { File(it.getString("path")) } + listOfNotNull(r.optString("paint").ifEmpty { null }).map { File(it) }
+                val from = pieces.map { it.getInt("from") }
+                val m = withContext(engine) { loadModel(files) }
+                if (m.parts.size != from.size) throw IllegalStateException("${m.parts.size} parts of ${from.size}")
+                val now = objects.indexOfFirst { it === o }
+                if (now < 0) { files.forEach { it.delete() }; return@launch }
+                // the middle of the model moves with its parts: shifted back, so that those left alone stay where they are
+                val shift = Mat3.apply(o.xf, m.origin[0], m.origin[1], m.origin[2])
+                objects[now] = o.copy(sources = files.map { it.absolutePath }, pick = -1, mesh = m.mesh, x = o.x + shift[0], y = o.y + shift[1], rb = m.mesh.rotatedBounds(o.xf),
+                    parts = m.parts.mapIndexed { i, p -> p.copy(name = o.parts.getOrNull(from[i])?.name ?: p.name) }, partSlots = from.map { o.partSlot(it) },
+                    paints = m.paints, paintSlots = m.paints.map { k -> o.paintSlot(o.paints.indexOf(k)) }, marks = m.marks,
+                    stance = o.stance?.let { carried(o, it, shift) }, partSettings = from.map { o.settingsOf(it) }, extras = o.extras.map { it.copy(shape = it.shape.shifted(-m.origin[0], -m.origin[1], -m.origin[2])) })
+                focusPart = null
+                commitPlate(); plateDirty(); dropUnused(o.allFiles)
+            } catch (e: Exception) {
+                if (objects.none { x -> files.any { it.absolutePath in x.sources } }) files.forEach { it.delete() }
+                toast = "That didn't work. The model is as it was."
+            } finally { busy = null }
+        }
+    }
 
     // ---------------- text and drawings ----------------
     /** The model's files and those of the text and drawings on it. */
