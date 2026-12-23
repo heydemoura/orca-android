@@ -76,6 +76,7 @@ fun Sheets(s: AppState, messages: SnackbarHostState) {
                 Sheet.Art -> ArtSheet(s)
                 Sheet.Calibration -> CalibrationSheet(s)
                 Sheet.Projects -> ProjectsSheet(s)
+                Sheet.Backup -> BackupSheet(s)
                 Sheet.About -> AboutSheet(s)
                 Sheet.Sliced -> SlicedSheet(s)
                 Sheet.Plates -> PlatesSheet(s)
@@ -131,6 +132,7 @@ fun PrinterPicker(s: AppState) {
     var mine by remember { mutableStateOf<List<UserPrinter>>(emptyList()) }
     LaunchedEffect(s.presetRev, s.importReport, s.coreReady) { if (s.coreReady) mine = s.userPrinters() }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { s.importPresets(it) }
+    val backup = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) s.openBackup(it) }
     Column(Modifier.fillMaxHeight(0.92f)) {
         when {
             vendor == null -> {
@@ -147,7 +149,12 @@ fun PrinterPicker(s: AppState) {
                 LazyColumn(Modifier.weight(1f), state = listState) {
                     // someone who has the printer set up on a computer wants this before the brands; once it has been
                     // used, their printers are what is on top and it goes to the foot of the list
-                    if (mine.isEmpty() && q.isEmpty()) item { ImportPresetsRow { importer.launch(arrayOf("*/*")) }; HorizontalDivider(Modifier.padding(vertical = 8.dp)) }
+                    if (mine.isEmpty() && q.isEmpty()) item {
+                        ImportPresetsRow { importer.launch(arrayOf("*/*")) }
+                        // the first thing on a new phone, for someone who comes from another
+                        if (s.printerPreset.isEmpty()) ListRow("Coming from another phone?", "Bring in a backup made there", Icons.Outlined.SettingsBackupRestore) { backup.launch(arrayOf("*/*")) }
+                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                    }
                     if (own.isNotEmpty()) {
                         item { ListHeader("Yours") }
                         items(own) { p ->

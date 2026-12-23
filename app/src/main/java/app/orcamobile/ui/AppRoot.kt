@@ -103,6 +103,7 @@ fun AppRoot(s: AppState) {
     s.sliceProblem?.let { SliceProblemDialog(s, it) }
     if (s.pendingFiles.size > 1) JoinFilesDialog(s)
     s.importReport?.let { ImportReportDialog(s, it) }
+    s.backupReport?.let { BackupReportDialog(s, it) }
     s.spoolOffer?.let { SpoolsDialog(s, it) }
     // one question at a time: the report of an import first, the project's settings after it
     if (s.importReport == null && s.pendingFiles.size <= 1) s.projectOffer?.let { ProjectOfferDialog(s, it) }
@@ -301,6 +302,7 @@ fun TopBar(s: AppState) {
                     onClick = { menu = false; s.openCalibration() })
                 DropdownMenuItem(text = { Text("Change printer") }, leadingIcon = { Icon(Icons.Outlined.Print, null) }, onClick = { menu = false; s.sheet = Sheet.Setup })
                 DropdownMenuItem(text = { Text("Your presets") }, leadingIcon = { Icon(Icons.Outlined.Tune, null) }, enabled = s.coreReady, onClick = { menu = false; s.sheet = Sheet.Presets })
+                DropdownMenuItem(text = { Text("Backup") }, leadingIcon = { Icon(Icons.Outlined.SettingsBackupRestore, null) }, enabled = s.coreReady && s.plateReady, onClick = { menu = false; s.sheet = Sheet.Backup })
                 DropdownMenuItem(text = { Text("About Orca Mobile") }, leadingIcon = { Icon(Icons.Outlined.Info, null) }, onClick = { menu = false; s.sheet = Sheet.About })
             }
         }

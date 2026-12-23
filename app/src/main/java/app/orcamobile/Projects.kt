@@ -47,11 +47,8 @@ class ProjectStore(private val dir: File) {
 
     /** Written beside the file it replaces and then put in its place, so a project is never left half written. */
     fun write(p: ProjectInfo, state: Map<String, String>) {
-        val o = JSONObject().put("v", 1).put("id", p.id).put("name", p.name).put("created", p.created).put("modified", p.modified)
-            .put("models", p.models).put("plates", p.plates).put("folder", p.folder).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
-            .put("state", JSONObject().apply { for (k in KEYS) state[k]?.let { put(k, it) } })
         val tmp = File(dir, "${p.id}.json.tmp")
-        tmp.writeText(o.toString())
+        tmp.writeText(text(p, state))
         if (!tmp.renameTo(file(p.id))) { tmp.copyTo(file(p.id), overwrite = true); tmp.delete() }
     }
 
@@ -69,6 +66,11 @@ class ProjectStore(private val dir: File) {
     fun delete(id: String) { file(id).delete(); picture(id).delete() }
 
     companion object {
+        /** A project as its file has it, on the phone and in a backup. */
+        fun text(p: ProjectInfo, state: Map<String, String>): String = JSONObject().put("v", 1).put("id", p.id).put("name", p.name).put("created", p.created).put("modified", p.modified)
+            .put("models", p.models).put("plates", p.plates).put("folder", p.folder).put("printer", p.printer).put("filaments", p.filaments).put("files", JSONArray(p.files.sorted()))
+            .put("state", JSONObject().apply { for (k in KEYS) state[k]?.let { put(k, it) } }).toString()
+
         /**
          * What makes a plate, as the app keeps it between runs: the printer and its edits, the process and its edits,
          * the plate type, the filaments with their colours and edits, the purge volumes typed in, the models and

@@ -53,11 +53,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.abs
@@ -168,7 +170,7 @@ enum class ProjectSort(val label: String) { Changed("Last changed"), Name("Name"
 data class OwnPreset(val type: String, val name: String, val parent: String, val vendor: String, val known: Boolean,
                      val printers: List<String>, val settings: Int, val changed: Long)
 
-enum class Sheet { None, Plates, Presets, Printer, Filament, Process, Object, ModelSettings, Shape, Art, Connection, Setup, Calibration, Projects, About, Sliced }
+enum class Sheet { None, Plates, Presets, Printer, Filament, Process, Object, ModelSettings, Shape, Art, Connection, Setup, Calibration, Projects, Backup, About, Sliced }
 /** A refusal from Orca's checks before slicing. [kind] "mixed_temps" is the one the app can lift on request. */
 /** [title] where the dialog should not say that Orca refused the plate: a job that was cut short, for one. */
 class SliceProblem(val message: String, val kind: String, val title: String? = null)
@@ -651,7 +653,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         for (t in CalibTest.entries) prefs.getString("calib_${t.id}", null)?.let { saved -> runCatching { calibRecords[t.id] = Calib.Record.fromJson(JSONObject(saved)) } }
         // nothing refers to the G-code of an earlier run: it only fills the cache, more so when it was left half-written
         outDir.listFiles()?.forEach { it.deleteRecursively() }
-        File(app.cacheDir, "projects").deleteRecursively()
+        for (d in listOf("projects", "backup", "backup-in")) File(app.cacheDir, d).deleteRecursively()
         lastJob()
         boot = viewModelScope.launch { bootCore() }
     }
@@ -994,6 +996,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
     /** Presets exported from desktop OrcaSlicer: single JSON files, or its bundles and zips of them. */
     fun importPresets(uris: List<Uri>) = viewModelScope.launch {
         if (uris.isEmpty()) return@launch
+        if (uris.size == 1 && isBackup(uris[0])) { openBackup(uris[0]); return@launch }
         boot.join()
         if (!coreReady) return@launch
         val ctx = getApplication<Application>()
@@ -1318,6 +1321,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
         // plate with only that file and lose the rest.
         boot.join()
         try {
+            if (isBackup(uri)) { openBackup(uri); return@launch }
             val name = displayName(uri)
             if (isPresetFile(name)) { importPresets(listOf(uri)); return@launch }
             if (isGcode(name)) {
@@ -3459,7 +3463,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                 for (k in ProjectStore.KEYS) state[k]?.let { putString(k, it) } ?: remove(k)
                 putString("project_id", id)
             }.apply()
-            projectId = id; projectWritten = state; pictureStale = false
+            projectId = id; projectWritten = state; pictureStale = !store.picture(id).exists()   // one out of a backup may have none yet
             // what the screen still holds of the plate being left
             sheet = Sheet.None; selectedId = null; layFlatMode = false; artToPlace = null; cutPlan = null; towerSelected = false; focusPart = null; focusPaint = null
             leavePreview()
@@ -3534,6 +3538,272 @@ class AppState(app: Application) : AndroidViewModel(app) {
             runCatching { getApplication<Application>().contentResolver.openOutputStream(to)!!.use { o -> file.inputStream().use { it.copyTo(o) } } }.isSuccess
         }
         toast = if (ok) "${file.name} is saved" else "The file couldn't be saved there"
+    }
+
+    // ---------------- backup ----------------
+    /** A backup that was opened and waits for the user to say what to take from it. */
+    var backupOffer by mutableStateOf<BackupOffer?>(null)
+        private set
+    /** What came of bringing one in, until it has been read. */
+    var backupReport by mutableStateOf<BackupReport?>(null)
+    /** Why a backup couldn't be made or read, said on its sheet. */
+    var backupProblem by mutableStateOf<String?>(null)
+    /** How much of a backup has been written or taken in, while that is under way; below 0: it can't be told, nor stopped. */
+    var backupPart by mutableStateOf<Float?>(null)
+        private set
+    /** When the last backup was made on this phone; 0: never. */
+    var backupAt by mutableStateOf(prefs.getLong("backup_at", 0))
+        private set
+    private var backupJob: Job? = null
+    fun stopBackup() { backupJob?.cancel() }
+
+    private suspend fun isBackup(uri: Uri) = withContext(Dispatchers.IO) {
+        runCatching { getApplication<Application>().contentResolver.openInputStream(uri)!!.use { Backup.startsLikeOne(it) } }.getOrDefault(false)
+    }
+
+    /** The user's preset files as they are on disk: type and file. */
+    private fun ownPresetFiles(): List<Pair<String, File>> = listOf("printer" to "machine", "filament" to "filament", "print" to "process").flatMap { (type, name) ->
+        val dir = File(dataDir, "user/default/$name")
+        listOf(dir, File(dir, "base")).flatMap { d -> d.listFiles { f -> f.isFile && f.extension == "json" }.orEmpty().sortedBy { it.name } }.map { type to it }
+    }
+
+    private fun holdsConnection() = ownPresetFiles().any { (type, f) -> type == "printer" && runCatching { JSONObject(f.readText()).let { o -> CONNECTION_KEYS.any { o.optString(it).isNotBlank() } } }.getOrDefault(false) }
+
+    /** What a backup made now would hold. */
+    suspend fun backupPlan(): BackupPlan {
+        val plate = if (projectId == null && modelsTotal > 0) suggestProjectName() else null
+        val files = projects.flatMapTo(HashSet()) { it.files }
+        if (plate != null) files.addAll(ProjectStore.filesOfState(plateState()))
+        val n = projects.size
+        return withContext(Dispatchers.IO) {
+            val fonts = fontsDir.listFiles().orEmpty()
+            BackupPlan(n, ownPresetFiles().size, fonts.size, files.sumOf { File(modelsDir, it).length() } + fonts.sumOf { it.length() }, plate, host.configured || holdsConnection())
+        }
+    }
+
+    fun backupName(): String = "Orca Mobile backup " + java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ENGLISH).format(java.util.Date()) + ".zip"
+
+    /** Whether the app can be busy with a backup now; says so when it can't. */
+    private fun mayBackUp(): Boolean {
+        val free = coreReady && plateReady && busy == null && !slicing && paint == null
+        if (!free) backupProblem = "Wait until the app is done with what it is doing."
+        return free
+    }
+
+    /**
+     * Writes a backup to [out]: every project with its models, the presets, the fonts, and what the calibration tests
+     * found. A plate that is no project yet goes in as one. [connection]: with how the printer is reached and its password.
+     */
+    private suspend fun writeBackup(connection: Boolean, out: () -> OutputStream, back: () -> java.io.InputStream?) {
+        settleProject()
+        pictureJob?.join()
+        val version = getApplication<Application>().let { it.packageManager.getPackageInfo(it.packageName, 0).versionName.orEmpty() }
+        val list = projects.toList()
+        val now = System.currentTimeMillis()
+        val plate = if (projectId == null && modelsTotal > 0) plateState().let { s ->
+            ProjectInfo(newProjectId(), suggestProjectName(), now, now, ProjectStore.modelCount(s), printerPreset, slots.size, ProjectStore.filesOfState(s), ProjectStore.plateCount(s)) to s
+        } else null
+        val settings = JSONObject().put("vendor", printerVendor).put("printer", printerPreset).put("materials", JSONObject(materialPresets.toMap() as Map<*, *>))
+            .put("calibration", JSONObject().apply { for ((k, r) in calibRecords) put(k, r.toJson()) })
+        val note = Backup.note(now, version, projectId ?: plate?.first?.id, host.takeIf { connection && it.configured }?.toJson(), settings)
+        // Orca's files are read where nothing else can be writing them
+        val presets = withContext(engine) { ownPresetFiles().map { (type, f) -> Triple(type, f.name, f.readText()) } }
+        withContext(Dispatchers.IO) {
+            val files = (list.flatMap { it.files } + plate?.first?.files.orEmpty()).toSortedSet().map { File(modelsDir, it) }.filter { it.exists() }
+            val fonts = fontsDir.listFiles().orEmpty().toList()
+            val total = (files + fonts).sumOf { it.length() }.coerceAtLeast(1)
+            var count = 0
+            Backup.Writer(out()) { done -> ensureActive(); backupPart = (done.toFloat() / total).coerceAtMost(1f) }.use { w ->
+                w.text(Backup.NOTE, note)
+                for (p in list) {
+                    w.text("projects/${p.id}.json", ProjectStore.text(p, store.state(p.id) ?: continue))
+                    store.picture(p.id).takeIf { it.exists() }?.let { w.file("projects/${p.id}.png", it) }
+                }
+                if (plate != null) w.text("projects/${plate.first.id}.json", ProjectStore.text(plate.first, plate.second))
+                for ((type, name, text) in presets) {
+                    val o = runCatching { JSONObject(text) }.getOrNull() ?: continue
+                    if (!connection) CONNECTION_KEYS.forEach { o.remove(it) }
+                    w.text("presets/$type/$name", o.toString(1))
+                }
+                for (f in fonts) w.file("fonts/${f.name}", f)
+                for (f in files) w.file("models/${f.name}", f)
+                count = w.count
+            }
+            // a backup is only worth something when it can be read: that is seen now, not on the day it is needed
+            withContext(Dispatchers.Main) { busy = "Checking the backup"; backupPart = 0f }
+            val copy = runCatching { back() }.getOrNull()   // a place that only takes files can't be asked
+            if (copy != null && !Backup.whole(copy, count) { ensureActive() }) throw BadBackup("The backup came out damaged and was thrown away. Try again, or save it somewhere else.")
+        }
+        backupAt = now
+        prefs.edit().putLong("backup_at", now).apply()
+    }
+
+    /** Runs [work] as the one thing the app is busy with; what goes wrong is said on the sheet. */
+    private fun backupWork(said: String, failed: String, work: suspend () -> Unit) {
+        if (!mayBackUp()) return
+        backupProblem = null; busy = said; backupPart = 0f
+        backupJob = viewModelScope.launch {
+            try { work() }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: BadBackup) { backupProblem = e.message }
+            catch (e: Exception) { backupProblem = failed }
+            finally { busy = null; backupPart = null }
+        }
+    }
+
+    /** Makes a backup as a file for another app to take; [then] gets it. */
+    fun shareBackup(connection: Boolean, then: (File) -> Unit) = backupWork("Making the backup", "The backup couldn't be made. Is the phone's storage full?") {
+        val dir = File(getApplication<Application>().cacheDir, "backup")
+        val f = File(dir, backupName())
+        try { writeBackup(connection, { dir.deleteRecursively(); dir.mkdirs(); f.outputStream() }) { f.inputStream() } } catch (e: Exception) { dir.deleteRecursively(); throw e }
+        then(f)
+    }
+
+    /** Makes a backup right where the user wants it kept. One that was stopped or failed leaves no half file behind. */
+    fun saveBackup(connection: Boolean, to: Uri) = backupWork("Making the backup", "The backup couldn't be written there. Is there room for it?") {
+        val resolver = getApplication<Application>().contentResolver
+        try { writeBackup(connection, { resolver.openOutputStream(to, "wt")!! }) { resolver.openInputStream(to) } }
+        catch (e: Exception) { withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { runCatching { android.provider.DocumentsContract.deleteDocument(resolver, to) } }; throw e }
+        toast = "The backup is saved"
+    }
+
+    /** Opens a backup and shows what is in it. Nothing is brought in yet. */
+    fun openBackup(uri: Uri) = viewModelScope.launch {
+        boot.join()
+        dropBackup()
+        sheet = Sheet.Backup
+        backupWork("Reading the backup", "That file can't be read.") {
+            val dir = File(getApplication<Application>().cacheDir, "backup-in")
+            val mine = projects.map { it.name to it.id }
+            val offer = try {
+                settleProject()
+                val here = withContext(engine) { ownPresetFiles().mapNotNull { (type, f) -> runCatching { JSONObject(f.readText()).let { o -> (type to o.optString("name").ifEmpty { f.nameWithoutExtension }) to o } }.getOrNull() }.toMap() }
+                withContext(Dispatchers.IO) {
+                    dir.deleteRecursively(); dir.mkdirs()
+                    val f = File(dir, "backup.zip")
+                    getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i -> f.outputStream().use { o -> Backup.copy(i, o) { ensureActive() } } }
+                    val held = mine.map { (name, id) -> Triple(name, id, store.state(id)?.takeIf { st -> ProjectStore.filesOfState(st).all { File(modelsDir, it).exists() } }?.let { Backup.print(it) }) }   // one that has lost a model can do with the backup's
+                    Backup.read(f, { p, state ->
+                        val print = Backup.print(state)
+                        // one that came in beside the phone's own under a longer name is the same all the same
+                        if (held.any { (name, id, has) -> has == print && (id == p.id || name.startsWith(p.name)) }) Kept.Same else if (held.any { it.second == p.id }) Kept.Differs else Kept.New
+                    }, { type, name, o ->
+                        val has = here[type to name]
+                        if (has == null) Kept.New
+                        else if (Backup.print(has, CONNECTION_KEYS) == Backup.print(o, CONNECTION_KEYS) && CONNECTION_KEYS.none { o.optString(it).isNotBlank() && o.optString(it) != has.optString(it) }) Kept.Same
+                        else Kept.Differs
+                    })
+                }
+            } catch (e: Exception) { withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { dir.deleteRecursively() }; throw e }
+            backupOffer = offer
+        }
+    }
+
+    /** Lets go of an opened backup. */
+    fun dropBackup() {
+        if (busy != null) return
+        backupProblem = null
+        val f = backupOffer?.file ?: return
+        backupOffer = null
+        f.parentFile?.deleteRecursively()
+    }
+
+    /**
+     * Brings in what was chosen of the backup on offer: the projects in [ids], the presets this phone doesn't have
+     * ([presets]) and the ones that differ here ([replace]), and how the printer is reached ([connection]). Nothing that
+     * is on the phone is lost, but for the presets the user wants replaced: a project that differs comes in beside the
+     * phone's own.
+     */
+    fun restoreBackup(ids: Set<String>, presets: Boolean, replace: Boolean, connection: Boolean) {
+        val offer = backupOffer ?: return
+        backupWork("Bringing the backup in", "The backup couldn't be brought in whole. Is the phone's storage full?") {
+            // a phone the app is new on goes on where the other one left off
+            val fresh = printerPreset.isEmpty() && projects.isEmpty() && modelsTotal == 0
+            settleProject()
+            val left = ArrayList<Pair<String, String>>(); val came = ArrayList<String>(); val renamed = ArrayList<Pair<String, String>>()
+            val ownIds = HashMap<String, String>()
+            withContext(Dispatchers.IO) {
+                java.util.zip.ZipFile(offer.file).use { zip ->
+                    val chosen = offer.projects.filter { it.info.id in ids }
+                    val files = chosen.flatMapTo(sortedSetOf()) { it.info.files }
+                    val total = files.sumOf { zip.getEntry("models/$it")?.size ?: 0 } + offer.fonts.sumOf { zip.getEntry("fonts/$it")?.size ?: 0 }
+                    if (modelsDir.usableSpace < total + 50_000_000) throw BadBackup("There isn't enough room on this phone: these projects need ${total / 1_000_000 + 50} MB.")
+                    var done = 0L
+                    val count = { n: Int -> ensureActive(); done += n; backupPart = (done.toFloat() / total.coerceAtLeast(1)).coerceAtMost(1f) }
+                    fontsDir.mkdirs()
+                    val fonts = offer.fonts.associateWith { Backup.take(zip, "fonts/$it", fontsDir, it, count) }
+                    val models = files.associateWith { Backup.take(zip, "models/$it", modelsDir, it, count) }
+                    for (p in chosen) {
+                        val state = Backup.relocated(p.state) { key, path ->
+                            val name = File(path).name
+                            if (key == "font") fonts[name]?.takeIf { !path.startsWith("/system/") }?.let { File(fontsDir, it).absolutePath } ?: path
+                            else File(modelsDir, models[name] ?: name).absolutePath
+                        }
+                        val lost = p.info.files.count { models[it] == null && !it.endsWith(PAINT_EXT) }
+                        withContext(Dispatchers.Main) {
+                            // under its own number where that is free, so that the same backup is known again next time
+                            val id = if (projects.none { it.id == p.info.id }) p.info.id else newProjectId()
+                            var name = if (p.kept == Kept.Differs) "${p.info.name} (backup)" else p.info.name
+                            val base = name; var n = 2
+                            while (projectNameTaken(name)) name = "$base ${n++}"
+                            val info = p.info.copy(id = id, name = name, files = ProjectStore.filesOfState(state))
+                            withContext(Dispatchers.IO) {
+                                store.write(info, state)
+                                zip.getEntry("projects/${p.info.id}.png")?.takeIf { it.size in 1..8_000_000 }?.let { e -> store.setPicture(id, zip.getInputStream(e).use { it.readBytes() }) }
+                            }
+                            projects.add(info); ownIds[p.info.id] = id
+                            came += name; if (name != p.info.name) renamed += p.info.name to name
+                            if (lost > 0) left += name to if (lost == 1) "One of its model files is missing or damaged in the backup." else "$lost of its model files are missing or damaged in the backup."
+                        }
+                    }
+                }
+            }
+            broughtFonts = readBrought()
+            pictureRev++
+            var got = 0
+            val take = offer.presets.filter { it.kept == Kept.New && presets || it.kept == Kept.Differs && replace }
+            if (take.isNotEmpty()) {
+                val dir = File(getApplication<Application>().cacheDir, "backup-in/presets")
+                // Orca may have to load the profiles of several brands for it, and can't be stopped on the way
+                busy = "Reading the presets"; backupPart = -1f
+                val r = withContext(kotlinx.coroutines.NonCancellable + engine) {
+                    dir.deleteRecursively()
+                    val here = ownPresetFiles().filter { it.first == "printer" }.mapNotNull { (_, f) -> runCatching { JSONObject(f.readText()) }.getOrNull() }.associateBy { it.optString("name") }
+                    val files = take.mapIndexed { i, p ->
+                        val o = JSONObject(p.data.toString())
+                        if (!connection) CONNECTION_KEYS.forEach { o.remove(it) }
+                        // the backup's preset takes the place of the phone's; how the printer is reached stays with it
+                        here[p.name]?.takeIf { p.type == "printer" }?.let { h -> for (k in CONNECTION_KEYS) if (!o.has(k) && h.has(k)) o.put(k, h.get(k)) }
+                        File(File(dir, "$i").apply { mkdirs() }, "${p.type}.json").apply { writeText(o.toString(1)) }
+                    }
+                    JSONObject(OrcaCore.importPresets(JSONObject().put("files", JSONArray(files.map { it.absolutePath })).toString()))
+                }
+                if (r.optBoolean("ok")) {
+                    got = r.getJSONArray("imported").length()
+                    r.getJSONArray("skipped").let { a -> for (i in 0 until a.length()) a.getJSONObject(i).let { left += it.getString("label") to it.getString("reason") } }
+                } else left += "Presets" to r.optString("error", "Orca couldn't read them.")
+                reloadPresets()
+            }
+            // what the phone has found out for itself stays; the backup fills in the rest
+            offer.settings.optJSONObject("materials")?.let { m -> for (k in m.keys()) if (k !in materialPresets) materialPresets[k] = m.optString(k) }
+            prefs.edit().putString("material_presets", JSONObject(materialPresets.toMap() as Map<*, *>).toString()).apply()
+            offer.settings.optJSONObject("calibration")?.let { c ->
+                for (t in CalibTest.entries) if (t.id !in calibRecords) c.optJSONObject(t.id)?.let { o ->
+                    runCatching { calibRecords[t.id] = Calib.Record.fromJson(o); prefs.edit().putString("calib_${t.id}", o.toString()).apply() }
+                }
+            }
+            val host = offer.host?.takeIf { connection }?.let { HostConfig.fromJson(it) }
+            if (host != null) saveHost(host)
+            backupReport = BackupReport(came, renamed, got, host != null, left)
+            busy = null
+            dropBackup()
+            sheet = Sheet.None
+            if (fresh) {
+                val open = ownIds[offer.settings.optString("open")]
+                if (open != null) openProject(open).join()
+                else offer.settings.optString("printer").takeIf { it.isNotEmpty() }?.let { choosePrinter(offer.settings.optString("vendor"), it, keepChoices = false) }
+            }
+        }
     }
 
     // ---------------- slicing ----------------

@@ -44,6 +44,7 @@ import app.orcamobile.AppState
 import app.orcamobile.ProjectInfo
 import app.orcamobile.ProjectSort
 import app.orcamobile.ProjectStore
+import app.orcamobile.Sheet
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -142,6 +143,7 @@ fun ProjectsSheet(s: AppState) {
             items(if (query.isEmpty()) others.filter { it.folder.isEmpty() } else finds, key = { it.id }) { p ->
                 ProjectRow(s, p, inFolder = query.isNotEmpty(), onOpen = { leaveFor(p) }, onRename = { naming = Naming(p.id, p.name) }, onMove = { moving = listOf(p) }, onDuplicate = { s.duplicateProject(p.id) }, onDelete = { deleting = p })
             }
+            if (query.isEmpty()) item { HorizontalDivider(Modifier.padding(vertical = 8.dp)); ListRow("Backup", "All projects and presets in one file", Icons.Outlined.SettingsBackupRestore) { s.sheet = Sheet.Backup } }
             item { Spacer(Modifier.navigationBarsPadding().height(72.dp)) }
         }
     }

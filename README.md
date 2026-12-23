@@ -194,6 +194,13 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   can show, is there too and says so. Renaming, which the desktop doesn't have, is done on the preset files
   (`renamePreset` in `native/jni/orcacore.cpp`): the presets built on it or made for it follow, and so do the
   projects kept on the phone. A printer is shared without the address, user and password it may hold.
+* **Backup** (More → Backup, or the foot of the Projects sheet; `Backup.kt`, `ui/BackupSheet.kt`): every project with
+  its models and folder, the user's presets, the fonts they brought in and the last calibration tests in one zip, saved
+  or shared. A plate that isn't saved as a project goes in as one. The printer's address and password stay out unless
+  asked for. The file is read back before it counts as made. Bringing one in shows first what is in it and how that
+  stands to this phone: projects are picked one by one, one that differs comes in beside the phone's own under another
+  name, and presets that differ are only replaced when asked. On a phone the app is new on it goes on with the project
+  that was open. A backup opens from the backup sheet, the first start's printer list, the model picker or another app.
 * **A project as a 3MF file** ("Share" and "Save to phone" in the Projects sheet, for any plate with a model on
   it): the file is what "Save project" gives on the desktop, written by Orca's own 3MF code (`store_bbs_3mf`,
   called from `saveProject` in `native/jni/orcacore.cpp`): the models in their parts, with names, places, paint,
@@ -378,8 +385,8 @@ pre-heat commands for printers with several nozzles), and loading only the prese
   are read as one they are named, not used. A project's own presets are
   not saved as presets here, so a filament in a material nothing on the phone covers stays as it is (and is
   said). Projects "published" without their settings file bring their models only.
-* Projects: folders don't go inside folders; the app does not sync
-  or back up projects itself, so a project leaves the phone as a 3MF file. That file holds no sliced result (the
+* Projects: folders don't go inside folders; the app does not sync, and a backup is made by hand, not on a schedule.
+  A project's 3MF file holds no sliced result (the
   desktop slices it again). Read back into this app, a model's adaptive-layer recipe comes as
   a drawing by hand: the same layers, without the quality slider that made them.
 * Several plates: more than one plate in the 3D view at a time, as the desktop's grid has them, and the rest of
@@ -495,6 +502,11 @@ gives (a block, a tile, a height, a number) was compared with the G-code at that
 next slice of the plate. A pattern too wide for the plate and a tower too tall were refused, the first leaving
 the earlier result in place, and a test's G-code was sent to the simulator. None of the tests has been
 printed: what to look for on each is taken from the desktop's guides.
+Backups were checked on the VM by emptying the app and bringing one in: projects, model files, the font and the presets'
+settings were the same as before, compared outside the app. The same backup opened again offers nothing. Backups made
+awkward on purpose were opened too: cut short, from a newer version, not a backup, with a damaged model, a project or
+preset that can't be read, paths of another phone, names that are taken, a model file whose name belongs to another file.
+
 Projects were checked on the VM: a plate saved as a project and changed afterwards (the file follows, the
 picture is redrawn when the list opens or the app is left), the app stopped and started with a project open,
 projects renamed (a name twice is refused), duplicated and deleted, open or not, a plate that is no project asked
