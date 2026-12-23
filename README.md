@@ -531,6 +531,14 @@ that fits best is not known yet: 0.15 mm on every side is a guess to start from.
 Text that follows the surface was checked on the VM (0.36.0) on a tapered cup, a ball and round the corners of a box: its mesh
 is closed, and its two sides lie 0.4 mm inside and 1 mm outside the surface to within 0.03 mm. On the cup and the ball the outer
 wall in the sliced G-code moves by the 1 mm asked for, out for raised text and in for engraved.
+Measuring was checked on the VM (0.40.0) on a plate with two holes, a wedge and a painted model of two parts, whose sizes are
+known: lengths, diameters, areas, distances and angles came out to the hundredth, also with a model stretched, turned
+or moved in the assembly view, and after undoing that. Not against the desktop's own readout.
+
+Moving a part was checked on the VM (0.41.0) with a painted post on a base, the model as it came and turned and enlarged: dragged,
+lifted, turned, resized, taken out. In the G-code the post is where it was put, in its colours, and the base where it was; text on
+the post went along, a copy of the model stayed as it was. A part of 300,000 triangles takes some seconds to pick up and to put down.
+
 Cutting through raised text was checked on the VM (0.37.0) with flat text on a box, straight across and at 28° on the box turned, stretched
 and mirrored, and with text that follows a tapered cup: every half closed, their volumes adding up to the whole, and the raised wall in
 the G-code of the cup's two pieces going on from one to the other. The assembly view was checked there too: moving, dragging, turning and joining models of three plates, undo,

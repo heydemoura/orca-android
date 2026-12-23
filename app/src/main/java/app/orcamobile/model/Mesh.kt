@@ -726,11 +726,22 @@ class MadeShape(val form: String, val m: FloatArray, val x: Float = 0f, val y: F
             val vertices: FloatArray by lazy { solid.toVertexData() }
             /** Every corner once. */
             val corners: FloatArray by lazy {
-                val seen = HashSet<Triple<Float, Float, Float>>(); val t = solid.triangles
-                for (i in t.indices step 3) seen.add(Triple(t[i], t[i + 1], t[i + 2]))
-                val out = FloatArray(seen.size * 3); var k = 0
-                for ((x, y, z) in seen) { out[k++] = x; out[k++] = y; out[k++] = z }
-                out
+                // a table of places in [out], by the bits of the three numbers: a big model has a million of them
+                val t = solid.triangles; val out = FloatArray(t.size); var n = 0
+                var size = 64; while (size < t.size / 3 * 2) size *= 2
+                val table = IntArray(size) { -1 }
+                for (i in t.indices step 3) {
+                    val x = t[i] + 0f; val y = t[i + 1] + 0f; val z = t[i + 2] + 0f
+                    var h = (x.toRawBits() * 73856093) xor (y.toRawBits() * 19349663) xor (z.toRawBits() * 83492791)
+                    h = (h xor (h ushr 15)) and (size - 1)
+                    while (true) {
+                        val k = table[h]
+                        if (k < 0) { table[h] = n; out[n] = x; out[n + 1] = y; out[n + 2] = z; n += 3; break }
+                        if (out[k] == x && out[k + 1] == y && out[k + 2] == z) break
+                        h = (h + 1) and (size - 1)
+                    }
+                }
+                out.copyOf(n)
             }
         }
         private val drawn = HashMap<String, Drawn>()

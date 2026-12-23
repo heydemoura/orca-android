@@ -3286,6 +3286,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                         val b = mesh.bounds(); val c = mesh.center(); val f = File(dir, "${stamp}_$i.stl")
                         MadeShape.writeUnit(mesh, f)
                         val shape = MadeShape("mesh", Mat3.scale(max(1e-3f, b[3] - b[0]), max(1e-3f, b[4] - b[1]), max(1e-3f, b[5] - b[2])), c[0], c[1], c[2], Art(f.absolutePath, "", 1f))
+                        shape.reach(o.xf)   // worked out here and not under the finger
                         i to HeldPart(mesh, shape, shape)
                     } to o.extras.withIndex().filter { it.value.shape.onFace }.associate { (k, e) -> k to o.mesh.pieces.minBy { it.second.distance2(e.shape.x, e.shape.y, e.shape.z) }.first }
                 }
