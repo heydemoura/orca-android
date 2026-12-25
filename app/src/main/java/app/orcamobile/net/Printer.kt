@@ -8,6 +8,9 @@ data class Heat(val now: Float, val target: Float?) {
 /** Why a printer that answers can't be used right now, and what the page offers to do about it ([fix], shown as [fixing] while it is done). */
 data class Stopped(val title: String, val after: String, val fix: String? = null, val fixing: String = "")
 
+/** Something a printer complained of while it was at a job, in its own words tidied up. [time] in seconds since 1970, by the printer's clock. */
+data class Complaint(val text: String, val time: Double)
+
 /** What a printer says it is doing: as much as it takes to keep an eye on a print from a phone. */
 data class PrinterStatus(
     val name: String,
@@ -46,7 +49,15 @@ data class PrinterStatus(
     /** Seconds to go by the printer's own reckoning, where it has one. */
     val left: Double? = null,
     val stopped: Stopped? = null,
+    /** What the printer complained of since the job began, the latest last: told while the job is held up, where the printer keeps such a record. */
+    val complaints: List<Complaint> = emptyList(),
 ) {
+    /**
+     * Why the job is held up, as far as the printer says: its own note on the job, else what it complained of last,
+     * when that was within the hour. Older than that it was more likely got over, and the job waits for something else;
+     * a printer whose clock is off isn't quoted either.
+     */
+    val why: String get() = jobMessage.ifEmpty { complaints.lastOrNull()?.takeIf { kotlin.math.abs(System.currentTimeMillis() / 1000.0 - it.time) < 3600 }?.text.orEmpty() }
     val ready: Boolean get() = health == "ready"
     val printing: Boolean get() = ready && job == "printing"
     val paused: Boolean get() = ready && job == "paused"
@@ -123,6 +134,12 @@ abstract class Printer(protected val cfg: HostConfig) {
     open fun shelf(): SpoolShelf? = null
     /** The spools it looks after, those put away left out. */
     open fun keptSpools(): List<KeptSpool> = emptyList()
+
+    /**
+     * Why resuming now would go wrong, in words for whoever stands at the printer; null when nothing speaks against
+     * it. Also null when the printer can't be asked: resuming is then left to the printer, as it always was.
+     */
+    open fun cantResume(): String? = null
 
     // ---------------- commands ----------------
     abstract fun pause()

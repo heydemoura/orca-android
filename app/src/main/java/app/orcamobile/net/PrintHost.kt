@@ -433,7 +433,8 @@ class PrintHost(private val cfg: HostConfig) {
         val said = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull()?.trim().orEmpty()
         // some versions put the answer of Klipper in there as it is: {'error': 'WebRequestError', 'message': 'Must home axis first'}
         val inner = Regex("['\"]message['\"]\\s*:\\s*(['\"])(.*?)\\1\\s*[,}]").find(said)?.groupValues?.get(2)
-        return (inner ?: said).replace("\\n", " ").trim().takeIf { it.isNotEmpty() }?.let { "The printer says: $it" }
+        // Creality's firmware answers with its error as data ({"code":"key243","msg":"Move out of range: …"}): said in words here
+        return (inner ?: said).replace("\\n", " ").trim().removePrefix("!!").trim().takeIf { it.isNotEmpty() }?.let { "The printer says: " + KlipperSays.words(it) }
     }
 
     internal fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")

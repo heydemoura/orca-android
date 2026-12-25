@@ -5,6 +5,58 @@ data class ConsoleLine(val text: String, val kind: Kind, val time: Double) {
     enum class Kind { Sent, Said, Error }
 }
 
+/** What a Klipper printer complained of, read from its console as Moonraker keeps it. */
+internal object KlipperSays {
+    /** Where a job begins on the console: Klipper says so of every file it is given, whoever started it. */
+    private val BEGINS = Regex("^(File opened:|SDCARD_PRINT_FILE\\b|M23\\b)", RegexOption.IGNORE_CASE)
+    private val KEY = Regex("key(\\d{3})")
+    private val SLOT = Regex("[A-Da-d]")
+    private val CODE = Regex("\"code\"\\s*:\\s*\"(\\w+)")
+    private val MSG = Regex("\"msg\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"")
+    private val VALUES = Regex("\"values\"\\s*:\\s*(\\[.*])")
+
+    /**
+     * The errors since the job at hand began, the latest last, none twice in a row and no more than [most]. Without a
+     * line that says where the job began, all the console still holds is the job's. A command the printer doesn't
+     * know is left out: firmware says it of its own macros at every print, and no print stops for it.
+     */
+    fun complaints(store: org.json.JSONArray?, most: Int = 3): List<Complaint> {
+        store ?: return emptyList()
+        val out = ArrayList<Complaint>()
+        for (i in 0 until store.length()) {
+            val o = store.optJSONObject(i) ?: continue
+            val text = o.text("message").trim()
+            if (BEGINS.containsMatchIn(text)) { out.clear(); continue }
+            if (o.text("type") == "command" || !text.startsWith("!!")) continue
+            val said = words(text.lines().joinToString(" ") { it.trim().removePrefix("!!").trim() }.trim())
+            if (said.isEmpty() || said.startsWith("Unknown command", ignoreCase = true)) continue
+            if (out.lastOrNull()?.text != said) out.add(Complaint(said, o.num("time") ?: 0.0))
+        }
+        return out.takeLast(most)
+    }
+
+    /**
+     * Creality's firmware says its errors as data: {"code":"key839","msg":"filament error, ...","values":[1,"A"]}.
+     * Here in words, with the place in the filament box where it names one, and the number its screen and its help
+     * pages know the error by (2839 for key839). Some of its lines aren't quite well-formed ({"code":"key61, "msg":…),
+     * so what a strict reading can't take is picked out piece by piece. Anything else is Klipper's own sentence and
+     * stays as it is.
+     */
+    fun words(raw: String): String {
+        if (!raw.startsWith("{")) return raw
+        val o = runCatching { org.json.JSONObject(raw) }.getOrNull()
+        val said = o?.text("msg") ?: MSG.find(raw)?.groupValues?.get(1)?.replace("\\\"", "\"")?.replace("\\'", "'") ?: return raw
+        val msg = said.trim().trimEnd('.').replaceFirstChar { it.uppercase() }
+        if (msg.isEmpty()) return raw
+        val v = o?.optJSONArray("values") ?: VALUES.find(raw)?.let { runCatching { org.json.JSONArray(it.groupValues[1]) }.getOrNull() }
+        // a box and one of its four places, as in "1A"
+        val place = if (v != null && v.length() == 2 && v.opt(0) is Int && SLOT.matches(v.optString(1))) ": box ${v.optInt(0)}, slot ${v.optString(1).uppercase()}" else ""
+        val code = (o?.text("code") ?: CODE.find(raw)?.groupValues?.get(1)).orEmpty().trim()
+        val number = KEY.matchEntire(code)?.let { "error 2" + it.groupValues[1] } ?: code
+        return msg + place + if (number.isEmpty()) "" else " ($number)"
+    }
+}
+
 /**
  * A value a macro takes. [default]: what the macro goes by when it isn't given, as its author wrote it; null when the
  * macro doesn't say, and [reckoned] when it works the default out itself.

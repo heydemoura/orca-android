@@ -135,10 +135,10 @@ object PrintWatch {
             !same(st.file) || st.job == "standby" -> stop(ctx)   // it does something else by now: nothing to say about this one
             st.job == "complete" -> over("$name is printed", (st.totalSeconds.takeIf { it > 0 } ?: st.printSeconds).let { if (it > 0) "It took ${span(it)}." else "It can be taken off the bed." })
             st.job == "cancelled" -> over("$name was cancelled", if (st.printSeconds >= 60) "It stopped after ${span(st.printSeconds)}." else if (host.type == HostType.Bambu) "The print is over." else "It stopped right after it began.")
-            st.job == "error" -> over("$name was stopped by an error", st.jobMessage.ifEmpty { "Have a look at the printer." })
+            st.job == "error" -> over("$name was stopped by an error", st.why.ifEmpty { "Have a look at the printer." })
             st.paused -> {
                 // a pause waits for someone (a filament that ran out, a change by hand): said once each time
-                if (!job.optBoolean("paused")) WorkService.tellPrint(ctx, "$name is paused", st.jobMessage.ifEmpty { "The printer is waiting. It may need filament." })
+                if (!job.optBoolean("paused")) WorkService.tellPrint(ctx, "$name is paused", st.why.ifEmpty { "The printer is waiting. It may need filament." })
                 keep { put("paused", true); put("seen", true); remove("silent") }
                 PrintLive.show(ctx, name, st, null, about(moon, file)?.picture)
                 schedule(ctx, LONGEST)

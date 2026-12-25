@@ -133,7 +133,7 @@ class PrintLive : Service() {
                 else -> listOfNotNull(percent?.let { "$it %" }, left?.let { "${PrintWatch.span(it)} left" }).joinToString(" · ").ifEmpty { "Printing" }
             }
             val text = when {
-                st.paused -> listOfNotNull(st.jobMessage.ifEmpty { "The printer is waiting" }, layer).joinToString(" · ")
+                st.paused -> listOfNotNull(st.why.ifEmpty { "The printer is waiting" }, layer).joinToString(" · ")
                 !begun -> st.nozzle?.takeIf { it.heating }?.let { "Nozzle at ${it.now.toInt()} of ${it.target!!.toInt()} °C" } ?: "The print is about to begin"
                 left != null -> listOfNotNull("Done around ${clock(ctx, left)}", layer).joinToString(" · ")
                 else -> layer?.replaceFirstChar(Char::uppercase) ?: "Printing"

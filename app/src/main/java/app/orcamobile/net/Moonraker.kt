@@ -3,8 +3,11 @@ package app.orcamobile.net
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A spool in a printer's filament box: its place (the tool number it prints as, from 0), and what the printer knows of it. */
-data class Spool(val place: Int, val label: String, val material: String, val color: Int?)
+/**
+ * A spool in a printer's filament box: its place (the tool number it prints as, from 0), and what the printer knows of it.
+ * [unsure]: the printer can't say what the place holds, nor whether it holds anything.
+ */
+data class Spool(val place: Int, val label: String, val material: String, val color: Int?, val unsure: Boolean = false)
 
 /** On a printer with two nozzles: the left or the right one, by the numbers Orca's filaments are shared out with. */
 object Side {
@@ -118,16 +121,67 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
         val fanNow = st.optJSONObject(fan ?: "")?.let { f -> listOf("speed", "value").map { f.optDouble(it, Double.NaN) }.firstOrNull { !it.isNaN() } }
         val moves = st.optJSONObject("gcode_move"); val head = st.optJSONObject("toolhead")
         fun JSONObject.number(key: String) = optDouble(key, Double.NaN).takeIf { !it.isNaN() }?.toFloat()
+        // Creality's firmware words the job's own note as it words its errors: as data
+        val note = KlipperSays.words(job.optString("message").trim().removePrefix("!!").trim())
         return PrinterStatus(
-            name ?: "", klippy, "", state, job.optString("message").trim(), job.optString("filename"),
+            name ?: "", klippy, "", state, note, job.optString("filename"),
             progress?.toFloat()?.coerceIn(0f, 1f), job.optDouble("print_duration", 0.0), job.optDouble("total_duration", 0.0),
             layer, layers?.takeIf { it > 0 }, heat(st.optJSONObject("extruder")), heat(st.optJSONObject("heater_bed")), heat(st.optJSONObject(chamber ?: "")),
             fanNow?.toFloat()?.coerceIn(0f, 1f), moves?.number("speed_factor"),
             moves?.number("extrude_factor"), moves?.optJSONArray("homing_origin")?.optDouble(2, Double.NaN)?.takeIf { !it.isNaN() }?.toFloat(),
             head?.optString("homed_axes").orEmpty(), moves?.optJSONArray("gcode_position")?.takeIf { it.length() >= 3 }?.let { a -> List(3) { a.optDouble(it, 0.0).toFloat() } },
             st.optJSONObject(light ?: "")?.number("value")?.let { it > 0f }, chamber?.startsWith("heater_generic ") == true,
+            // what stopped a job is its note already: not said twice
+            complaints = if (state == "paused" || state == "error") complaints(state + " " + job.optString("filename")).filter { !it.text.equals(note, ignoreCase = true) } else emptyList(),
         )
     }
+
+    private var said: List<Complaint> = emptyList()
+    private var saidOf = ""
+    private var saidAt = 0L
+
+    /**
+     * What the printer complained of since the job began: a filament box that can't feed and the like, which Klipper
+     * puts on its console and nowhere else. Read again every few seconds at most while the job is held up.
+     */
+    private fun complaints(job: String): List<Complaint> {
+        val now = System.nanoTime()
+        if (job == saidOf && now - saidAt < AGAIN) return said
+        if (job != saidOf) said = emptyList()
+        runCatching { KlipperSays.complaints(result("/server/gcode_store?count=400").optJSONArray("gcode_store")) }.onSuccess { said = it }
+        saidOf = job; saidAt = now
+        return said
+    }
+
+    private var resumeMacro: String? = null
+
+    /**
+     * Creality's firmware lifts the head when it pauses a print, notes by how much, and its RESUME lowers the head by
+     * that much again from wherever it stands by then. When the print paused while it was still starting, or the head
+     * was moved meanwhile, that ends below the bed: the printer refuses the move ("Move out of range") or, when it is
+     * only a little way down, makes it. Reckoned as the printer's own macro does, and only for a printer whose macro
+     * does it this way.
+     */
+    override fun cantResume(): String? = runCatching {
+        val all = objects()
+        if ("gcode_macro PRINTER_PARAM" !in all || "gcode_macro RESUME" !in all) return null
+        val macro = resumeMacro ?: result("/printer/objects/query?configfile=settings").getJSONObject("status").getJSONObject("configfile").getJSONObject("settings")
+            .optJSONObject("gcode_macro resume")?.text("gcode").orEmpty().also { resumeMacro = it }
+        if (!LOWERS.containsMatchIn(macro)) return null
+        val st = result("/printer/objects/query?" + listOf("gcode_macro PRINTER_PARAM", "gcode_move").joinToString("&") { http.enc(it) }).getJSONObject("status")
+        // "|int" in the macro: the whole millimetres of the lift, of which the last two are left to the printer's own way back
+        val lift = st.optJSONObject("gcode_macro PRINTER_PARAM")?.num("z_safe_pause")?.toInt() ?: return null
+        if (lift <= 2) return null
+        val moves = st.optJSONObject("gcode_move") ?: return null
+        val z = (moves.optJSONArray("position") ?: moves.optJSONArray("gcode_position"))?.optDouble(2, Double.NaN)?.takeIf { !it.isNaN() } ?: return null
+        val down = lift - 2
+        val end = z - down
+        if (end >= 0) return null
+        fun mm(v: Double) = String.format(java.util.Locale.US, "%.1f", v)
+        "To go on, the printer lowers the nozzle by $down mm: that is how far it lifted it when the print paused. But the nozzle now stands only " +
+            "${mm(z)} mm above the bed, so the move would end ${mm(-end)} mm below it. " +
+            "This happens when a print pauses while it is still starting, or when the head was moved during the pause."
+    }.getOrNull()
 
     /** What the printer keeps about one of its G-code files, or null when it knows nothing of it. */
     override fun file(name: String): JobFile? = runCatching {
@@ -331,10 +385,12 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
             val ids = t.optJSONArray("material_type"); val colours = t.optJSONArray("color_value")
             for (slot in 0 until 4) {
                 val id = ids?.optString(slot).orEmpty()
-                val material = CFS_MATERIALS[id] ?: named[id]?.takeIf { it.isNotBlank() } ?: continue
+                // "unknown": the box can't say what that place holds. A K1 Max said it of a place whose spool had run out
+                // and was being loaded again; a box that isn't there says "-1" of all its places.
+                val material = CFS_MATERIALS[id] ?: named[id]?.takeIf { it.isNotBlank() } ?: if (id.equals("unknown", true)) "" else continue
                 // six digits of colour behind a leading zero
                 val c = colours?.optString(slot).orEmpty().let { if (it.length == 7 && it[0] == '0') it.drop(1) else it }
-                spools.add(Spool((tray - 1) * 4 + slot, "$tray${'A' + slot}", material, colour(c)))
+                spools.add(Spool((tray - 1) * 4 + slot, "$tray${'A' + slot}", material, colour(c), unsure = material.isEmpty()))
             }
         }
         if (boxes == 0) null else FilamentBox(FilamentBox.CFS, boxes * 4, spools)
@@ -350,6 +406,10 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
 
     companion object {
         private const val LONG = 60 * 60 * 1000
+        /** How long an answer about the job's complaints is good for, nanoseconds. */
+        private const val AGAIN = 6_000_000_000L
+        /** Creality's RESUME: "{% set z_resume_move = printer['gcode_macro PRINTER_PARAM'].z_safe_pause|int %} … G91 / G1 Z-{z_resume_move}". */
+        private val LOWERS = Regex("z_safe_pause[\\s\\S]*?G1\\s+Z-\\{\\s*z_resume_move\\s*\\}")
         private val HEAT = Regex("^(ok\\s+)?(B|C|T\\d*):\\s*-?\\d")
         private val STANDARD = Regex("[GMT]\\d+(\\.\\d+)?|PAUSE|RESUME|CANCEL_PRINT", RegexOption.IGNORE_CASE)
         private val LIGHT = Regex("(^|_)(led|light|lights|caselight|case_light|chamber_light)$", RegexOption.IGNORE_CASE)

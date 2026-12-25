@@ -5055,7 +5055,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             val box = known ?: printerSpools()
             when {
                 box == null -> toast = "The printer reports no filament box, or didn't answer"
-                box.spools.isEmpty() -> toast = "${box.kind}: nothing is loaded"
+                box.spools.none { !it.unsure } -> toast = if (box.spools.isEmpty()) "${box.kind}: nothing is loaded" else "${box.kind}: it can't say what it holds"
                 !coreReady -> toast = coreStatus
                 else -> spoolOffer = SpoolOffer(box, spoolPlan(box))
             }
@@ -5064,12 +5064,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     /** Makes the plate's filaments those of the printer: slot 1 is its first place, and so on. */
     fun useSpools(offer: SpoolOffer) {
-        val top = offer.plan.filter { it.spool != null }.maxOfOrNull { it.place } ?: return
+        val top = offer.plan.filter { it.spool?.unsure == false }.maxOfOrNull { it.place } ?: return
         // an empty place before a loaded one keeps its number: the slot that stands for it gets the first filament's preset
         while (slots.size <= top && slots.size < MAX_SLOTS) slots.add(FilamentSlot(slots[0].preset, SLOT_COLORS[slots.size % SLOT_COLORS.size]))
         for (p in offer.plan) {
             val slot = slots.getOrNull(p.place) ?: continue
-            val spool = p.spool ?: continue
+            val spool = p.spool?.takeIf { !it.unsure } ?: continue
             // edits belong to the preset they were made on
             if (p.kind == "picked" && p.preset.isNotEmpty() && p.preset != slot.preset) { slot.preset = p.preset; slot.overrides.clear() }
             spool.color?.let { slot.color = it }
@@ -5112,6 +5112,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             when {
                 p == null -> "Filament ${i + 1} has no place in the printer's ${box.kind}."
                 spool == null -> "Filament ${i + 1}: nothing is loaded in ${box.label(i)}."
+                spool.unsure -> "Filament ${i + 1}: the printer can't say what ${box.label(i)} holds. Its screen shows whether a spool is in there."
                 p.kind != "kept" -> "Filament ${i + 1} is ${p.have.ifEmpty { "another material" }} here, and ${box.label(i)} holds ${spool.material}."
                 else -> null
             }

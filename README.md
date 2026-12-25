@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.45.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.45.1).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -289,6 +289,17 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   none, switched on by hand; the printer's own words when it is starting, stopped or in error, with a button to
   restart or reconnect it, and a plain message when nothing answers; a link to the printer's own web page. The printer is
   asked every two seconds while the page is on screen.
+  * **Why a print waits**: a Klipper printer that pauses a print by itself says why on its console and nowhere
+    else (a filament box that could not feed, a sensor that tripped). While a print is paused or stopped, the page
+    and the notification show what the printer complained of since that print began, the latest last. Creality's
+    coded lines (`{"code":"key836","msg":…,"values":[1,"A"]}`) are put in words, with the box and slot they name
+    and the number the printer's screen shows (2836).
+  * **Resume is checked first on a Creality printer**: its firmware lifts the nozzle when it pauses, notes by how
+    much, and its own resume lowers the nozzle by that much again from wherever it stands. After a pause while the
+    print was still starting, the nozzle is back at the bed by then, and the printer answers "Move out of range",
+    or drives the nozzle into the bed when the way down is short. The app reckons that move as the printer's macro
+    does, and when it would end below the bed it says so and offers to cancel instead of sending Resume. Printers
+    whose resume doesn't work this way are not asked.
   * **Controls** (`ui/PrinterControls.kt`), folded away until wanted: fan, light and the emergency stop (asked
     first); speed, flow and the nozzle's height in 0.02 mm steps while it prints; homing, moving the head and letting
     go of the motors while it doesn't.
@@ -346,7 +357,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   gets the preset the plate already prints that material with, else the one last chosen for it by hand, else
   Orca's generic one for this printer, and every slot takes its spool's colour. What would change is shown
   first. Before a print starts, the Print dialog says which of the filaments the plate uses the printer does not
-  hold (another material, an empty place, no such place).
+  hold (another material, an empty place, no such place). A place of a CFS that the box itself reports as
+  unknown shows as "not known" and is left out of "Use them on the plate"; the Print dialog says so of a
+  filament that prints from it.
 * **Changing printer keeps the materials**: a filament whose preset the new printer does not have becomes one
   of the same material there (the desktop does the same), rather than the printer's default.
 * **Long jobs go on out of sight** (`Work.kt`): a slice or an upload continues with the screen off or another
@@ -598,6 +611,13 @@ three of six patterns became a table, and the next slice of the plate changed it
 A single result afterwards switches the table off. A batch of 20 patterns became plates of 12 and 8, and one of 26 two plates
 of 13, each with the right speeds and accelerations in its G-code; a value typed in for the first plate was still there after
 the app was closed and the second plate sliced.
+Why a paused print waits, and the check before Resume (0.45.1), were checked against the same simulator replaying the console,
+the resume macro and the filament box of a real K1 Max with a CFS whose box could not feed at the start of a print (read from
+the printer, nothing sent to it): each of its three failed tries shows the box's error in words on the page and in the
+notification; Resume explains and sends nothing when the nozzle stands 2 mm above the bed and the printer would lower it by 37,
+and when the way down would end 7 mm inside the bed; it goes through after an ordinary pause and on a printer without that
+macro. A place the box reports as unknown shows as "not known" on the page, in "Use them on the plate" and in the Print dialog.
+None of it was tried on the real printer.
 Following a print in the notifications (0.45.0) was checked on the VM (Android 13) with a simulated Klipper printer: sent with the
 phone put away and the screen off before the upload was through, paused and resumed, the printer off and back, the app swiped
 away and updated meanwhile, hidden, switched off, and a tap with another printer connected by then. That Android 16 takes the
