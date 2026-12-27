@@ -24,7 +24,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 ## Status
 
 > [!NOTE]
-> **Early preview (0.45.0).** It works end to end, from opening a model to a finished print, but it is young:
+> **Early preview (0.46.0).** It works end to end, from opening a model to a finished print, but it is young:
 > there is no Play Store listing yet. **Download the APK from [Releases](https://github.com/heydemoura/orca-android/releases/latest)**
 > (arm64 phones) and allow installing from your browser or file manager when Android asks.
 
@@ -44,7 +44,7 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
 | Printers | Every printer, filament and process profile bundled with OrcaSlicer 2.5.4, plus presets brought in from the desktop. |
 | Model files | STL, STEP, OBJ, 3MF (with painting, parts, modifiers and project settings) and AMF. G-code opens into the preview. |
 | Sending prints | Klipper/Moonraker, OctoPrint, PrusaLink, Duet, and Bambu Lab printers in LAN Only and Developer Mode, over the local network. |
-| Printer page | Status, progress, pause, resume, cancel, the files on the printer, and the print followed in the notifications until it ends, for all five. Temperatures, fan, speed and moving the head on all but PrusaLink; flow and emergency stop on Klipper, OctoPrint and Duet; the camera for all, except the bigger Bambu Lab printers; the spools in an AMS; macros with their values on Klipper and Duet; the console on Klipper, OctoPrint and Duet; the print history, the spools in a CFS or similar unit and Spoolman on Klipper. |
+| Printer page | Status, progress, pause, resume, cancel, the files on the printer, and the print followed in the notifications until it ends, for all five. Temperatures, fan, speed and moving the head on all but PrusaLink; flow and emergency stop on Klipper, OctoPrint and Duet; the camera for all, except the bigger Bambu Lab printers; the spools in an AMS; macros with their values on Klipper and Duet; the console on Klipper, OctoPrint and Duet; the print history, the spools in a CFS or similar unit and Spoolman on Klipper. While nothing prints, a page to control the printer by hand: with the Z offset, its test with a sheet of paper, and the bed measured and shown on Klipper. |
 | Multi-material | Up to 16 filament slots, painted colours, prime tower and purge volumes, as on the desktop. |
 | Projects | Saved on the phone, and shared or exported as 3MF files the desktop opens. |
 
@@ -289,9 +289,34 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   none, switched on by hand; the printer's own words when it is starting, stopped or in error, with a button to
   restart or reconnect it, and a plain message when nothing answers; a link to the printer's own web page. The printer is
   asked every two seconds while the page is on screen.
-  * **Controls** (`ui/PrinterControls.kt`), folded away until wanted: fan, light and the emergency stop (asked
-    first); speed, flow and the nozzle's height in 0.02 mm steps while it prints; homing, moving the head and letting
-    go of the motors while it doesn't.
+  * **Why a print waits**: a Klipper printer that pauses a print by itself says why on its console and nowhere
+    else (a filament box that could not feed, a sensor that tripped). While a print is paused or stopped, the page
+    and the notification show what the printer complained of since that print began, the latest last. Creality's
+    coded lines (`{"code":"key836","msg":…,"values":[1,"A"]}`) are put in words, with the box and slot they name
+    and the number the printer's screen shows (2836).
+  * **Resume is checked first on a Creality printer**: its firmware lifts the nozzle when it pauses, notes by how
+    much, and its own resume lowers the nozzle by that much again from wherever it stands. After a pause while the
+    print was still starting, the nozzle is back at the bed by then, and the printer answers "Move out of range",
+    or drives the nozzle into the bed when the way down is short. The app reckons that move as the printer's macro
+    does, and when it would end below the bed it says so and offers to cancel instead of sending Resume. Printers
+    whose resume doesn't work this way are not asked.
+  * **Controls** (`ui/PrinterControls.kt`) while it prints, folded away until wanted: fan, light, the emergency stop
+    (asked first), speed, flow and the nozzle's height in 0.02 mm steps.
+  * **Control the printer** (`ui/PrinterBench.kt`, `ui/BedMesh.kt`, `net/Bench.kt`) while it doesn't print, a page with an
+    emergency stop that doesn't ask, and that closes when a print begins:
+    * **Move**: homing (all axes, or one), the head and the bed in steps of 0.1 to 50 mm and never past the printer's own
+      limits, the head sent to a place by a tap on the plate, filament pushed out or pulled back once the nozzle is hot
+      enough, the motors let go. A Bambu Lab printer homes all its axes together and has no filament buttons.
+    * **Heat**: nozzle and bed for PLA, PETG or ABS with one tap or each by itself, everything off, and on Klipper every
+      fan by itself. Creality's fans are pins that only turn from a certain strength on: the percentages are those of its M106.
+    * **Z offset** (Klipper; on a Duet only the steps): in steps of 0.01 and 0.05 mm, or found with a sheet of paper. The nozzle
+      comes to 2 mm over the middle of the plate, with the mesh in use, and is lowered by hand until the paper drags; that
+      height becomes the zero. Saved in the printer's configuration where it has a probe or an end stop to keep it with. A
+      printer that finds the bed with its nozzle, as Creality's K1 does, forgets it at a restart: the app then offers to set it again.
+    * **Bed** (Klipper): the bed measured at the heat it is printed at, through the printer's own G29 where it has one that
+      measures, and shown as a landscape to turn or from above with its numbers; the meshes the printer keeps; saving; bringing
+      several Z motors or a gantry level; how far to turn each bed screw (`screws_tilt_adjust`).
+    Not in: the mesh and the paper test on OctoPrint, Duet and Bambu Lab, eddy current probes' own calibration.
   * **What each system lets the app do** (`net/Printer.kt`, one class for each: `Moonraker.kt`, `OctoPrint.kt`,
     `PrusaLink.kt`, `Duet.kt`). PrusaLink shows temperatures and controls the job, and lets nobody set a temperature or
     move the head. OctoPrint doesn't say how fast the fan turns, which speed is set or whether the axes are homed: a dash
@@ -346,7 +371,9 @@ Orca's bundled printer, filament and process profiles, behind a touch-first Jetp
   gets the preset the plate already prints that material with, else the one last chosen for it by hand, else
   Orca's generic one for this printer, and every slot takes its spool's colour. What would change is shown
   first. Before a print starts, the Print dialog says which of the filaments the plate uses the printer does not
-  hold (another material, an empty place, no such place).
+  hold (another material, an empty place, no such place). A place of a CFS that the box itself reports as
+  unknown shows as "not known" and is left out of "Use them on the plate"; the Print dialog says so of a
+  filament that prints from it.
 * **Changing printer keeps the materials**: a filament whose preset the new printer does not have becomes one
   of the same material there (the desktop does the same), rather than the printer's default.
 * **Long jobs go on out of sight** (`Work.kt`): a slice or an upload continues with the screen off or another
@@ -598,6 +625,19 @@ three of six patterns became a table, and the next slice of the plate changed it
 A single result afterwards switches the table off. A batch of 20 patterns became plates of 12 and 8, and one of 26 two plates
 of 13, each with the right speeds and accelerations in its G-code; a value typed in for the first plate was still there after
 the app was closed and the second plate sliced.
+Controlling the printer by hand (0.46.0) was checked with the real Klipper and Moonraker on two virtual printers (a probe, an end
+stop), and with a stand-in that has the macros, fans, limits and bed mesh of a real K1 Max (read from it, nothing sent to it):
+homing, moves refused past the limits or before homing, going to a place, filament refused by a cold nozzle, fans, the paper
+test with and without a mesh, the offset saved over a restart, the bed measured and the mesh saved, the screws, the emergency stop, a
+print that begins while the page is open. In light and dark, with large text, upright, sideways and at the size of an unfolded
+phone. None of it was tried on a real printer; levelling several Z motors or a gantry was not run at all.
+Why a paused print waits, and the check before Resume (0.45.1), were checked against the same simulator replaying the console,
+the resume macro and the filament box of a real K1 Max with a CFS whose box could not feed at the start of a print (read from
+the printer, nothing sent to it): each of its three failed tries shows the box's error in words on the page and in the
+notification; Resume explains and sends nothing when the nozzle stands 2 mm above the bed and the printer would lower it by 37,
+and when the way down would end 7 mm inside the bed; it goes through after an ordinary pause and on a printer without that
+macro. A place the box reports as unknown shows as "not known" on the page, in "Use them on the plate" and in the Print dialog.
+None of it was tried on the real printer.
 Following a print in the notifications (0.45.0) was checked on the VM (Android 13) with a simulated Klipper printer: sent with the
 phone put away and the screen off before the upload was through, paused and resumed, the printer off and back, the app swiped
 away and updated meanwhile, hidden, switched off, and a tap with another printer connected by then. That Android 16 takes the

@@ -14,7 +14,7 @@ import java.util.Locale
  * only when the counter it keeps for that part has moved, the way its own web page does it.
  */
 class Duet(cfg: HostConfig) : Printer(cfg) {
-    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.NozzleHeight, Can.Move, Can.Stop, Can.Macros, Can.Console)
+    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.NozzleHeight, Can.Move, Can.Stop, Can.Macros, Can.Console, Can.HomeEach, Can.Push)
     override val afterStop = "The board has to be reset before the printer does anything again."
     private var connected = false
     private var alone = true
@@ -195,6 +195,9 @@ class Duet(cfg: HostConfig) : Printer(cfg) {
     override fun nudgeZ(mm: Float) = gcode("M290 S${plain(mm)}")
     override fun home() = gcode("G28")
     override fun move(axis: Char, mm: Float) = gcode("M120\nG91\nG1 ${axis.uppercaseChar()}${plain(mm)} F${if (axis == 'z') 600 else 6000}\nM121")
+    override fun home(axes: String) = gcode("G28 " + axes.uppercase().toList().joinToString(" "))
+    override fun push(mm: Float) = gcode("M120\nM83\nG1 E${plain(mm)} F300\nM121")
+    override fun clearZ() = gcode("M290 R0 S0")
     override fun motorsOff() = gcode("M84")
     // the board is gone the moment it carries these out: no answer is the answer
     override fun emergencyStop() = last("M112")

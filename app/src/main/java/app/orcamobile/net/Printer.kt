@@ -8,6 +8,9 @@ data class Heat(val now: Float, val target: Float?) {
 /** Why a printer that answers can't be used right now, and what the page offers to do about it ([fix], shown as [fixing] while it is done). */
 data class Stopped(val title: String, val after: String, val fix: String? = null, val fixing: String = "")
 
+/** Something a printer complained of while it was at a job, in its own words tidied up. [time] in seconds since 1970, by the printer's clock. */
+data class Complaint(val text: String, val time: Double)
+
 /** What a printer says it is doing: as much as it takes to keep an eye on a print from a phone. */
 data class PrinterStatus(
     val name: String,
@@ -46,7 +49,15 @@ data class PrinterStatus(
     /** Seconds to go by the printer's own reckoning, where it has one. */
     val left: Double? = null,
     val stopped: Stopped? = null,
+    /** What the printer complained of since the job began, the latest last: told while the job is held up, where the printer keeps such a record. */
+    val complaints: List<Complaint> = emptyList(),
 ) {
+    /**
+     * Why the job is held up, as far as the printer says: its own note on the job, else what it complained of last,
+     * when that was within the hour. Older than that it was more likely got over, and the job waits for something else;
+     * a printer whose clock is off isn't quoted either.
+     */
+    val why: String get() = jobMessage.ifEmpty { complaints.lastOrNull()?.takeIf { kotlin.math.abs(System.currentTimeMillis() / 1000.0 - it.time) < 3600 }?.text.orEmpty() }
     val ready: Boolean get() = health == "ready"
     val printing: Boolean get() = ready && job == "printing"
     val paused: Boolean get() = ready && job == "paused"
@@ -74,7 +85,14 @@ data class PastPrint(val name: String, val end: End, val began: Double, val seco
 }
 
 /** What can be changed on a printer from its page. The systems differ in what they let others do. */
-enum class Can { Heat, Fan, Speed, Flow, NozzleHeight, Move, Stop, Macros, History, Console }
+enum class Can {
+    Heat, Fan, Speed, Flow, NozzleHeight, Move, Stop, Macros, History, Console,
+    /** One axis homed at a time. */ HomeEach,
+    /** The head sent to a place on the plate. */ GoTo,
+    /** Filament pushed out or pulled back by the millimetre. */ Push,
+    /** The height of the nozzle found with a sheet of paper. */ PaperTest,
+    /** The bed measured and shown. */ Level,
+}
 
 /**
  * A printer on the network: what it is doing and what it can be told to do. One of these for each kind of [HostType].
@@ -124,6 +142,12 @@ abstract class Printer(protected val cfg: HostConfig) {
     /** The spools it looks after, those put away left out. */
     open fun keptSpools(): List<KeptSpool> = emptyList()
 
+    /**
+     * Why resuming now would go wrong, in words for whoever stands at the printer; null when nothing speaks against
+     * it. Also null when the printer can't be asked: resuming is then left to the printer, as it always was.
+     */
+    open fun cantResume(): String? = null
+
     // ---------------- commands ----------------
     abstract fun pause()
     abstract fun resume()
@@ -141,6 +165,37 @@ abstract class Printer(protected val cfg: HostConfig) {
     open fun nudgeZ(mm: Float) = no()
     open fun setLight(on: Boolean) = no()
     open fun home() = no()
+    /** Homes only [axes], as in "xy". */
+    open fun home(axes: String) = home()
+    /** Sends the head to a place over the plate, lifted first when it is so low that it could scratch it. */
+    open fun goTo(x: Float, y: Float) = no()
+    /** Pushes [mm] of filament out of the nozzle, or pulls it back when that is negative. */
+    open fun push(mm: Float) = no()
+    /** Changes the height offset by [mm] while nothing prints: it counts from the next move on, and nothing moves now. */
+    open fun shiftZ(mm: Float) = nudgeZ(mm)
+    open fun clearZ() = no()
+    /** Everything that heats, off. */
+    open fun heatersOff() { setNozzle(0); setBed(0) }
+    open fun setFan(fan: Fan, share: Float) = setFan(share)
+
+    /** What can be done by hand on a printer that isn't printing, as it stands now; null where the app doesn't know more than [status] says. */
+    open fun bench(): Bench? = null
+    /** Homes, and brings the nozzle to [PAPER_START] mm over the middle of the plate. Takes a minute or two. */
+    open fun paperStart() = no()
+    /** The height the nozzle stands at now becomes the zero; it is lifted off the paper. Returns the offset that comes to. */
+    open fun paperDone(): Float { no(); return 0f }
+    /** Lifts the nozzle and leaves the offset as it was. */
+    open fun paperStop() = no()
+    /** Writes the height offset into the printer's configuration, which restarts Klipper. */
+    open fun keepZ() = no()
+    /** Measures the bed, at [bed] degrees unless that is 0. Takes minutes. */
+    open fun measureBed(bed: Int) = no()
+    /** Runs [Bench.straightens]. */
+    open fun straighten() = no()
+    open fun measureScrews() = no()
+    open fun useMesh(name: String?) = no()
+    /** Writes what Klipper has in its memory only into its configuration, which restarts it. */
+    open fun keepConfig() = no()
     open fun move(axis: Char, mm: Float) = no()
     open fun motorsOff() = no()
     open fun emergencyStop() = no()
@@ -169,6 +224,11 @@ abstract class Printer(protected val cfg: HostConfig) {
             HostType.Duet -> Duet(cfg)
             HostType.Bambu -> Bambu(cfg)
         }
+
+        /** How high over the plate the paper test begins. */
+        const val PAPER_START = 2f
+        /** Below this no filament goes through a nozzle, where the printer doesn't say otherwise. */
+        const val SOFT_FROM = 170
 
         /** For a printer that doesn't say how hot it may get. */
         internal val CAUTIOUS = HeatLimits(260, 100, null, told = false)

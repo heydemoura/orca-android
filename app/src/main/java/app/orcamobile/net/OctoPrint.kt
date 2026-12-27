@@ -9,7 +9,7 @@ import org.json.JSONObject
  * shown until a print starts or ends; otherwise the page says it isn't known.
  */
 class OctoPrint(cfg: HostConfig) : Printer(cfg) {
-    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.Move, Can.Stop, Can.Console)
+    override val can = setOf(Can.Heat, Can.Fan, Can.Speed, Can.Flow, Can.Move, Can.Stop, Can.Console, Can.HomeEach, Can.Push)
     override val speeds = 50..200
     override val flows = 75..125
     override val guesses = true
@@ -105,6 +105,8 @@ class OctoPrint(cfg: HostConfig) : Printer(cfg) {
     override fun setSpeed(percent: Int) { http.post("/api/printer/printhead", JSONObject().put("command", "feedrate").put("factor", percent)); speed = percent / 100f }
     override fun setFlow(percent: Int) { http.post("/api/printer/tool", JSONObject().put("command", "flowrate").put("factor", percent)); flow = percent / 100f }
     override fun home() { http.post("/api/printer/printhead", JSONObject().put("command", "home").put("axes", JSONArray(listOf("x", "y", "z")))) }
+    override fun home(axes: String) { http.post("/api/printer/printhead", JSONObject().put("command", "home").put("axes", JSONArray(axes.lowercase().map { it.toString() }))) }
+    override fun push(mm: Float) { http.post("/api/printer/tool", JSONObject().put("command", "extrude").put("amount", plain(mm).toDouble())) }
     override fun move(axis: Char, mm: Float) { http.post("/api/printer/printhead", JSONObject().put("command", "jog").put(axis.lowercase(), plain(mm).toDouble())) }
     override fun motorsOff() = gcode("M84")
     override fun emergencyStop() = gcode("M112")

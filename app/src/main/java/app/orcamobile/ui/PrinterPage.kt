@@ -102,11 +102,14 @@ fun PrinterScreen(s: AppState) {
     // the name the printer gave last, kept while it doesn't answer
     var name by remember(moon) { mutableStateOf("") }
     var confirmCancel by remember { mutableStateOf(false) }
+    // why the printer can't go on with the paused print, once it was asked to
+    var noResume by remember(moon) { mutableStateOf<String?>(null) }
     var heating by remember { mutableStateOf<HeatSpot?>(null) }
     var files by remember { mutableStateOf(false) }
     var macros by remember { mutableStateOf(false) }
     var past by remember { mutableStateOf(false) }
     var console by remember { mutableStateOf(false) }
+    var bench by rememberSaveable { mutableStateOf(false) }
     var shelf by remember(moon) { mutableStateOf<Shelf?>(null) }
     var shelfAsked by remember(moon) { mutableIntStateOf(0) }
     var choosing by remember { mutableStateOf(false) }
@@ -170,13 +173,22 @@ fun PrinterScreen(s: AppState) {
             if (new.map { it.id } != eyes.map { it.id }) eyes = new
         }
     }
-    fun command(word: String, run: () -> Unit) {
+    fun command(word: String, done: (Boolean) -> Unit = {}, run: () -> Unit) {
         pending = word
         scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching(run) }
             r.exceptionOrNull()?.let { s.toast = it.message ?: "The printer didn't take that" }
             if (r.isSuccess && (word == "cancel" || word == "stop")) PrintWatch.forget(context.applicationContext)
-            pending = null; kick++
+            pending = null; kick++; done(r.isSuccess)
+        }
+    }
+
+    /** Asks the printer first whether it can go on from where its head stands; what it can't do is explained instead of tried. */
+    fun resume() {
+        pending = "resume"
+        scope.launch {
+            val why = withContext(Dispatchers.IO) { runCatching { moon.cantResume() }.getOrNull() }
+            if (why != null) { pending = null; noResume = why } else command("resume") { moon.resume() }
         }
     }
 
@@ -189,6 +201,12 @@ fun PrinterScreen(s: AppState) {
         }
     }
 
+    // by hand only what isn't at a job: once a print begins, or the printer stops, its own page says more
+    LaunchedEffect(st?.active, st?.ready) { if (st != null && (st.active || !st.ready)) bench = false }
+    if (bench && st != null) {
+        ControlPage(moon, name, st, pending, kick, { s.toast = it }, onBack = { bench = false }) { word, done, run -> command(word, done, run) }
+        return
+    }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.statusBars).clearOfSides()) {
         Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { s.closeDevice() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -220,7 +238,7 @@ fun PrinterScreen(s: AppState) {
                     }
                     else -> JobCard(st, file, pending,
                         onPause = { command("pause") { moon.pause() } },
-                        onResume = { command("resume") { moon.resume() } },
+                        onResume = { resume() },
                         onCancel = { confirmCancel = true },
                         told = told, onTell = { on -> tellMe(on) })
                 }
@@ -229,7 +247,8 @@ fun PrinterScreen(s: AppState) {
         val controls: @Composable () -> Unit = {
             if (st != null && st.ready) {
                 Temperatures(st, Can.Heat in moon.can) { heating = it }
-                if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History && it != Can.Console } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
+                if (!st.active && Can.Move in moon.can) ListRow("Control the printer", controlWords(moon), Icons.Outlined.OpenWith) { bench = true }
+                else if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History && it != Can.Console } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run = run) }
             }
             if (st != null) ListRow("Files on the printer", "Print one again, or make room", Icons.Outlined.Folder) { files = true }
             if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Bolt) { macros = true }
@@ -272,6 +291,21 @@ fun PrinterScreen(s: AppState) {
         choosing = false
         if (id != sh.state.active) command("spool") { try { moon.useSpool(id) } finally { shelfAsked++ } }
     } }
+    noResume?.let { why ->
+        AlertDialog(
+            onDismissRequest = { noResume = null },
+            icon = { Icon(Icons.Outlined.WarningAmber, null, tint = MaterialTheme.colorScheme.error) },
+            title = { Text("This print can't be resumed") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(why)
+                    Text("Resume on the printer's own screen may make the same move. Cancel the print, put right what paused it and start it again.")
+                }
+            },
+            confirmButton = { Button(onClick = { noResume = null; command("cancel") { moon.cancel() } }, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError)) { Text("Cancel the print") } },
+            dismissButton = { TextButton(onClick = { noResume = null }) { Text("Not now") } },
+        )
+    }
     if (confirmCancel) AlertDialog(
         onDismissRequest = { confirmCancel = false },
         icon = { Icon(Icons.Outlined.Cancel, null, tint = MaterialTheme.colorScheme.error) },
@@ -378,12 +412,14 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
     if (lines.isNotEmpty()) Column(Modifier.padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         for (l in lines) Text(l, style = MaterialTheme.typography.bodyMedium, color = if (st.job == "error") colors.error else colors.onSurface)
     }
+    if (!st.active) Complaints(st)
     if (st.active) {
         val more = buildList {
             st.fan?.let { add("Fan ${(it * 100).roundToInt()} %") }
             st.speed?.takeIf { kotlin.math.abs(it - 1f) > 0.005f }?.let { add("Speed ${(it * 100).roundToInt()} %") }
         }
         if (more.isNotEmpty()) Text(more.joinToString(" · "), Modifier.padding(top = 2.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+        Complaints(st)
         Row(Modifier.padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val idle = pending == null
             if (st.paused) Button(onClick = onResume, enabled = idle, modifier = Modifier.weight(1.3f), contentPadding = PaddingValues(vertical = 14.dp)) {
@@ -407,8 +443,31 @@ private fun JobCard(st: PrinterStatus, file: JobFile?, pending: String?, onPause
     }
 }
 
+/**
+ * What the printer complained of since the job began. A pause the printer made by itself has a reason, and it is on
+ * the printer's console, not in the job's own note: shown right above what can be done about the print.
+ */
 @Composable
-private fun Temperatures(st: PrinterStatus, settable: Boolean, onSet: (HeatSpot) -> Unit) {
+private fun Complaints(st: PrinterStatus) {
+    if (st.complaints.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.padding(top = 12.dp)) {
+        val tint = if (st.job == "error") colors.error else colors.tertiary
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.WarningAmber, null, Modifier.size(20.dp), tint = tint)
+            Spacer(Modifier.width(8.dp))
+            Text(if (st.complaints.size == 1) "The printer says" else "The printer said, the latest last", style = MaterialTheme.typography.titleSmall, color = tint)
+        }
+        val clock = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
+        for (c in st.complaints) Row(Modifier.padding(top = 6.dp)) {
+            if (c.time > 0) Text(clock.format(Date((c.time * 1000).toLong())), Modifier.padding(end = 8.dp), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            Text(c.text, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+internal fun Temperatures(st: PrinterStatus, settable: Boolean, onSet: (HeatSpot) -> Unit) {
     val heats = listOfNotNull(st.nozzle?.let { HeatSpot.Nozzle to it }, st.bed?.let { HeatSpot.Bed to it }, st.chamber?.let { HeatSpot.Chamber to it })
     if (heats.isEmpty()) return
     Row(Modifier.height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -582,8 +641,9 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?, Int?) -> U
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Filaments in the printer", style = MaterialTheme.typography.titleSmall)
-                val loaded = box.spools.size
-                Text("${box.kind} · " + (if (loaded == 0) "nothing loaded" else if (loaded == 1) "1 spool" else "$loaded spools"),
+                val loaded = box.spools.count { !it.unsure }; val unsure = box.spools.size - loaded
+                Text("${box.kind} · " + (if (loaded == 0 && unsure == 0) "nothing loaded" else if (loaded == 1) "1 spool" else "$loaded spools") +
+                    (if (unsure == 1) ", 1 place not known" else if (unsure > 1) ", $unsure places not known" else ""),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             IconButton(onClick = onAskAgain) { Icon(Icons.Outlined.Refresh, "Ask the printer again") }
@@ -597,13 +657,14 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?, Int?) -> U
                     val inUse = feeding?.holding(place) != null
                     val side = box.side(place)
                     // the holder's place comes after the box's: what is on it is put in by hand
-                    val feeds = mayFeed && spool != null && (inUse || place in box.fed && (feeding?.two != true || side != null))
+                    // a place the printer can't name isn't loaded from here: its own screen is where that is put right
+                    val feeds = mayFeed && spool != null && (inUse || !spool.unsure && place in box.fed && (feeding?.two != true || side != null))
                     Surface(Modifier.weight(1f).clip(RoundedCornerShape(14.dp)).then(if (feeds) Modifier.clickable(onClickLabel = if (inUse) "Unload it" else "Load it", role = Role.Button) { asked = place } else Modifier),
                         shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.surfaceContainerHighest, border = if (inUse) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null) {
                         Column(Modifier.padding(horizontal = 4.dp, vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            SpoolDot(spool?.color, loaded = spool != null, size = 26.dp)
+                            SpoolDot(spool?.color, loaded = spool != null, size = 26.dp, unsure = spool?.unsure == true)
                             Text(box.label(place), Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(spool?.material?.ifEmpty { "loaded" } ?: "empty", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            Text(if (spool?.unsure == true) "not known" else spool?.material?.ifEmpty { "loaded" } ?: "empty", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             if (side != null) Text(if (side == Side.EITHER) "both nozzles" else Side.name(side), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
@@ -625,7 +686,7 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?, Int?) -> U
             // with two holders the printer isn't told which of them is meant: that is for its own screen
             if (!feeding.two && feeding.held[0].other && mayFeed) TextButton(onClick = { asked = -1 }) { Text("Unload") }
         }
-        if (box.spools.isNotEmpty()) {
+        if (box.spools.any { !it.unsure }) {
             FilledTonalButton(onClick = { s.offerSpools(box) }, enabled = !s.spoolAsking, modifier = Modifier.padding(top = 12.dp).fillMaxWidth(), contentPadding = PaddingValues(vertical = 12.dp)) {
                 Icon(Icons.Outlined.Sync, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp)); Text("Use them on the plate")
             }
@@ -635,22 +696,27 @@ private fun SpoolsCard(s: AppState, box: FilamentBox, onFeed: ((Int?, Int?) -> U
     }
 }
 
-/** A spool's colour as the printer reports it; a ring for a place with nothing in it, a grey dot for a colour it doesn't say. */
+/** A spool's colour as the printer reports it; a ring for a place with nothing in it, a grey dot for a colour it doesn't say, a question mark for a place it can't name ([unsure]). */
 @Composable
-internal fun SpoolDot(color: Int?, loaded: Boolean, size: androidx.compose.ui.unit.Dp = 24.dp) {
+internal fun SpoolDot(color: Int?, loaded: Boolean, size: androidx.compose.ui.unit.Dp = 24.dp, unsure: Boolean = false) {
     val outline = MaterialTheme.colorScheme.outline
+    val filled = loaded && !unsure
     Box(
         Modifier.size(size).clip(CircleShape)
-            .background(if (!loaded) Color.Transparent else if (color != null) Color(color) else MaterialTheme.colorScheme.surfaceVariant)
-            .border(if (loaded) 1.dp else 1.5.dp, outline, CircleShape)
-    )
+            .background(if (!filled) Color.Transparent else if (color != null) Color(color) else MaterialTheme.colorScheme.surfaceVariant)
+            .border(if (filled) 1.dp else 1.5.dp, outline, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        // a place the printer can't name: neither a spool's colour nor an empty ring would be true
+        if (unsure) Icon(Icons.Outlined.QuestionMark, null, Modifier.size(size * 0.56f), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
 }
 
 /** What taking the printer's spools comes to, slot by slot, before anything changes. */
 @Composable
 fun SpoolsDialog(s: AppState, offer: SpoolOffer) {
     val box = offer.box
-    val top = offer.plan.filter { it.spool != null }.maxOfOrNull { it.place } ?: -1
+    val top = offer.plan.filter { it.spool?.unsure == false }.maxOfOrNull { it.place } ?: -1
     AlertDialog(
         onDismissRequest = { s.spoolOffer = null },
         icon = { Icon(Icons.Outlined.Sync, null) },
@@ -662,10 +728,10 @@ fun SpoolsDialog(s: AppState, offer: SpoolOffer) {
                 for (p in offer.plan) {
                     if (p.place > top && p.place >= s.slots.size) continue   // nothing there and no slot to speak of
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        SpoolDot(p.spool?.color, loaded = p.spool != null, size = 28.dp)
+                        SpoolDot(p.spool?.color, loaded = p.spool != null, size = 28.dp, unsure = p.spool?.unsure == true)
                         Spacer(Modifier.width(12.dp))
                         Column {
-                            Text("${box.label(p.place)} · ${p.spool?.material ?: "empty"}", style = MaterialTheme.typography.titleSmall)
+                            Text("${box.label(p.place)} · ${if (p.spool?.unsure == true) "not known" else p.spool?.material ?: "empty"}", style = MaterialTheme.typography.titleSmall)
                             Text(spoolWords(s, p, top), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
@@ -686,6 +752,7 @@ private fun spoolWords(s: AppState, p: SpoolPlan, top: Int): String {
     val mine = s.slots.getOrNull(p.place)?.preset.orEmpty()
     return when {
         p.spool == null -> if (exists) "Filament $n stays as it is." else "Filament $n is added so that the numbers stay in step."
+        p.spool.unsure -> if (exists) "The printer can't say what is there: filament $n stays as it is." else "The printer can't say what is there: filament $n is added so that the numbers stay in step."
         p.kind == "kept" -> "Filament $n keeps ${AppState.shortName(mine)} and takes the spool's colour."
         p.kind == "picked" && exists -> "Filament $n: ${AppState.shortName(p.preset)} in place of ${AppState.shortName(mine)}" +
             (if (s.slots[p.place].overrides.isNotEmpty()) ", whose edited settings go with it." else ".")
