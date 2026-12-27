@@ -109,6 +109,7 @@ fun PrinterScreen(s: AppState) {
     var macros by remember { mutableStateOf(false) }
     var past by remember { mutableStateOf(false) }
     var console by remember { mutableStateOf(false) }
+    var bench by rememberSaveable { mutableStateOf(false) }
     var shelf by remember(moon) { mutableStateOf<Shelf?>(null) }
     var shelfAsked by remember(moon) { mutableIntStateOf(0) }
     var choosing by remember { mutableStateOf(false) }
@@ -172,13 +173,13 @@ fun PrinterScreen(s: AppState) {
             if (new.map { it.id } != eyes.map { it.id }) eyes = new
         }
     }
-    fun command(word: String, run: () -> Unit) {
+    fun command(word: String, done: (Boolean) -> Unit = {}, run: () -> Unit) {
         pending = word
         scope.launch {
             val r = withContext(Dispatchers.IO) { runCatching(run) }
             r.exceptionOrNull()?.let { s.toast = it.message ?: "The printer didn't take that" }
             if (r.isSuccess && (word == "cancel" || word == "stop")) PrintWatch.forget(context.applicationContext)
-            pending = null; kick++
+            pending = null; kick++; done(r.isSuccess)
         }
     }
 
@@ -200,6 +201,12 @@ fun PrinterScreen(s: AppState) {
         }
     }
 
+    // by hand only what isn't at a job: once a print begins, or the printer stops, its own page says more
+    LaunchedEffect(st?.active, st?.ready) { if (st != null && (st.active || !st.ready)) bench = false }
+    if (bench && st != null) {
+        ControlPage(moon, name, st, pending, kick, { s.toast = it }, onBack = { bench = false }) { word, done, run -> command(word, done, run) }
+        return
+    }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).windowInsetsPadding(WindowInsets.statusBars).clearOfSides()) {
         Row(Modifier.fillMaxWidth().padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { s.closeDevice() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
@@ -240,7 +247,8 @@ fun PrinterScreen(s: AppState) {
         val controls: @Composable () -> Unit = {
             if (st != null && st.ready) {
                 Temperatures(st, Can.Heat in moon.can) { heating = it }
-                if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History && it != Can.Console } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run) }
+                if (!st.active && Can.Move in moon.can) ListRow("Control the printer", controlWords(moon), Icons.Outlined.OpenWith) { bench = true }
+                else if (moon.can.any { it != Can.Heat && it != Can.Macros && it != Can.History && it != Can.Console } || st.light != null) ControlsCard(st, moon, pending) { word, run -> command(word, run = run) }
             }
             if (st != null) ListRow("Files on the printer", "Print one again, or make room", Icons.Outlined.Folder) { files = true }
             if (st?.ready == true && Can.Macros in moon.can) ListRow("Macros", "Run one by hand", Icons.Outlined.Bolt) { macros = true }
@@ -459,7 +467,7 @@ private fun Complaints(st: PrinterStatus) {
 }
 
 @Composable
-private fun Temperatures(st: PrinterStatus, settable: Boolean, onSet: (HeatSpot) -> Unit) {
+internal fun Temperatures(st: PrinterStatus, settable: Boolean, onSet: (HeatSpot) -> Unit) {
     val heats = listOfNotNull(st.nozzle?.let { HeatSpot.Nozzle to it }, st.bed?.let { HeatSpot.Bed to it }, st.chamber?.let { HeatSpot.Chamber to it })
     if (heats.isEmpty()) return
     Row(Modifier.height(IntrinsicSize.Max), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

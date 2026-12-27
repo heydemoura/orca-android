@@ -97,13 +97,15 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
         val klippy = info.optString("klippy_state").ifBlank { "disconnected" }
         if (name == null) name = runCatching { result("/printer/info").optString("hostname") }.getOrNull()?.takeIf { it.isNotBlank() }
         if (klippy != "ready") {
+            // it comes back with the configuration it reads then
+            settings = null; limits = null; objects = null
             val why = runCatching { result("/printer/info").optString("state_message") }.getOrDefault("")
             return PrinterStatus(name ?: "", klippy, why.trim(), "standby", "", "", null, 0.0, 0.0, null, null, null, null, null, null, null, stopped = Stopped(klippyWords(klippy),
                 "Nothing can be printed until Klipper is ready again.", if (klippy == "shutdown" || klippy == "error") "Restart Klipper" else null, "Restarting…"))
         }
         val all = objects()
         val chamber = chamberKey(all); val fan = fanKey(all); val light = lightKey(all)
-        val asked = listOfNotNull("print_stats", "virtual_sdcard", "display_status", "extruder", "heater_bed", "gcode_move", "toolhead", chamber, fan, light)
+        val asked = listOfNotNull("print_stats", "virtual_sdcard", "display_status", "extruder", "heater_bed", "gcode_move", "toolhead", chamber, fan, light, PARAM.takeIf { fan == "output_pin fan0" && it in all })
         val st = result("/printer/objects/query?" + asked.joinToString("&") { http.enc(it) }).getJSONObject("status")
         val job = st.optJSONObject("print_stats") ?: JSONObject()
         val card = st.optJSONObject("virtual_sdcard") ?: JSONObject()
@@ -127,7 +129,7 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
             name ?: "", klippy, "", state, note, job.optString("filename"),
             progress?.toFloat()?.coerceIn(0f, 1f), job.optDouble("print_duration", 0.0), job.optDouble("total_duration", 0.0),
             layer, layers?.takeIf { it > 0 }, heat(st.optJSONObject("extruder")), heat(st.optJSONObject("heater_bed")), heat(st.optJSONObject(chamber ?: "")),
-            fanNow?.toFloat()?.coerceIn(0f, 1f), moves?.number("speed_factor"),
+            fanNow?.toFloat()?.coerceIn(0f, 1f)?.let { if (fan == "output_pin fan0") BenchText.fromPin(it, least(st.optJSONObject(PARAM), 0)) else it }, moves?.number("speed_factor"),
             moves?.number("extrude_factor"), moves?.optJSONArray("homing_origin")?.optDouble(2, Double.NaN)?.takeIf { !it.isNaN() }?.toFloat(),
             head?.optString("homed_axes").orEmpty(), moves?.optJSONArray("gcode_position")?.takeIf { it.length() >= 3 }?.let { a -> List(3) { a.optDouble(it, 0.0).toFloat() } },
             st.optJSONObject(light ?: "")?.number("value")?.let { it > 0f }, chamber?.startsWith("heater_generic ") == true,
@@ -260,9 +262,8 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
     override fun nudgeZ(mm: Float) = run("SET_GCODE_OFFSET Z_ADJUST=${plain(mm)} MOVE=1")
     override fun setLight(on: Boolean) { lightKey(objects())?.let { run("SET_PIN PIN=${it.substringAfter(' ')} VALUE=${if (on) 1 else 0}") } }
     override fun home() = run("G28")
-    /** Moves the head by [mm] along one axis and leaves the printer's own state (absolute or relative, speed) as it was. */
-    override fun move(axis: Char, mm: Float) =
-        run("SAVE_GCODE_STATE NAME=orca_mobile\nG91\nG1 ${axis.uppercaseChar()}${plain(mm)} F${if (axis == 'z') 600 else 6000}\nRESTORE_GCODE_STATE NAME=orca_mobile")
+    /** Moves the head by [mm] along one axis. */
+    override fun move(axis: Char, mm: Float) = apart("G91\nG1 ${axis.uppercaseChar()}${plain(mm)} F${if (axis == 'z') 600 else 6000}")
     override fun motorsOff() = run("M84")
     /** Stops everything at once, heaters too. Klipper has to be restarted after it. */
     override fun emergencyStop() { http.post("/printer/emergency_stop") }
@@ -291,6 +292,146 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
         val o = result("/printer/gcode/help")
         return o.keys().asSequence().associateWith { o.text(it).takeIf { t -> !t.equals("G-Code macro", true) }.orEmpty() }
     }
+
+    // ---------------- by hand, while nothing prints ----------------
+    private var settings: JSONObject? = null
+
+    /** The printer's configuration as Klipper reads it. Asked once: it only changes with a restart. */
+    private fun settings(): JSONObject = settings ?: result("/printer/objects/query?configfile=settings").getJSONObject("status").getJSONObject("configfile").getJSONObject("settings").also { settings = it }
+
+    /** The least one of Creality's fans turns with, of 255; 0 on other printers. */
+    private fun least(param: JSONObject?, fan: Int): Float = param?.num("fan${fan}_min")?.toFloat()?.coerceIn(0f, 250f) ?: 0f
+
+    /** Creality's fans are pins its M106 knows by number: P0 cools the part, P1 the chamber, P2 blows from the side. */
+    private fun creality(all: Set<String>) = PARAM in all && "gcode_macro M106" in all && "output_pin fan0" in all
+
+    override fun bench(): Bench {
+        val all = objects(); val cfg = settings()
+        val creality = creality(all)
+        val pins = all.filter { it.startsWith("output_pin ") && it.contains("fan", true) }.sorted()
+        val loose = all.filter { it.startsWith("fan_generic ") }.sorted()
+        val alone = all.filter { it.startsWith("heater_fan ") || it.startsWith("controller_fan ") || it.startsWith("temperature_fan ") }.sorted()
+        val straightens = if ("z_tilt" in all) "Z_TILT_ADJUST" else if ("quad_gantry_level" in all) "QUAD_GANTRY_LEVEL" else null
+        val asked = (listOf("toolhead", "gcode_move", "extruder", "idle_timeout") + listOf("bed_mesh", "screws_tilt_adjust", "z_tilt", "quad_gantry_level", "fan", PARAM).filter { it in all } + pins + loose + alone)
+        val st = result("/printer/objects/query?" + asked.joinToString("&") { http.enc(it) } + "&configfile=save_config_pending").getJSONObject("status")
+        val head = st.optJSONObject("toolhead"); val mesh = st.optJSONObject("bed_mesh"); val param = st.optJSONObject(PARAM)
+        fun share(key: String) = st.optJSONObject(key)?.let { it.num("speed") ?: it.num("value") }?.toFloat()?.coerceIn(0f, 1f)
+        val fans = buildList {
+            if ("fan" in all) add(Fan("fan", "Part fan", share("fan"), true))
+            for (k in pins) {
+                val n = if (creality) k.removePrefix("output_pin fan").toIntOrNull() else null
+                if (n != null) {
+                    val own = if (n == 1) alone.firstOrNull { it.startsWith("temperature_fan ") }?.let { st.optJSONObject(it)?.num("target") }?.let { "The printer also turns it on by itself above %.0f °C".format(it) } else null
+                    add(Fan(k, when (n) { 0 -> "Part fan"; 1 -> "Chamber fan"; 2 -> "Side fan"; else -> "Fan $n" }, share(k)?.let { BenchText.fromPin(it, least(param, n)) }, true, own.orEmpty()))
+                } else if (cfg.optJSONObject(k.lowercase())?.text("pwm").equals("true", true)) add(Fan(k, BenchText.name(k.substringAfter(' ')), share(k), true))
+            }
+            for (k in loose) add(Fan(k, BenchText.name(k.substringAfter(' ')), share(k), true))
+            for (k in alone) {
+                if (creality && k.startsWith("temperature_fan ")) continue
+                add(Fan(k, BenchText.name(k.substringAfter(' ')), share(k), false, st.optJSONObject(k)?.num("target")?.let { "Turned by the printer, above %.0f °C".format(it) } ?: "Turned by the printer"))
+            }
+        }
+        val used = Mesh.inUse(mesh); val kept = mesh?.optJSONObject("profiles")?.keys()?.asSequence()?.sorted()?.toList().orEmpty()
+        return Bench(
+            BenchText.list(head?.optJSONArray("position")), BenchText.list(head?.optJSONArray("axis_minimum")), BenchText.list(head?.optJSONArray("axis_maximum")),
+            fans, st.optJSONObject("extruder")?.takeIf { it.has("can_extrude") }?.optBoolean("can_extrude"), BenchText.softFrom(cfg),
+            used ?: kept.firstNotNullOfOrNull { Mesh.kept(mesh, it) }, kept,
+            st.optJSONObject("idle_timeout")?.text("state") == "Printing", st.optJSONObject("configfile")?.optBoolean("save_config_pending") == true, BenchText.keeps(cfg),
+            "bed_mesh" in all, BenchText.own(cfg), straightens,
+            st.optJSONObject(if (straightens == "Z_TILT_ADJUST") "z_tilt" else "quad_gantry_level")?.optBoolean("applied") == true,
+            "screws_tilt_adjust" in all, BenchText.screws(st.optJSONObject("screws_tilt_adjust"), cfg.optJSONObject("screws_tilt_adjust")),
+        )
+    }
+
+    override fun home(axes: String) = runLong("G28 " + axes.uppercase().toList().joinToString(" "))
+    /**
+     * Moves that leave the printer's own state (absolute or relative, speed) as it was. A move that is refused ends
+     * the lines there and then: the state is put back all the same, or the next print would begin with this one.
+     */
+    private fun apart(moves: String) {
+        try { runLong("SAVE_GCODE_STATE NAME=orca_mobile\n$moves\nRESTORE_GCODE_STATE NAME=orca_mobile") } catch (e: PrintHostException) {
+            if (e.code == 400) runCatching { run("RESTORE_GCODE_STATE NAME=orca_mobile") }
+            throw e
+        }
+    }
+    private fun height(): Float = result("/printer/objects/query?gcode_move=gcode_position").getJSONObject("status").getJSONObject("gcode_move").getJSONArray("gcode_position").getDouble(2).toFloat()
+    override fun goTo(x: Float, y: Float) = apart("G90\n" + (if (height() < CLEAR) "G1 Z${plain(CLEAR)} F600\n" else "") + "G1 X${plain(x)} Y${plain(y)} F6000")
+    override fun push(mm: Float) = apart("M83\nG1 E${plain(mm)} F300")
+    override fun shiftZ(mm: Float) = run("SET_GCODE_OFFSET Z_ADJUST=${plain(mm)} MOVE=0")
+    override fun clearZ() = run("SET_GCODE_OFFSET Z=0 MOVE=0")
+    override fun heatersOff() = run("TURN_OFF_HEATERS")
+    override fun setFan(fan: Fan, share: Float) {
+        val all = objects(); val name = fan.id.substringAfter(' ')
+        val n = if (creality(all)) fan.id.removePrefix("output_pin fan").toIntOrNull() else null
+        val s = share.coerceIn(0f, 1f)
+        when {
+            n != null -> run(if (s <= 0f) "M107 P$n" else "M106 P$n S${(s * 255).toInt().coerceIn(1, 255)}")
+            fan.id.startsWith("fan_generic ") -> run("SET_FAN_SPEED FAN=$name SPEED=${plain(s)}")
+            fan.id.startsWith("output_pin ") -> run("SET_PIN PIN=$name VALUE=${plain(s * (settings().optJSONObject(fan.id.lowercase())?.num("scale")?.toFloat() ?: 1f))}")
+            else -> setFan(s)
+        }
+    }
+
+    /**
+     * The nozzle is brought down on the plate the way a print would come to it: with the mesh in use and the offset
+     * that is set. So what the height reads when the paper drags is what the offset is still wrong by.
+     */
+    override fun paperStart() {
+        val all = objects()
+        val mesh = if ("bed_mesh" in all) result("/printer/objects/query?bed_mesh=profile_name").getJSONObject("status").optJSONObject("bed_mesh")?.text("profile_name").orEmpty() else ""
+        // Creality's prints begin at the zero of its finer homing, not at that of G28
+        runLong("G28" + if ("gcode_macro ACCURATE_G28" in all) "\nACCURATE_G28" else "")
+        // homing drops the mesh on some printers
+        if (mesh.isNotEmpty() && !mesh.contains('"')) run("BED_MESH_PROFILE LOAD=\"$mesh\"")
+        val head = result("/printer/objects/query?toolhead").getJSONObject("status").optJSONObject("toolhead")
+        val a = BenchText.list(head?.optJSONArray("axis_minimum")); val b = BenchText.list(head?.optJSONArray("axis_maximum"))
+        if (a == null || b == null) throw PrintHostException("The printer doesn't say how large it is, so the app can't find the middle of the plate")
+        apart("G90\nG1 Z10 F600\nG1 X${plain((a[0] + b[0]) / 2)} Y${plain((a[1] + b[1]) / 2)} F6000\nG1 Z${plain(PAPER_START)} F600")
+        run("M400")
+    }
+
+    override fun paperDone(): Float {
+        runLong("M400")
+        val off = height()
+        // the state that is put back holds the offset too: that is changed after it
+        apart("G91\nG1 Z10 F600")
+        shiftZ(off)
+        return result("/printer/objects/query?gcode_move=homing_origin").getJSONObject("status").getJSONObject("gcode_move").getJSONArray("homing_origin").getDouble(2).toFloat()
+    }
+    override fun paperStop() = apart("G91\nG1 Z10 F600")
+
+    override fun keepZ() {
+        when (BenchText.keeps(settings())) {
+            Keeps.Probe -> run("Z_OFFSET_APPLY_PROBE")
+            Keeps.Endstop -> run("Z_OFFSET_APPLY_ENDSTOP")
+            Keeps.Nothing -> throw PrintHostException("This printer has no place to keep a Z offset")
+        }
+        keepConfig()
+    }
+
+    /** Klipper restarts on this, so the answer may never come: that isn't a failure. */
+    override fun keepConfig() {
+        try { run("SAVE_CONFIG") } catch (e: PrintHostException) { if (e.code != 503 && e.message?.contains("disconnect", true) != true) throw e }
+        settings = null; limits = null
+    }
+
+    private fun homedFirst(): String {
+        val axes = result("/printer/objects/query?toolhead=homed_axes").getJSONObject("status").optJSONObject("toolhead")?.text("homed_axes").orEmpty()
+        return if ("xyz".all { it in axes }) "" else "G28\n"
+    }
+
+    override fun measureBed(bed: Int) {
+        val own = BenchText.own(settings())
+        // the printer's own way cleans the nozzle and homes by itself
+        if (own != null) runLong("G29" + if (own.takesBed && bed > 0) " BED_TEMP=$bed" else "")
+        else runLong((if (bed > 0) "M190 S$bed\n" else "") + "G28\nBED_MESH_CALIBRATE" + if (bed > 0) "\nM140 S0" else "")
+    }
+    override fun straighten() {
+        val all = objects()
+        runLong(homedFirst() + if ("z_tilt" in all) "Z_TILT_ADJUST\nG28 Z" else "QUAD_GANTRY_LEVEL\nG28 Z")
+    }
+    override fun measureScrews() = runLong(homedFirst() + "SCREWS_TILT_CALCULATE")
+    override fun useMesh(name: String?) = run(if (name == null) "BED_MESH_CLEAR" else "BED_MESH_PROFILE LOAD=\"${name.replace("\"", "")}\"")
 
     // ---------------- Spoolman, which Moonraker speaks to ----------------
     override fun shelf(): SpoolShelf? = try {
@@ -406,6 +547,9 @@ class Moonraker(cfg: HostConfig) : Printer(cfg) {
 
     companion object {
         private const val LONG = 60 * 60 * 1000
+        private const val PARAM = "gcode_macro PRINTER_PARAM"
+        /** Lower than this the head isn't sent across the plate. */
+        private const val CLEAR = 5f
         /** How long an answer about the job's complaints is good for, nanoseconds. */
         private const val AGAIN = 6_000_000_000L
         /** Creality's RESUME: "{% set z_resume_move = printer['gcode_macro PRINTER_PARAM'].z_safe_pause|int %} … G91 / G1 Z-{z_resume_move}". */

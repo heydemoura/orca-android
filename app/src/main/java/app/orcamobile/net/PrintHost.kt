@@ -430,12 +430,18 @@ class PrintHost(private val cfg: HostConfig) {
 
     /** Why Klipper refused a command, in its own words ("Must home axis first"), out of the wrapping they come in. */
     private fun klipperSays(body: String): String? {
-        val said = runCatching { JSONObject(body).optJSONObject("error")?.optString("message") }.getOrNull()?.trim().orEmpty()
+        val error = runCatching { JSONObject(body).optJSONObject("error") }.getOrNull()
+        // others only name the kind of answer ("Bad Request") and leave the reason at the end of what is meant for their authors
+        val said = error?.text("message")?.trim().orEmpty().let { m ->
+            if (m in PHRASES) error?.text("traceback").orEmpty().trim().lines().lastOrNull()?.takeIf { it.contains("Error: ") }?.substringAfter("Error: ")?.trim()?.ifEmpty { null } ?: m else m
+        }
         // some versions put the answer of Klipper in there as it is: {'error': 'WebRequestError', 'message': 'Must home axis first'}
         val inner = Regex("['\"]message['\"]\\s*:\\s*(['\"])(.*?)\\1\\s*[,}]").find(said)?.groupValues?.get(2)
         // Creality's firmware answers with its error as data ({"code":"key243","msg":"Move out of range: …"}): said in words here
         return (inner ?: said).replace("\\n", " ").trim().removePrefix("!!").trim().takeIf { it.isNotEmpty() }?.let { "The printer says: " + KlipperSays.words(it) }
     }
+
+    private val PHRASES = setOf("Bad Request", "Internal Server Error", "Service Unavailable", "Not Found")
 
     internal fun enc(s: String) = URLEncoder.encode(s, "UTF-8").replace("+", "%20")
     private fun nowStamp() = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date())
