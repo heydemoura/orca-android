@@ -89,6 +89,18 @@ object Backup {
         JSONObject().put("app", "Orca Mobile").put("v", VERSION).put("made", made).put("version", version).put("settings", settings)
             .apply { if (open != null) put("open", open); if (host != null) put("host", host) }.toString(2)
 
+    /** All of [from], or null when it is longer than [limit]: the size a zip states for an entry needn't be true. */
+    fun atMost(from: InputStream, limit: Long): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(1 shl 16)
+        while (true) {
+            val n = from.read(buffer)
+            if (n < 0) return out.toByteArray()
+            if (out.size() + n > limit) return null
+            out.write(buffer, 0, n)
+        }
+    }
+
     fun copy(from: InputStream, to: OutputStream, onBytes: (Int) -> Unit) {
         val buffer = ByteArray(1 shl 16)
         while (true) {
@@ -110,7 +122,7 @@ object Backup {
         zip.use { z ->
             fun text(e: ZipEntry): String {
                 if (e.size > TEXT_LIMIT) throw BadBackup("This backup can't be read.")
-                return z.getInputStream(e).use { it.readBytes() }.toString(Charsets.UTF_8)
+                return z.getInputStream(e).use { atMost(it, TEXT_LIMIT) }?.toString(Charsets.UTF_8) ?: throw BadBackup("This backup can't be read.")
             }
             val note = z.getEntry(NOTE)?.let { runCatching { JSONObject(text(it)) }.getOrNull() } ?: throw BadBackup("This isn't a backup made with Orca Mobile.")
             if (note.optInt("v") > VERSION) throw BadBackup("This backup was made with a newer version of Orca Mobile (${note.optString("version")}). Update the app on this phone first.")
@@ -161,7 +173,8 @@ object Backup {
         }
         val part = File(dir, "$to.part")
         try {
-            try { part.outputStream().use { o -> zip.getInputStream(e).use { copy(it, o, onBytes) } } } catch (_: ZipException) { return null }
+            var size = 0L
+            try { part.outputStream().use { o -> zip.getInputStream(e).use { copy(it, o) { n -> size += n; if (size > e.size) throw ZipException("longer than stated"); onBytes(n) } } } } catch (_: ZipException) { return null }
             if (part.length() != e.size || crc(part) != e.crc) return null
             if (!part.renameTo(File(dir, to))) throw java.io.IOException("not written")
         } finally { part.delete() }

@@ -4615,7 +4615,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                     for (p in chosen) {
                         val state = Backup.relocated(p.state) { key, path ->
                             val name = File(path).name
-                            if (key == "font") fonts[name]?.takeIf { !path.startsWith("/system/") }?.let { File(fontsDir, it).absolutePath } ?: path
+                            if (key == "font") { if (path == "/system/fonts/$name") path else File(fontsDir, fonts[name] ?: name).absolutePath }
                             else File(modelsDir, models[name] ?: name).absolutePath
                         }
                         val lost = p.info.files.count { models[it] == null && !it.endsWith(PAINT_EXT) }
@@ -4628,7 +4628,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
                             val info = p.info.copy(id = id, name = name, files = ProjectStore.filesOfState(state))
                             withContext(Dispatchers.IO) {
                                 store.write(info, state)
-                                zip.getEntry("projects/${p.info.id}.png")?.takeIf { it.size in 1..8_000_000 }?.let { e -> store.setPicture(id, zip.getInputStream(e).use { it.readBytes() }) }
+                                zip.getEntry("projects/${p.info.id}.png")?.takeIf { it.size in 1..8_000_000 }?.let { e -> zip.getInputStream(e).use { Backup.atMost(it, 8_000_000) } }?.let { store.setPicture(id, it) }
                             }
                             projects.add(info); ownIds[p.info.id] = id
                             came += name; if (name != p.info.name) renamed += p.info.name to name
