@@ -1361,8 +1361,12 @@ class AppState(app: Application) : AndroidViewModel(app) {
 
     private fun isGcode(name: String) = name.endsWith(".gcode", true) || name.endsWith(".gco", true) || name.endsWith(".g", true)
 
+    /** The kinds of model file the app opens. The engine's reader knows more, by way of libraries that aren't safe with a damaged file. */
+    private fun isModel(name: String) = name.substringAfterLast('.', "").lowercase() in setOf("stl", "step", "stp", "3mf", "obj", "amf", "svg")
+
     /** A private copy of a picked file: the plate keeps working when the original moves or its app goes away. */
     private suspend fun copyIn(uri: Uri, name: String): File {
+        if (!isModel(name)) throw UnreadableFile(unreadable(name))
         val dst = File(modelsDir, "${System.currentTimeMillis()}_${name.replace(Regex("[^A-Za-z0-9._-]"), "_")}")
         withContext(Dispatchers.IO) { getApplication<Application>().contentResolver.openInputStream(uri)!!.use { i -> dst.outputStream().use { i.copyTo(it) } } }
         return dst
@@ -1499,7 +1503,7 @@ class AppState(app: Application) : AndroidViewModel(app) {
             }
             if (modelsTotal > 0 && busy == null && name.endsWith(".3mf", true) && isProject(dst)) { pendingProject?.file?.delete(); pendingProject = ProjectFile(dst, name); return@launch }
             takeIn(dst, name)
-        } catch (e: Exception) { toast = "Couldn't open that file" }
+        } catch (e: Exception) { toast = (e as? UnreadableFile)?.message ?: "Couldn't open that file" }
     }
 
     /** Whether a 3MF file is a project of OrcaSlicer or Bambu Studio, with settings and plates of its own. */

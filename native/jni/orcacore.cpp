@@ -570,10 +570,21 @@ struct FileCache {
     std::map<std::string, FilePlates>             plates;
 };
 
+// The model files the app offers to open. OrcaSlicer's reader goes by the file's ending and knows more of them (glTF,
+// FBX, Draco), through libraries with known flaws in how they read a damaged file: those never get that far. The
+// app's own calibration models are Draco files, and don't come through here.
+bool is_model_file(const std::string& path)
+{
+    for (const char* end : {".stl", ".step", ".stp", ".3mf", ".obj", ".amf"})
+        if (boost::algorithm::iends_with(path, end)) return true;
+    return false;
+}
+
 const Model& read_file(const std::string& path, FileCache& cache)
 {
     auto it = cache.models.find(path);
     if (it == cache.models.end()) {
+        if (!is_model_file(path)) throw Slic3r::RuntimeError("This kind of file can't be opened");
         PlateDataPtrs plates;
         // LoadModel is what makes the 3MF readers import geometry.
         it = cache.models.emplace(path, std::unique_ptr<Model>(new Model(Model::read_from_file(
