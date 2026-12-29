@@ -21,7 +21,7 @@ object Assets {
                 while (true) {
                     val e = zin.nextEntry ?: break
                     val f = File(dir, e.name)
-                    if (!f.canonicalPath.startsWith(dir.canonicalPath)) continue
+                    if (!f.canonicalPath.startsWith(dir.canonicalPath + File.separator)) continue
                     if (e.isDirectory) f.mkdirs() else {
                         f.parentFile?.mkdirs(); f.outputStream().use { zin.copyTo(it) }
                         if (++n % 500 == 0) status("Unpacking printer profiles… $n files")

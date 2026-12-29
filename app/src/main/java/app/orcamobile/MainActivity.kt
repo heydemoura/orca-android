@@ -65,7 +65,9 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_SEND -> @Suppress("DEPRECATION") i.getParcelableExtra(Intent.EXTRA_STREAM)
             else -> null
         }
-        if (uri != null) state.importUri(uri)
+        // Another app hands a file over as content://. A file:// address would be opened with this app's own rights,
+        // and could name the app's private files.
+        if (uri?.scheme == android.content.ContentResolver.SCHEME_CONTENT) state.importUri(uri)
     }
 }
 
