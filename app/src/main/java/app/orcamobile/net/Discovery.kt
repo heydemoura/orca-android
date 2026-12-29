@@ -149,7 +149,7 @@ class PrinterDiscovery(ctx: Context) {
         c.connectTimeout = 1500; c.readTimeout = 2500
         try {
             val code = c.responseCode
-            code to ((if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText().take(4000) } ?: "")
+            code to ((if (code in 200..299) c.inputStream else c.errorStream)?.text(1L shl 20)?.take(4000) ?: "")
         } finally { c.disconnect() }
     } catch (_: Exception) { null }
 

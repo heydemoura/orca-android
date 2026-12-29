@@ -37,6 +37,12 @@ data class HostConfig(
     }
 }
 
+/** The most text taken from a printer in one answer: whatever sits at that address must not be able to fill the phone's memory. */
+internal const val MOST_TEXT = 16L shl 20
+
+/** What an answer says, null when it is longer than [limit]. */
+internal fun java.io.InputStream.text(limit: Long = MOST_TEXT): String? = use { app.orcamobile.Backup.atMost(it, limit)?.toString(Charsets.UTF_8) }
+
 class PrintHostException(msg: String, val code: Int = 0) : Exception(msg)
 
 /** Upload G-code to a networked printer and optionally start it. Blocking; call off the main thread. */
@@ -406,7 +412,8 @@ class PrintHost(private val cfg: HostConfig) {
                 else -> e.message ?: "Can't reach the printer"
             })
         }
-        val body = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: ""
+        val from = if (code in 200..299) c.inputStream else c.errorStream
+        val body = if (from == null) "" else from.text() ?: run { c.disconnect(); throw PrintHostException("The printer's answer is too long.") }
         val told = code == 401 && learn(c)
         c.disconnect()
         if (code == 401 || code == 403) {

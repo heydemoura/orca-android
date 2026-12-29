@@ -1,5 +1,6 @@
 package app.orcamobile.net
 
+import app.orcamobile.Backup
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
@@ -103,7 +104,7 @@ internal class BambuFiles(private val host: String, code: String) : Closeable {
 
     /** What is in [folder], which ends in "/". Nothing when there is no such folder. */
     fun list(folder: String): List<RemoteFile> {
-        val text = try { data("LIST $folder").use { d -> d.inputStream.readBytes().toString(Charsets.UTF_8) } } catch (e: PrintHostException) { return emptyList() } catch (e: Unsecured) { throw e } catch (e: IOException) { throw refused(e) }
+        val text = try { data("LIST $folder").use { d -> d.inputStream.text() ?: throw PrintHostException("The printer's answer is too long.") } } catch (e: PrintHostException) { return emptyList() } catch (e: Unsecured) { throw e } catch (e: IOException) { throw refused(e) }
         if (answer().first == 522 && !open) throw Unsecured(IOException("not the same session"))
         return text.lines().mapNotNull { l ->
             // "-rw-r--r--    1 0        0         1234 Dec 22 10:15 a name.gcode.3mf"
@@ -166,7 +167,7 @@ internal class BambuFiles(private val host: String, code: String) : Closeable {
             val at = 30 + (b.getShort(26).toInt() and 0xFFFF) + (b.getShort(28).toInt() and 0xFFFF)
             if (at + e.packed > raw.size) return null
             val body: InputStream = raw.inputStream(at, e.packed.toInt())
-            return if (e.how == 0) body.readBytes() else InflaterInputStream(body, Inflater(true)).readBytes()
+            return if (e.how == 0) body.readBytes() else Backup.atMost(InflaterInputStream(body, Inflater(true)), MOST_TEXT)
         }
     }
 

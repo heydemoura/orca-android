@@ -20,6 +20,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import app.orcamobile.net.text
 import app.orcamobile.net.CameraTurn
 import app.orcamobile.net.Film
 import org.json.JSONObject
@@ -113,7 +114,7 @@ private class Talk(private val view: WebView, private val url: String) {
                 c.outputStream.use { it.write(body.toByteArray()) }
             }
             val code = c.responseCode
-            Triple(code, (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty(), c.getHeaderField("Location").orEmpty())
+            Triple(code, (if (code < 400) c.inputStream else c.errorStream)?.text(1L shl 20).orEmpty(), c.getHeaderField("Location").orEmpty())
         } catch (e: IOException) { Triple(0, e.message.orEmpty(), "") }
         view.post { view.evaluateJavascript("said($number,$status,${JSONObject.quote(said)},${JSONObject.quote(at)})", null) }
     }
